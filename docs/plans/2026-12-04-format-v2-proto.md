@@ -37,6 +37,7 @@
 - Header labels are inserted in ascending deterministic-CBOR order (positive labels ascending, then negative labels by ascending magnitude), because coset writes extra labels in insertion order.
 - Payload maps: non-negative integer keys; keys below `1000` must be understood (unknown ones are refused), keys from `1000` are optional and ignored when unknown.
 - Signatures are checked over the bytes as received; any object whose re-encoding differs from its bytes is refused as `NonCanonical`.
+- Deterministic CBOR means RFC 8949 §4.2.1 at every depth: every map's keys strictly ascending in the bytewise order of their encodings, nested maps and maps under ignored keys included. Re-encoding alone does not show it (a decoded map keeps its order as read), and the older RFC 7049 length-first order (cbor2's `canonical=True`) differs from it.
 - Ed25519 verification uses `verify_strict`.
 
 ---
@@ -335,7 +336,11 @@ use sl_proto::v2::refusal::Refusal;
 
 #[test]
 fn a_map_round_trips() {
-    let b = cbor::encode(&map(vec![(2, text("x")), (1, uint(7)), (3, bytes(&[1, 2]))]));
+    let b = cbor::encode(&map(vec![
+        (2, text("x")),
+        (1, uint(7)),
+        (3, bytes(&[1, 2])),
+    ]));
     let m = decode(&b, 100, &[1, 2, 3]).unwrap();
     assert_eq!(m.u64(1), Ok(7));
     assert_eq!(m.text(2), Ok("x"));
@@ -351,17 +356,26 @@ fn keys_are_written_in_ascending_order() {
 #[test]
 fn a_non_shortest_integer_is_refused() {
     // {1: 5} with 5 written as 0x18 0x05.
-    assert_eq!(decode(&[0xa1, 0x01, 0x18, 0x05], 100, &[1]).err(), Some(Refusal::NonCanonical));
+    assert_eq!(
+        decode(&[0xa1, 0x01, 0x18, 0x05], 100, &[1]).err(),
+        Some(Refusal::NonCanonical)
+    );
 }
 
 #[test]
 fn keys_out_of_order_are_refused() {
-    assert_eq!(decode(&[0xa2, 0x02, 0x00, 0x01, 0x00], 100, &[1, 2]).err(), Some(Refusal::NonCanonical));
+    assert_eq!(
+        decode(&[0xa2, 0x02, 0x00, 0x01, 0x00], 100, &[1, 2]).err(),
+        Some(Refusal::NonCanonical)
+    );
 }
 
 #[test]
 fn an_indefinite_length_map_is_refused() {
-    assert_eq!(decode(&[0xbf, 0x01, 0x00, 0xff], 100, &[1]).err(), Some(Refusal::NonCanonical));
+    assert_eq!(
+        decode(&[0xbf, 0x01, 0x00, 0xff], 100, &[1]).err(),
+        Some(Refusal::NonCanonical)
+    );
 }
 
 #[test]
@@ -397,6 +411,49 @@ fn a_missing_or_mistyped_field_is_malformed() {
     let m = decode(&b, 100, &[1, 2]).unwrap();
     assert_eq!(m.u64(1), Err(Refusal::Malformed));
     assert_eq!(m.u64(2), Err(Refusal::Malformed));
+}
+
+#[test]
+fn a_nested_map_out_of_order_is_refused() {
+    // {1: {2: 0, 1: 0}}
+    assert_eq!(
+        decode(&[0xa1, 0x01, 0xa2, 0x02, 0x00, 0x01, 0x00], 100, &[1]).err(),
+        Some(Refusal::NonCanonical)
+    );
+}
+
+#[test]
+fn a_nested_duplicate_key_is_refused() {
+    // {1: [{1: 0, 1: 0}]}
+    assert_eq!(
+        decode(&[0xa1, 0x01, 0x81, 0xa2, 0x01, 0x00, 0x01, 0x00], 100, &[1]).err(),
+        Some(Refusal::NonCanonical)
+    );
+}
+
+#[test]
+fn nested_keys_follow_bytewise_order() {
+    // {1: {-1: 0, 10: 0}}: 10 (0x0a) sorts before -1 (0x20), so this order is wrong.
+    assert_eq!(
+        decode(&[0xa1, 0x01, 0xa2, 0x20, 0x00, 0x0a, 0x00], 100, &[1]).err(),
+        Some(Refusal::NonCanonical)
+    );
+    // {1: {10: 0, -1: 0}} is the deterministic order.
+    assert!(decode(&[0xa1, 0x01, 0xa2, 0x0a, 0x00, 0x20, 0x00], 100, &[1]).is_ok());
+}
+
+#[test]
+fn a_map_under_an_ignored_key_is_still_checked() {
+    // {1000: {2: 0, 1: 0}}
+    assert_eq!(
+        decode(
+            &[0xa1, 0x19, 0x03, 0xe8, 0xa2, 0x02, 0x00, 0x01, 0x00],
+            100,
+            &[]
+        )
+        .err(),
+        Some(Refusal::NonCanonical)
+    );
 }
 ```
 
@@ -434,10 +491,19 @@ pub fn encode(value: &Value) -> Vec<u8> {
     out
 }
 
-/// A map value with its keys in ascending order.
+/// A map value with its keys in ascending order. Keys must be distinct.
 pub fn map(mut fields: Vec<(u64, Value)>) -> Value {
     fields.sort_by_key(|(k, _)| *k);
-    Value::Map(fields.into_iter().map(|(k, v)| (Value::Integer(k.into()), v)).collect())
+    debug_assert!(
+        fields.windows(2).all(|w| w[0].0 < w[1].0),
+        "duplicate map key"
+    );
+    Value::Map(
+        fields
+            .into_iter()
+            .map(|(k, v)| (Value::Integer(k.into()), v))
+            .collect(),
+    )
 }
 
 pub fn uint(v: u64) -> Value {
@@ -464,7 +530,33 @@ pub fn decode(bytes: &[u8], cap: usize, known: &[u64]) -> Result<Map, Refusal> {
     if encode(&value) != bytes {
         return Err(Refusal::NonCanonical);
     }
+    deterministic(&value)?;
     Map::from_value(value, known)
+}
+
+/// Re-encoding reproduces lengths and integer forms, but not map key order: a `Value::Map`
+/// keeps its entries as read. So every map, at any depth and under any key (ignored ones
+/// included), must have strictly ascending keys in the bytewise order of their encodings
+/// (RFC 8949 §4.2.1), which also rules out duplicates.
+fn deterministic(value: &Value) -> Result<(), Refusal> {
+    match value {
+        Value::Map(entries) => {
+            let mut prev: Option<Vec<u8>> = None;
+            for (k, v) in entries {
+                let key = encode(k);
+                if prev.as_ref().is_some_and(|p| key <= *p) {
+                    return Err(Refusal::NonCanonical);
+                }
+                deterministic(k)?;
+                deterministic(v)?;
+                prev = Some(key);
+            }
+            Ok(())
+        }
+        Value::Array(items) => items.iter().try_for_each(deterministic),
+        Value::Tag(_, inner) => deterministic(inner),
+        _ => Ok(()),
+    }
 }
 
 impl Map {
@@ -551,7 +643,7 @@ pub fn fixed<const N: usize>(v: &[u8]) -> Result<[u8; N], Refusal> {
 - [ ] **Step 4: Run the tests and the no_std check**
 
 Run: `nix develop -c bash -c 'cargo test -p sl-proto --test v2_cbor && cargo check --no-default-features -p sl-proto -p sl-core'`
-Expected: 10 tests pass; check clean.
+Expected: 14 tests pass; check clean.
 
 - [ ] **Step 5: Commit**
 
@@ -5907,10 +5999,32 @@ def verify(alg, ed, slh, msg, sig):
     raise Refused(f"unknown algorithm {alg}")
 
 
+def head(major, n):
+    if n < 24:
+        return bytes([major << 5 | n])
+    for ai, size in ((24, 1), (25, 2), (26, 4), (27, 8)):
+        if n < 1 << (8 * size):
+            return bytes([major << 5 | ai]) + n.to_bytes(size, "big")
+
+
+def deterministic(item):
+    """The RFC 8949 §4.2.1 encoding of a decoded item. cbor2's canonical mode sorts map keys
+    length-first (RFC 7049), so maps are written in the order read, their keys checked bytewise."""
+    if isinstance(item, dict):
+        keys = [deterministic(k) for k in item]
+        need(all(a < b for a, b in zip(keys, keys[1:])), "map keys not in deterministic order")
+        return head(5, len(item)) + b"".join(k + deterministic(v) for k, v in zip(keys, item.values()))
+    if isinstance(item, (list, tuple)):
+        return head(4, len(item)) + b"".join(deterministic(i) for i in item)
+    if isinstance(item, cbor2.CBORTag):
+        return head(6, item.tag) + deterministic(item.value)
+    return cbor2.dumps(item, canonical=True)
+
+
 def canonical(data):
     """Decode, refusing anything that is not deterministic CBOR (sorted keys included)."""
     item = cbor2.loads(data)
-    need(cbor2.dumps(item, canonical=True) == data, "not deterministic CBOR")
+    need(deterministic(item) == data, "not deterministic CBOR")
     return item
 
 
