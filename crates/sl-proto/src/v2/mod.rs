@@ -7,3 +7,4 @@ pub mod alg;
 pub mod cbor;
 pub mod refusal;
 pub mod release;
+pub mod signed;
