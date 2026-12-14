@@ -108,7 +108,7 @@ def ready(args):
         f = i['fields']
         if i['state'] != 'OPEN' or f.get('Status') != 'Ready' or f.get('Kind') not in AGENT_KINDS:
             continue
-        if area and f.get('Area') != area or repo and i['repository']['nameWithOwner'] != repo:
+        if area and f.get('Area') != area or repo and i['repository']['nameWithOwner'].lower() != repo.lower():
             continue
         out.append((i, blockers(i)))
     return out
