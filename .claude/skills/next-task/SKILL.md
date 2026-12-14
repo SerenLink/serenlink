@@ -14,8 +14,9 @@ stop and comment on the issue rather than guess.
 - Read the issue, then **everything it links** (plan task, spec section, ADRs). The plan task is
   the recipe: follow its steps and interfaces exactly.
 - Kind `decision` or `spec`, or Status other than Ready: not yours. Stop and say so.
-- `scripts/project.py set <issue-url> Status="In progress"`, and assign yourself:
-  `gh issue edit <n> --add-assignee @me`.
+- `scripts/project.py set <issue-url> Status="In progress"`, and assign the commit author
+  (the App cannot be an assignee, so `@me` fails):
+  `gh issue edit <n> --add-assignee "$(git config user.email | sed -nE 's/^[0-9]+\+(.+)@users\.noreply\.github\.com$/\1/p')"`
 
 ## 2. Work
 - New worktree with its own branch, not tracking main (so a bare `git push` can never hit main):
