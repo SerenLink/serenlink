@@ -226,6 +226,11 @@ A **series** is the first value as a zigzag varint, then the deltas between neig
 and bit packed; an empty one writes nothing. Writing the first value apart keeps a position far
 from zero from widening every delta. Varints must be in their shortest form.
 
+A **bit-packed** run is one width byte, then the values least significant bit first at that
+width, zero-padded to a whole byte. The width must be the smallest that holds the largest value
+(0 when every value is 0, and so for an empty run), so a run has exactly one encoding; a wider
+width is refused.
+
 The codec study (`8-codec-study.md`) measured decimal scaling at −12 % on P1; delta-of-delta was
 not worth it and is not used.
 
@@ -456,7 +461,8 @@ its current trust and artifacts:
 - version not newer;
 - non-empty unprotected header, the body's or a signer's (except an evidence statement's
   receipts and time);
-- a protected header or payload not in deterministic encoding, or a varint not in its shortest form;
+- a protected header or payload not in deterministic encoding, or a varint not in its shortest form,
+  or a bit-packed run not at its smallest width;
 - a trust store chain that does not start at the pinned root.
 
 **Receipts.** Inclusion proof that does not reach the signed root, leaf index not below tree
