@@ -5,6 +5,12 @@
 //! `format` version and the `crit` list; a verifier refuses any critical label it does not
 //! know. Signatures are checked over the bytes as received: an object whose re-encoding
 //! differs is refused, so nothing is ever re-encoded before verifying.
+//!
+//! Each object has exactly one encoding. Every protected header is in deterministic CBOR order.
+//! The header of each signer of a COSE_Sign holds exactly a known `alg` and a 16-byte `kid`,
+//! whether or not the verifier knows the key. The signatures are in strictly ascending order
+//! by `kid` (bytewise), then by `alg` in the bytewise order of its CBOR label (Ed25519, −19,
+//! before SLH-DSA, −65 537). So nobody can reorder or repeat a signature without being refused.
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -17,6 +23,7 @@ use coset::{
 };
 
 use super::alg::{self, Alg};
+use super::cbor;
 use super::refusal::Refusal;
 use super::release::{ReleaseKey, ReleaseSecret, Roles};
 use crate::auth::Signer;
@@ -104,7 +111,8 @@ pub(crate) fn canonical<T: TaggedCborSerializable + Clone>(
 }
 
 /// coset keeps a protected header's bytes as received, so re-encoding the object never
-/// re-checks them: re-encode the parsed header and compare.
+/// re-checks them: re-encode the parsed header and compare. coset writes the labels it does
+/// not know in the order it read them, so the map's key order is checked on its own as well.
 pub(crate) fn canonical_protected(p: &ProtectedHeader) -> Result<(), Refusal> {
     let Some(original) = &p.original_data else {
         return Ok(());
@@ -117,13 +125,52 @@ pub(crate) fn canonical_protected(p: &ProtectedHeader) -> Result<(), Refusal> {
         };
     }
     match p.header.clone().to_vec() {
-        Ok(again) if again == *original => Ok(()),
-        _ => Err(Refusal::NonCanonical),
+        Ok(again) if again == *original => {}
+        _ => return Err(Refusal::NonCanonical),
+    }
+    let value: Value =
+        coset::cbor::de::from_reader(original.as_slice()).map_err(|_| Refusal::Malformed)?;
+    cbor::deterministic(&value)
+}
+
+/// A signer's place in the order of signatures: by `alg` after `kid`, in the bytewise order
+/// of the algorithm's CBOR label.
+fn alg_rank(a: Alg) -> u8 {
+    match a {
+        Alg::Ed25519 => 0,
+        Alg::SlhDsaSha2_128s => 1,
     }
 }
 
-/// Sign `payload` with both halves of every signer.
+/// A signer's protected header holds exactly a known `alg` and a 16-byte `kid` (spec 1.2),
+/// whether or not the key is one the verifier knows.
+fn signer(h: &Header) -> Result<([u8; 16], Alg), Refusal> {
+    if !h.crit.is_empty() {
+        return Err(Refusal::UnknownCritical);
+    }
+    let a = h
+        .alg
+        .as_ref()
+        .and_then(Alg::from_cose)
+        .ok_or(Refusal::UnknownAlgorithm)?;
+    let kid = <[u8; 16]>::try_from(h.key_id.as_slice()).map_err(|_| Refusal::Malformed)?;
+    let only = Header {
+        alg: h.alg.clone(),
+        key_id: h.key_id.clone(),
+        ..Header::default()
+    };
+    if *h != only {
+        return Err(Refusal::Malformed);
+    }
+    Ok((kid, a))
+}
+
+/// Sign `payload` with both halves of every signer, in `kid` order; a signer given twice
+/// signs once.
 pub fn seal_multi(kind: Kind, payload: Vec<u8>, signers: &[&ReleaseSecret]) -> Vec<u8> {
+    let mut signers = signers.to_vec();
+    signers.sort_by_key(|s| s.kid());
+    signers.dedup_by_key(|s| s.kid());
     let mut builder = CoseSignBuilder::new()
         .protected(body_header(kind).build())
         .payload(payload);
@@ -148,11 +195,18 @@ fn parse_multi(bytes: &[u8], kind: Kind, cap: usize) -> Result<CoseSign, Refusal
     let s = CoseSign::from_tagged_slice(bytes).map_err(|_| Refusal::Malformed)?;
     canonical(&s, bytes)?;
     canonical_protected(&s.protected)?;
+    let mut prev: Option<([u8; 16], u8)> = None;
     for sig in &s.signatures {
         canonical_protected(&sig.protected)?;
         if !sig.unprotected.is_empty() {
             return Err(Refusal::Malformed);
         }
+        let (kid, a) = signer(&sig.protected.header)?;
+        let place = (kid, alg_rank(a));
+        if prev.is_some_and(|p| place <= p) {
+            return Err(Refusal::NonCanonical);
+        }
+        prev = Some(place);
     }
     check_body(&s.protected.header, kind, &[])?;
     if !s.unprotected.is_empty() || s.payload.is_none() {
@@ -168,8 +222,8 @@ pub fn payload_unverified(bytes: &[u8], kind: Kind, cap: usize) -> Result<Vec<u8
 }
 
 /// The payload, if at least `threshold` distinct keys among `keys` holding `role` signed it
-/// with both halves. A signature by a key not in `keys` is ignored; a bad signature by one
-/// that is refuses the whole object.
+/// with both halves. A signature by a key not in `keys` is ignored once its header has been
+/// checked; a bad signature by one that is refuses the whole object.
 pub fn open_multi(
     bytes: &[u8],
     kind: Kind,
@@ -181,21 +235,10 @@ pub fn open_multi(
     let s = parse_multi(bytes, kind, cap)?;
     let mut halves: BTreeMap<[u8; 16], (bool, bool)> = BTreeMap::new();
     for sig in &s.signatures {
-        let h = &sig.protected.header;
-        let Ok(kid) = <[u8; 16]>::try_from(h.key_id.as_slice()) else {
-            continue;
-        };
+        let (kid, a) = signer(&sig.protected.header)?;
         let Some(key) = keys.iter().find(|k| k.kid() == kid) else {
             continue;
         };
-        if !h.crit.is_empty() {
-            return Err(Refusal::UnknownCritical);
-        }
-        let a = h
-            .alg
-            .as_ref()
-            .and_then(Alg::from_cose)
-            .ok_or(Refusal::UnknownAlgorithm)?;
         if !key.verify(a, &s.tbs_data(b"", sig), &sig.signature) {
             return Err(Refusal::BadSignature);
         }

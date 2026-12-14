@@ -2,13 +2,14 @@ mod common;
 
 use common::secret;
 use sl_proto::auth::{KeySigner, Signer as _};
-use sl_proto::v2::alg::Alg;
+use sl_proto::v2::alg::{self, Alg};
 use sl_proto::v2::coset::cbor::value::Value;
 use sl_proto::v2::coset::{
-    CoseSign, CoseSign1, Header, Label, RegisteredLabelWithPrivate, TaggedCborSerializable,
+    CoseSign, CoseSign1, CoseSign1Builder, CoseSignBuilder, CoseSignatureBuilder, Header,
+    HeaderBuilder, Label, RegisteredLabelWithPrivate, TaggedCborSerializable,
 };
 use sl_proto::v2::refusal::Refusal;
-use sl_proto::v2::release::Roles;
+use sl_proto::v2::release::{ReleaseSecret, Roles};
 use sl_proto::v2::signed::{FORMAT_LABEL, Kind, open_multi, open_one, seal_multi, seal_one};
 
 const CAP: usize = 64 * 1024;
@@ -296,4 +297,173 @@ fn sign1_every_single_byte_change_is_refused() {
             "byte {i}"
         );
     }
+}
+
+fn trust_store_body() -> Header {
+    HeaderBuilder::new()
+        .content_type(String::from(Kind::TrustStore.content_type()))
+        .add_critical_label(RegisteredLabelWithPrivate::PrivateUse(FORMAT_LABEL))
+        .value(FORMAT_LABEL, Value::Integer(2.into()))
+        .build()
+}
+
+/// A trust store signed by each `(secret, alg)` in the order given, every signer header
+/// passed through `edit` before signing.
+fn signed_by(signers: &[(&ReleaseSecret, Alg)], edit: impl Fn(&mut Header)) -> Vec<u8> {
+    let mut builder = CoseSignBuilder::new()
+        .protected(trust_store_body())
+        .payload(b"p".to_vec());
+    for (s, a) in signers {
+        let mut h = HeaderBuilder::new().key_id(s.kid().to_vec()).build();
+        h.alg = Some(a.to_cose());
+        edit(&mut h);
+        let sig = CoseSignatureBuilder::new().protected(h).build();
+        builder = builder.add_created_signature(sig, b"", |tbs| s.sign(*a, tbs));
+    }
+    builder.build().to_tagged_vec().unwrap()
+}
+
+#[test]
+fn a_protected_header_with_extra_labels_out_of_order_is_refused() {
+    let device = KeySigner::from_seed([5; 32]);
+    let mut h = HeaderBuilder::new()
+        .content_type(String::from(Kind::Frame.content_type()))
+        .add_critical_label(RegisteredLabelWithPrivate::PrivateUse(FORMAT_LABEL))
+        .key_id(alg::kid(&[&device.public_key()[..]]).to_vec())
+        .value(FORMAT_LABEL, Value::Integer(2.into()))
+        .value(8, Value::Integer(0.into()))
+        .build();
+    h.alg = Some(Alg::Ed25519.to_cose());
+    let b = CoseSign1Builder::new()
+        .protected(h)
+        .payload(b"f".to_vec())
+        .create_signature(b"", |tbs| device.sign(tbs).to_vec())
+        .build()
+        .to_tagged_vec()
+        .unwrap();
+    assert_eq!(
+        open_one(&b, Kind::Frame, CAP, &device.public_key()),
+        Err(Refusal::NonCanonical)
+    );
+}
+
+#[test]
+fn a_signer_header_carries_only_alg_and_kid() {
+    let s = secret(1);
+    let keys = [s.public(Roles::ALL)];
+    let both = [(&s, Alg::Ed25519), (&s, Alg::SlhDsaSha2_128s)];
+    assert!(
+        open_multi(
+            &signed_by(&both, |_| {}),
+            Kind::TrustStore,
+            CAP,
+            &keys,
+            Roles::TRUST,
+            1
+        )
+        .is_ok()
+    );
+    let extra = signed_by(&both, |h| h.rest.push((Label::Int(9), Value::Null)));
+    assert_eq!(
+        open_multi(&extra, Kind::TrustStore, CAP, &keys, Roles::TRUST, 1),
+        Err(Refusal::Malformed)
+    );
+    let iv = signed_by(&both, |h| h.iv = vec![1, 2, 3]);
+    assert_eq!(
+        open_multi(&iv, Kind::TrustStore, CAP, &keys, Roles::TRUST, 1),
+        Err(Refusal::Malformed)
+    );
+    let crit = signed_by(&both, |h| {
+        h.crit.push(RegisteredLabelWithPrivate::PrivateUse(-65_600))
+    });
+    assert_eq!(
+        open_multi(&crit, Kind::TrustStore, CAP, &keys, Roles::TRUST, 1),
+        Err(Refusal::UnknownCritical)
+    );
+}
+
+#[test]
+fn an_unknown_signer_is_checked_before_it_is_ignored() {
+    let (a, c) = (secret(1), secret(3));
+    let keys = [a.public(Roles::ALL)];
+    let mut signers = vec![
+        (&a, Alg::Ed25519),
+        (&a, Alg::SlhDsaSha2_128s),
+        (&c, Alg::Ed25519),
+    ];
+    signers.sort_by_key(|(s, _)| s.kid());
+    let c_kid = c.kid().to_vec();
+    let mark = |h: &mut Header| h.key_id == c_kid;
+    let crit = signed_by(&signers, |h| {
+        if mark(h) {
+            h.crit.push(RegisteredLabelWithPrivate::PrivateUse(-65_600));
+        }
+    });
+    assert_eq!(
+        open_multi(&crit, Kind::TrustStore, CAP, &keys, Roles::TRUST, 1),
+        Err(Refusal::UnknownCritical)
+    );
+    let unknown_alg = signed_by(&signers, |h| {
+        if mark(h) {
+            h.alg = Some(RegisteredLabelWithPrivate::PrivateUse(-70_000));
+        }
+    });
+    assert_eq!(
+        open_multi(&unknown_alg, Kind::TrustStore, CAP, &keys, Roles::TRUST, 1),
+        Err(Refusal::UnknownAlgorithm)
+    );
+    let short_kid = signed_by(&signers, |h| {
+        if mark(h) {
+            h.key_id.truncate(3);
+        }
+    });
+    assert_eq!(
+        open_multi(&short_kid, Kind::TrustStore, CAP, &keys, Roles::TRUST, 1),
+        Err(Refusal::Malformed)
+    );
+}
+
+#[test]
+fn signatures_must_be_in_kid_then_alg_order() {
+    let (a, b) = (secret(1), secret(2));
+    let keys = [a.public(Roles::ALL), b.public(Roles::ALL)];
+    let sealed = seal_multi(Kind::TrustStore, b"p".to_vec(), &[&b, &a]);
+    assert!(open_multi(&sealed, Kind::TrustStore, CAP, &keys, Roles::TRUST, 2).is_ok());
+    let mut reversed = CoseSign::from_tagged_slice(&sealed).unwrap();
+    reversed.signatures.reverse();
+    let reversed = reversed.to_tagged_vec().unwrap();
+    assert_eq!(
+        open_multi(&reversed, Kind::TrustStore, CAP, &keys, Roles::TRUST, 2),
+        Err(Refusal::NonCanonical)
+    );
+    let halves_swapped = signed_by(&[(&a, Alg::SlhDsaSha2_128s), (&a, Alg::Ed25519)], |_| {});
+    assert_eq!(
+        open_multi(
+            &halves_swapped,
+            Kind::TrustStore,
+            CAP,
+            &keys,
+            Roles::TRUST,
+            1
+        ),
+        Err(Refusal::NonCanonical)
+    );
+}
+
+#[test]
+fn a_repeated_signature_is_refused() {
+    let s = secret(1);
+    let keys = [s.public(Roles::ALL)];
+    let repeated = signed_by(
+        &[
+            (&s, Alg::Ed25519),
+            (&s, Alg::Ed25519),
+            (&s, Alg::SlhDsaSha2_128s),
+        ],
+        |_| {},
+    );
+    assert_eq!(
+        open_multi(&repeated, Kind::TrustStore, CAP, &keys, Roles::TRUST, 1),
+        Err(Refusal::NonCanonical)
+    );
 }
