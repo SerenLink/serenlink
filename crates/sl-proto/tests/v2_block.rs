@@ -240,3 +240,103 @@ fn an_overlong_varint_is_refused() {
         Err(DecodeError::Overflow)
     );
 }
+
+#[test]
+fn scaled_values_round_half_away_from_zero_exactly() {
+    for (x, want) in [
+        (0.499_999_999_999_999_94, 0.0),
+        (-0.499_999_999_999_999_94, 0.0),
+        (2.5, 3.0),
+        (-2.5, -3.0),
+        (4_503_599_627_370_497.0, 4_503_599_627_370_497.0),
+        (-4_503_599_627_370_497.0, -4_503_599_627_370_497.0),
+    ] {
+        let mut b = Block::new(1, 1, 0);
+        b.push_sample(1, Some(0), 0, Value::F64(x));
+        assert_eq!(
+            round_trip(&b).columns[0].samples[0].1,
+            Value::F64(want),
+            "{x}"
+        );
+    }
+}
+
+#[test]
+fn a_decoded_scaled_block_re_encodes_to_the_same_bytes() {
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    for scale in -18i8..=18 {
+        let mut b = Block::new(1, 1, 0);
+        for i in 0..200u64 {
+            let r = next();
+            let magnitude = 10f64.powi((r % 40) as i32 - 20);
+            let x = (r >> 11) as f64 / (1u64 << 53) as f64
+                * magnitude
+                * if r & 1 == 0 { 1.0 } else { -1.0 };
+            b.push_sample(1, Some(scale), i, Value::F64(x));
+            b.push_sample(2, Some(scale), i, Value::F32(x as f32));
+        }
+        let once = encoded(&b);
+        let twice = encoded(&Block::decode_bounded(&once, u32::MAX).unwrap());
+        assert_eq!(once, twice, "scale {scale}");
+    }
+}
+
+/// A block of one column of one scaled sample at time 0, its value `q` units.
+fn one_scaled_sample(value_type: ValueType, scale: i8, q: u64) -> Vec<u8> {
+    let mut buf = vec![
+        2,
+        1,
+        1,
+        0,
+        0,
+        0,
+        0,
+        0,
+        1,
+        1,
+        value_type as u8,
+        1,
+        1,
+        scale as u8,
+        0,
+        0,
+    ];
+    let mut z = q << 1; // q is non-negative here: zigzag is q * 2.
+    loop {
+        let byte = (z & 0x7f) as u8;
+        z >>= 7;
+        if z == 0 {
+            buf.push(byte);
+            break;
+        }
+        buf.push(byte | 0x80);
+    }
+    buf.push(0);
+    buf
+}
+
+#[test]
+fn a_scaled_value_that_would_re_encode_differently_is_refused() {
+    let ok = one_scaled_sample(ValueType::F32, 0, 1 << 24);
+    assert!(Block::decode_bounded(&ok, u32::MAX).is_ok());
+    // 2^24 + 1 units decode to the f32 2^24, which re-encodes as 2^24.
+    let f32_inexact = one_scaled_sample(ValueType::F32, 0, (1 << 24) + 1);
+    assert_eq!(
+        Block::decode_bounded(&f32_inexact, u32::MAX),
+        Err(DecodeError::Overflow)
+    );
+    // Beyond the scaled range the encoder writes raw, so scaled units there are not canonical.
+    let too_big = one_scaled_sample(ValueType::F64, 0, 9_000_000_000_000_001);
+    assert_eq!(
+        Block::decode_bounded(&too_big, u32::MAX),
+        Err(DecodeError::Overflow)
+    );
+    let at_limit = one_scaled_sample(ValueType::F64, 0, 9_000_000_000_000_000);
+    assert!(Block::decode_bounded(&at_limit, u32::MAX).is_ok());
+}

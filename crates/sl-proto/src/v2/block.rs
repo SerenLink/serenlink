@@ -124,12 +124,18 @@ fn pow10(exp: u8) -> f64 {
     p
 }
 
-/// Round half away from zero, without `std`.
-fn round(x: f64) -> f64 {
-    if x >= 0.0 {
-        (x + 0.5) as i64 as f64
+/// Round half away from zero, without `std`. `x` is within `MAX_SCALED`, where every integer
+/// is an f64, so the truncation and the fraction are exact (`x + 0.5` is not: it rounds
+/// 0.49999999999999994 up and odd integers above 2^52 to even).
+fn round(x: f64) -> i64 {
+    let t = x as i64;
+    let f = x - t as f64;
+    if f >= 0.5 {
+        t + 1
+    } else if f <= -0.5 {
+        t - 1
     } else {
-        (x - 0.5) as i64 as f64
+        t
     }
 }
 
@@ -139,7 +145,7 @@ fn to_units(x: f64, scale: i8) -> Option<i64> {
     if !q.is_finite() || !(-MAX_SCALED..=MAX_SCALED).contains(&q) {
         return None;
     }
-    Some(round(q) as i64)
+    Some(round(q))
 }
 
 fn from_units(q: i64, scale: i8) -> f64 {
@@ -149,6 +155,21 @@ fn from_units(q: i64, scale: i8) -> f64 {
     } else {
         q as f64 * p
     }
+}
+
+/// The value `q` units decode to, if they re-encode as `q`: a value type that cannot hold
+/// `q` exactly (an f32 above 2^24 units) or units beyond `MAX_SCALED` would give a second
+/// encoding, so the encoder writes such a column raw and the decoder refuses them.
+fn from_units_exact(q: i64, scale: i8, value_type: ValueType) -> Option<Value> {
+    let x = from_units(q, scale);
+    let (value, back) = match value_type {
+        ValueType::F32 => {
+            let x = x as f32;
+            (Value::F32(x), to_units(f64::from(x), scale))
+        }
+        _ => (Value::F64(x), to_units(x, scale)),
+    };
+    (back == Some(q)).then_some(value)
 }
 
 /// The column as scaled integers, if it declares a scale and every value fits.
@@ -167,6 +188,7 @@ fn scaled(c: &Column) -> Option<(i8, Vec<i64>)> {
             Value::F32(x) => to_units(f64::from(*x), scale),
             _ => None,
         })
+        .map(|q| q.filter(|q| from_units_exact(*q, scale, c.value_type).is_some()))
         .collect::<Option<Vec<_>>>()?;
     Some((scale, units))
 }
@@ -454,11 +476,8 @@ impl Block {
                 Some(s) => r
                     .series(n)?
                     .into_iter()
-                    .map(|q| match value_type {
-                        ValueType::F32 => Value::F32(from_units(q, s) as f32),
-                        _ => Value::F64(from_units(q, s)),
-                    })
-                    .collect(),
+                    .map(|q| from_units_exact(q, s, value_type).ok_or(DecodeError::Overflow))
+                    .collect::<Result<_, _>>()?,
                 None => decode_raw(&mut r, value_type, n)?,
             };
             block.columns.push(Column {
