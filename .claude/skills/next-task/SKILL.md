@@ -34,10 +34,12 @@ stop and comment on the issue rather than guess.
   cannot run commands non-interactively, so say so in the PR).
   Fix what holds up (superpowers:receiving-code-review); note what you rejected and why in the PR.
 - `scripts/project.py set <issue-url> Status="In review"`.
+- Merge: `gh pr merge --auto --rebase` (rebase merges only here: a squash commit would be
+  authored with an account email, not the commits' noreply address). It completes on its own
+  once CI is green and, for a gated PR, once the owner approves.
 - **Owner gate.** If the PR touches a CODEOWNERS path (`.github/CODEOWNERS`) or the issue has the
-  label `owner-gate`, stop here: the owner merges. Otherwise, once CI is green:
-  `gh pr merge --auto --rebase` (this public repo allows rebase merges only: a squash commit
-  would be authored with the account's email, not the commits' noreply address).
+  label `owner-gate`: `gh pr edit <n> --add-reviewer SerenLink/owners --add-label owner-gate`,
+  and stop. Never bypass a rule; you can't (you act as the `serenlink-agent` App).
 - When the PR is merged: `scripts/project.py set <issue-url> Status=Done` (closing the issue
   does not move the card).
 - Report: the PR URL, the checks run with their results, and anything left open.
