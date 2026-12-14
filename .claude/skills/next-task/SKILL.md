@@ -9,6 +9,8 @@ what and why. An issue only links to them. If an issue and its spec disagree, th
 stop and comment on the issue rather than guess.
 
 ## 1. Pick
+- First `scripts/project.py sweep`: it moves In review issues whose PR has merged to Done, since
+  the owner may merge after the session that opened the PR has gone.
 - Given an issue URL, take that one. Otherwise `scripts/project.py next --repo serenlink/serenlink`
   (it refuses when 3 issues are already In progress, and skips issues whose `Blocked by:` are open).
 - Read the issue, then **everything it links** (plan task, spec section, ADRs). The plan task is
@@ -42,7 +44,7 @@ stop and comment on the issue rather than guess.
   label `owner-gate`: `gh pr edit <n> --add-reviewer SerenLink/owners --add-label owner-gate`,
   and stop. Never bypass a rule; you can't (you act as the `serenlink-agent` App).
 - When the PR is merged: `scripts/project.py set <issue-url> Status=Done` (closing the issue
-  does not move the card).
+  does not move the card; if you are gone by then, the next session's sweep does it).
 - Report: the PR URL, the checks run with their results, and anything left open.
 
 ## The same change in the other repo

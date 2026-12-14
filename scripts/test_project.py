@@ -94,5 +94,36 @@ class Blockers(unittest.TestCase):
             self.assertEqual(project.blockers(issue), [f'{REPO}#99'])
 
 
+def item(status, state, merged):
+    """A Project item as `items()` returns it; `merged` holds one flag per closing PR."""
+    return {'item': f'I_{status}_{state}', 'url': f'https://github.com/{REPO}/issues/1', 'state': state,
+            'fields': {'Status': status} if status else {}, 'prs': [{'merged': m} for m in merged]}
+
+
+class Sweep(unittest.TestCase):
+    def test_closed_in_review_with_a_merged_pr_is_done(self):
+        self.assertTrue(project.sweepable(item('In review', 'CLOSED', [True])))
+        self.assertTrue(project.sweepable(item('In review', 'CLOSED', [False, True])))
+
+    def test_anything_else_stays(self):
+        for i in (item('In review', 'OPEN', [True]),       # merged, but work left on the issue
+                  item('In review', 'CLOSED', [False]),    # PR closed unmerged
+                  item('In review', 'CLOSED', []),         # closed by hand, no PR
+                  item('In progress', 'CLOSED', [True]),   # never handed over
+                  item('Done', 'CLOSED', [True]),
+                  item(None, 'CLOSED', [True])):
+            with self.subTest(i=i):
+                self.assertFalse(project.sweepable(i))
+
+    def test_sweep_sets_done_on_sweepable_items_only(self):
+        done, stays = item('In review', 'CLOSED', [True]), item('In review', 'OPEN', [True])
+        with mock.patch.object(project, 'items', return_value=[done, stays]), \
+             mock.patch.object(project, 'project', return_value=('P', {})), \
+             mock.patch.object(project, 'set_fields') as set_fields, \
+             mock.patch('builtins.print'):
+            project.main(['sweep'])
+        set_fields.assert_called_once_with('P', {}, done['item'], ['Status=Done'])
+
+
 if __name__ == '__main__':
     unittest.main()
