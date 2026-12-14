@@ -40,13 +40,16 @@ pub fn pack(out: &mut Vec<u8>, values: &[u64]) {
     }
 }
 
-/// Read `n` values at `*pos`. The caller bounds `n` (a block's record allowance).
+/// Read `n` values at `*pos`. The caller bounds `n` (a block's record allowance). A width
+/// other than the smallest that holds the largest value is refused as `BadTag(width)`, so a
+/// run has exactly one encoding (an empty run is width 0).
 pub fn unpack(buf: &[u8], pos: &mut usize, n: usize) -> Result<Vec<u64>, DecodeError> {
-    let width = *buf.get(*pos).ok_or(DecodeError::Truncated)?;
+    let tag = *buf.get(*pos).ok_or(DecodeError::Truncated)?;
     *pos += 1;
-    if width > 64 {
-        return Err(DecodeError::BadTag(width));
+    if tag > 64 || (n == 0 && tag > 0) {
+        return Err(DecodeError::BadTag(tag));
     }
+    let width = tag;
     if width == 0 {
         return Ok(vec![0; n]);
     }
@@ -74,6 +77,10 @@ pub fn unpack(buf: &[u8], pos: &mut usize, n: usize) -> Result<Vec<u64>, DecodeE
     }
     if acc != 0 {
         return Err(DecodeError::Trailing);
+    }
+    let max = out.iter().copied().max().unwrap_or(0);
+    if 64 - max.leading_zeros() != width {
+        return Err(DecodeError::BadTag(tag));
     }
     Ok(out)
 }

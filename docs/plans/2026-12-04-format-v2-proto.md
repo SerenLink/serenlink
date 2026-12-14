@@ -2460,7 +2460,11 @@ fn round_trip(values: &[u64]) -> Vec<u8> {
 #[test]
 fn values_round_trip_at_every_width() {
     for width in 0..=64u32 {
-        let max = if width == 0 { 0 } else { u64::MAX >> (64 - width) };
+        let max = if width == 0 {
+            0
+        } else {
+            u64::MAX >> (64 - width)
+        };
         round_trip(&[0, max, max / 2, 1.min(max), max]);
     }
 }
@@ -2501,7 +2505,26 @@ fn a_width_over_64_is_refused() {
 #[test]
 fn nonzero_padding_is_refused() {
     // width 1, one value 1, padding bits set.
-    assert_eq!(unpack(&[1, 0b1111_1111], &mut 0, 1), Err(DecodeError::Trailing));
+    assert_eq!(
+        unpack(&[1, 0b1111_1111], &mut 0, 1),
+        Err(DecodeError::Trailing)
+    );
+}
+
+#[test]
+fn a_wider_width_than_needed_is_refused() {
+    // [1] packs at width 1, [0] at width 0: any wider width is another encoding.
+    assert_eq!(unpack(&[8, 0x01], &mut 0, 1), Err(DecodeError::BadTag(8)));
+    assert_eq!(
+        unpack(&[64, 0, 0, 0, 0, 0, 0, 0, 0], &mut 0, 1),
+        Err(DecodeError::BadTag(64))
+    );
+}
+
+#[test]
+fn an_empty_run_is_width_zero_only() {
+    assert_eq!(round_trip(&[]), [0]);
+    assert_eq!(unpack(&[1], &mut 0, 0), Err(DecodeError::BadTag(1)));
 }
 ```
 
@@ -2535,7 +2558,11 @@ pub fn unzigzag(u: u64) -> i64 {
 }
 
 pub fn pack(out: &mut Vec<u8>, values: &[u64]) {
-    let width = values.iter().copied().max().map_or(0, |m| 64 - m.leading_zeros());
+    let width = values
+        .iter()
+        .copied()
+        .max()
+        .map_or(0, |m| 64 - m.leading_zeros());
     out.push(width as u8);
     if width == 0 {
         return;
@@ -2555,13 +2582,16 @@ pub fn pack(out: &mut Vec<u8>, values: &[u64]) {
     }
 }
 
-/// Read `n` values at `*pos`. The caller bounds `n` (a block's record allowance).
+/// Read `n` values at `*pos`. The caller bounds `n` (a block's record allowance). A width
+/// other than the smallest that holds the largest value is refused as `BadTag(width)`, so a
+/// run has exactly one encoding (an empty run is width 0).
 pub fn unpack(buf: &[u8], pos: &mut usize, n: usize) -> Result<Vec<u64>, DecodeError> {
-    let width = *buf.get(*pos).ok_or(DecodeError::Truncated)?;
+    let tag = *buf.get(*pos).ok_or(DecodeError::Truncated)?;
     *pos += 1;
-    if width > 64 {
-        return Err(DecodeError::BadTag(width));
+    if tag > 64 || (n == 0 && tag > 0) {
+        return Err(DecodeError::BadTag(tag));
     }
+    let width = tag;
     if width == 0 {
         return Ok(vec![0; n]);
     }
@@ -2570,7 +2600,11 @@ pub fn unpack(buf: &[u8], pos: &mut usize, n: usize) -> Result<Vec<u64>, DecodeE
     if need > (buf.len() - *pos) as u128 {
         return Err(DecodeError::Truncated);
     }
-    let mask = if width == 64 { u64::MAX } else { (1u64 << width) - 1 };
+    let mask = if width == 64 {
+        u64::MAX
+    } else {
+        (1u64 << width) - 1
+    };
     let mut out = Vec::with_capacity(n);
     let (mut acc, mut bits) = (0u128, 0u32);
     for _ in 0..n {
@@ -2586,6 +2620,10 @@ pub fn unpack(buf: &[u8], pos: &mut usize, n: usize) -> Result<Vec<u64>, DecodeE
     if acc != 0 {
         return Err(DecodeError::Trailing);
     }
+    let max = out.iter().copied().max().unwrap_or(0);
+    if 64 - max.leading_zeros() != width {
+        return Err(DecodeError::BadTag(tag));
+    }
     Ok(out)
 }
 ```
@@ -2593,7 +2631,7 @@ pub fn unpack(buf: &[u8], pos: &mut usize, n: usize) -> Result<Vec<u64>, DecodeE
 - [ ] **Step 4: Run the tests and the no_std check**
 
 Run: `nix develop -c bash -c 'cargo test -p sl-proto --test v2_bitpack && cargo check --no-default-features -p sl-proto -p sl-core'`
-Expected: 7 tests pass; check clean.
+Expected: 9 tests pass; check clean.
 
 - [ ] **Step 5: Commit**
 
