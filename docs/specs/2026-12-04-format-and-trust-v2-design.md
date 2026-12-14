@@ -266,7 +266,7 @@ removes most of the 37 % repeated rows seen in `sl` (memory: sl dedup later).
 ### 3.3 Frames: upload, acknowledgement and signature
 
 A **frame** carries one class's sealed blocks: up to 60 s of them, plus any backlog, up to
-256 KiB before compression. It is a COSE_Sign1 signed by the device key:
+256 KiB before compression and 65,536 records in all. It is a COSE_Sign1 signed by the device key:
 
 - protected header: `alg`, `kid`, content type `frame`;
 - payload: a CBOR header, then the blocks.
@@ -286,6 +286,9 @@ first block and after the last, compression id, the boot ids covered.
   per frame.
 - **Header against blocks.** A verifier decodes every block: its record count must equal the
   count the frame gives it, and its boot must be one the header lists.
+- **Record cap.** The counts the frame gives its blocks sum to at most 65,536, and a verifier
+  refuses a frame over it before decoding a block. Bytes alone cannot bound a frame: a packed
+  run of equal values takes about a byte for any number of samples.
 - **Hashes.** Block and chain hashes in v2 are full SHA-256 with a domain prefix
   (`serenlink/v2/block\0`, `serenlink/v2/chain\0`), not v1's truncated hashes, because the
   device's owner chooses what is hashed and continuity must not rest on a 128-bit collision bound.
