@@ -5,6 +5,7 @@ pub use coset;
 
 pub mod alg;
 pub mod cbor;
+pub mod manifest;
 pub mod refusal;
 pub mod release;
 pub mod signed;
