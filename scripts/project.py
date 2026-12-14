@@ -7,10 +7,13 @@
     project.py set <issue-url> <Field>=<Option> ...  set single-select fields on an issue's item
     project.py add <issue-url> <Field>=<Option> ...  add an issue to the Project, then set fields
     project.py show <issue-url>                      an issue's field values
+    project.py sweep                                 move In review issues whose PR has merged to Done
 
 Pick order: Priority (Urgent, High, Normal, Low), then Phase (M0 first), then issue number.
 An issue is skipped while any issue named on a `Blocked by:` line of its body is still open.
 Field and option ids are looked up by name on every run, so nothing here goes stale.
+Sweep moves an In review issue to Done once it is closed and a PR that closes it has merged; the
+owner may merge long after the agent that opened the PR has gone, and closing does not move a card.
 """
 import json, re, subprocess, sys
 
@@ -44,7 +47,8 @@ def items():
     while True:
         q = '''query($org:String!,$n:Int!,$after:String){organization(login:$org){projectV2(number:$n){
           items(first:100,after:$after){pageInfo{hasNextPage endCursor} nodes{id
-            content{... on Issue{url number title state body repository{nameWithOwner}}}
+            content{... on Issue{url number title state body repository{nameWithOwner}
+              closedByPullRequestsReferences(first:5,includeClosedPrs:true){nodes{merged}}}}
             fieldValues(first:30){nodes{... on ProjectV2ItemFieldSingleSelectValue{name
               field{... on ProjectV2SingleSelectField{name}}}}}}}}}}'''
         vars = dict(org=ORG, n=NUMBER)
@@ -56,7 +60,8 @@ def items():
             if not c or 'url' not in c:
                 continue  # draft items and pull requests are not work items
             vals = {v['field']['name']: v['name'] for v in node['fieldValues']['nodes'] if v and 'field' in v}
-            out.append(dict(item=node['id'], **c, fields=vals))
+            prs = c.pop('closedByPullRequestsReferences')['nodes']
+            out.append(dict(item=node['id'], **c, fields=vals, prs=prs))
         if not page['pageInfo']['hasNextPage']:
             return out
         after = page['pageInfo']['endCursor']
@@ -114,6 +119,12 @@ def ready(args):
     return out
 
 
+def sweepable(i):
+    """In review, closed, and closed by a merged PR: the work has landed."""
+    return (i['fields'].get('Status') == 'In review' and i['state'] == 'CLOSED'
+            and any(p['merged'] for p in i['prs']))
+
+
 def find(url):
     for i in items():
         if i['url'] == url:
@@ -154,6 +165,13 @@ def main(argv):
         for i in items():
             if i['state'] == 'OPEN' and i['fields'].get('Status') == 'In progress':
                 print(f"{i['url']}  {i['title']}")
+    elif cmd == 'sweep':
+        done = [i for i in items() if sweepable(i)]
+        if done:
+            pid, fields = project()
+        for i in done:
+            set_fields(pid, fields, i['item'], ['Status=Done'])
+            print(f"{i['url']}: Status=Done")
     elif cmd == 'show':
         i = find(args[0]); print(json.dumps(i['fields'], indent=2))
     elif cmd == 'set':
