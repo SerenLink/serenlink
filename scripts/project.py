@@ -142,6 +142,7 @@ def main(argv):
         i = find(args[0]); print(json.dumps(i['fields'], indent=2))
     elif cmd == 'set':
         pid, fields = project(); set_fields(pid, fields, find(args[0])['item'], args[1:])
+        print(f"{args[0]}: {', '.join(args[1:])}")
     elif cmd == 'add':
         pid, fields = project()
         m = re.match(r'https://github\.com/([\w.-]+/[\w.-]+)/issues/(\d+)$', args[0]) or sys.exit('need an issue URL')

@@ -18,7 +18,9 @@ stop and comment on the issue rather than guess.
   `gh issue edit <n> --add-assignee @me`.
 
 ## 2. Work
-- New worktree from up-to-date `main`, branch `<issue-number>-<short-slug>`.
+- New worktree with its own branch, not tracking main (so a bare `git push` can never hit main):
+  `git fetch && git worktree add --no-track -b <n>-<slug> .claude/worktrees/<n>-<slug> origin/main`,
+  then `git push -u origin <n>-<slug>` on first push.
 - Test first (superpowers:test-driven-development): the failing test, then the code.
 - Run the checks CI runs (AGENTS.md, "Commands") before every commit. One logical change per commit;
   message style `<crate or area>: <what>`; no Claude co-author or session trailers.
@@ -28,14 +30,22 @@ stop and comment on the issue rather than guess.
 ## 3. Hand over
 - Push and open a PR: title as the issue, body from the PR template, `Closes <issue-url>`.
 - Review: dispatch a Claude code-review agent on the diff (superpowers:requesting-code-review),
-  and run Copilot CLI as a second model (`copilot -p "Review this diff for bugs: $(git diff main...)"`).
+  and run Copilot CLI as a second model (`copilot -p "Review this diff for bugs: $(git diff origin/main...HEAD)"`; it reads the diff but
+  cannot run commands non-interactively, so say so in the PR).
   Fix what holds up (superpowers:receiving-code-review); note what you rejected and why in the PR.
 - `scripts/project.py set <issue-url> Status="In review"`.
 - **Owner gate.** If the PR touches a CODEOWNERS path (`.github/CODEOWNERS`) or the issue has the
   label `owner-gate`, stop here: the owner merges. Otherwise, once CI is green:
   `gh pr merge --auto --rebase` (this public repo allows rebase merges only: a squash commit
   would be authored with the account's email, not the commits' noreply address).
+- When the PR is merged: `scripts/project.py set <issue-url> Status=Done` (closing the issue
+  does not move the card).
 - Report: the PR URL, the checks run with their results, and anything left open.
+
+## The same change in the other repo
+`scripts/project.py`, `scripts/check-agent-docs.py`, the templates and this skill exist in both
+repos. If the issue says to port a change, open a second PR in the other repo, rebased on its
+`origin/main`, and link the two PRs to each other.
 
 ## Never
 - Change a spec, an ADR or a committed test vector to make code pass.
