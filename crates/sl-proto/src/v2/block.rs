@@ -1,0 +1,718 @@
+//! Block codec v2 (spec 3.1, ADR 0007). A block is sealed every 5 s per class. Integer
+//! sequences (times as offsets from the block's base, integers, positions, scaled floats) are
+//! written as a series: the first value as a zigzag varint, then the deltas, zigzagged and bit
+//! packed. A float column whose signal declares a decimal resolution (`scale`) is written as
+//! integers in units of 10^scale; if any value is not finite or out of range the column is
+//! written raw (XOR with the previous value, as v1). Varints must be in their shortest form,
+//! so a block has exactly one encoding. Defines carry `scale` and `heartbeat_ms` (spec 3.2); anchors
+//! carry validity and leap flags. Section 5 holds logbook entries (ADR 0015): service, crew,
+//! laid-up periods, incidents and notes, signed and receipted like instrument data.
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+
+use super::bitpack::{pack, unpack, unzigzag, zigzag};
+use crate::error::DecodeError;
+use crate::record::{AnchorSource, Gap, GapReason, Kind};
+use crate::value::{Value, ValueType};
+use crate::varint::{get_u64, put_u64};
+
+pub const BLOCK_VERSION: u8 = 2;
+pub const MAX_BLOCK_BYTES: usize = crate::block::MAX_BLOCK_BYTES;
+pub const DEFAULT_HEARTBEAT_MS: u32 = 60_000;
+/// 10^18 is the largest power of ten an i64 holds.
+pub const MAX_SCALE: i8 = 18;
+pub const MAX_ENTRY_TEXT: usize = 1024;
+pub const MAX_ATTACHMENTS: usize = 8;
+/// Scaled integers stay within this, where an f64 is still exact.
+const MAX_SCALED: f64 = 9.0e15;
+const NO_SCALE: u8 = 0x80;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Define {
+    pub local_id: u32,
+    pub stable_key: u64,
+    pub path: String,
+    pub source: u64,
+    pub value_type: ValueType,
+    pub unit: String,
+    pub kind: Kind,
+    pub scale: Option<i8>,
+    pub heartbeat_ms: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Leap {
+    None = 0,
+    Insert = 1,
+    Delete = 2,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TimeAnchor {
+    pub mono_ms: u64,
+    pub utc_ms: u64,
+    pub source: AnchorSource,
+    pub quality: u8,
+    pub valid: bool,
+    pub leap: Leap,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum EntryKind {
+    Note = 1,
+    Service = 2,
+    Crew = 3,
+    LaidUpStart = 4,
+    LaidUpEnd = 5,
+    Incident = 6,
+}
+
+impl EntryKind {
+    pub fn from_u8(v: u8) -> Option<EntryKind> {
+        Some(match v {
+            1 => EntryKind::Note,
+            2 => EntryKind::Service,
+            3 => EntryKind::Crew,
+            4 => EntryKind::LaidUpStart,
+            5 => EntryKind::LaidUpEnd,
+            6 => EntryKind::Incident,
+            _ => return None,
+        })
+    }
+}
+
+/// A logbook entry made on board. `utc_ms` is the time the user gave (an entry may describe
+/// an earlier event); `mono_ms` is when it was entered. Attachments are SHA-256 hashes of
+/// files kept elsewhere (invoices, photos).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Entry {
+    pub mono_ms: u64,
+    pub utc_ms: u64,
+    pub kind: EntryKind,
+    pub text: String,
+    pub attachments: Vec<[u8; 32]>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Column {
+    pub local_id: u32,
+    pub value_type: ValueType,
+    pub scale: Option<i8>,
+    pub samples: Vec<(u64, Value)>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Block {
+    pub boot_id: u32,
+    pub table_version: u32,
+    pub base_mono_ms: u64,
+    pub defines: Vec<Define>,
+    pub anchors: Vec<TimeAnchor>,
+    pub gaps: Vec<Gap>,
+    pub entries: Vec<Entry>,
+    pub columns: Vec<Column>,
+}
+
+fn pow10(exp: u8) -> f64 {
+    let mut p = 1.0f64;
+    for _ in 0..exp {
+        p *= 10.0;
+    }
+    p
+}
+
+/// Round half away from zero, without `std`.
+fn round(x: f64) -> f64 {
+    if x >= 0.0 {
+        (x + 0.5) as i64 as f64
+    } else {
+        (x - 0.5) as i64 as f64
+    }
+}
+
+fn to_units(x: f64, scale: i8) -> Option<i64> {
+    let p = pow10(scale.unsigned_abs());
+    let q = if scale <= 0 { x * p } else { x / p };
+    if !q.is_finite() || !(-MAX_SCALED..=MAX_SCALED).contains(&q) {
+        return None;
+    }
+    Some(round(q) as i64)
+}
+
+fn from_units(q: i64, scale: i8) -> f64 {
+    let p = pow10(scale.unsigned_abs());
+    if scale <= 0 {
+        q as f64 / p
+    } else {
+        q as f64 * p
+    }
+}
+
+/// The column as scaled integers, if it declares a scale and every value fits.
+fn scaled(c: &Column) -> Option<(i8, Vec<i64>)> {
+    let scale = c.scale?;
+    if !(-MAX_SCALE..=MAX_SCALE).contains(&scale)
+        || !matches!(c.value_type, ValueType::F32 | ValueType::F64)
+    {
+        return None;
+    }
+    let units = c
+        .samples
+        .iter()
+        .map(|(_, v)| match v {
+            Value::F64(x) => to_units(*x, scale),
+            Value::F32(x) => to_units(f64::from(*x), scale),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some((scale, units))
+}
+
+/// A series of integers: the first as a zigzag varint, then the deltas between neighbours,
+/// zigzagged and bit packed. Writing the first value apart keeps a large starting value (a
+/// latitude, an engine-hours counter) from widening every delta of the column.
+fn put_series(out: &mut Vec<u8>, values: &[i64]) {
+    let Some((first, rest)) = values.split_first() else {
+        return;
+    };
+    put_u64(out, zigzag(*first));
+    let mut prev = *first;
+    let deltas: Vec<u64> = rest
+        .iter()
+        .map(|x| {
+            let d = zigzag(x.wrapping_sub(prev));
+            prev = *x;
+            d
+        })
+        .collect();
+    pack(out, &deltas);
+}
+
+fn varint_len(v: u64) -> usize {
+    (64 - (v | 1).leading_zeros() as usize).div_ceil(7)
+}
+
+/// A LEB128 varint in its shortest form only, so one block or frame has one encoding.
+pub(crate) fn get_varint(buf: &[u8], pos: &mut usize) -> Result<u64, DecodeError> {
+    let start = *pos;
+    let v = get_u64(buf, pos)?;
+    if *pos - start != varint_len(v) {
+        return Err(DecodeError::Overflow);
+    }
+    Ok(v)
+}
+
+fn put_str(out: &mut Vec<u8>, s: &str) {
+    put_u64(out, s.len() as u64);
+    out.extend_from_slice(s.as_bytes());
+}
+
+impl Block {
+    pub fn new(boot_id: u32, table_version: u32, base_mono_ms: u64) -> Self {
+        Self {
+            boot_id,
+            table_version,
+            base_mono_ms,
+            ..Self::default()
+        }
+    }
+
+    pub fn record_count(&self) -> u32 {
+        let samples: usize = self.columns.iter().map(|c| c.samples.len()).sum();
+        (self.defines.len() + self.anchors.len() + self.gaps.len() + self.entries.len() + samples)
+            as u32
+    }
+
+    /// Append to the last column of this signal if it has the same type and scale, else
+    /// start a new one.
+    pub fn push_sample(&mut self, local_id: u32, scale: Option<i8>, mono_ms: u64, value: Value) {
+        let value_type = value.value_type();
+        match self.columns.iter().rposition(|c| c.local_id == local_id) {
+            Some(i)
+                if self.columns[i].value_type == value_type && self.columns[i].scale == scale =>
+            {
+                self.columns[i].samples.push((mono_ms, value));
+            }
+            _ => self.columns.push(Column {
+                local_id,
+                value_type,
+                scale,
+                samples: vec![(mono_ms, value)],
+            }),
+        }
+    }
+
+    pub fn encode(&self, out: &mut Vec<u8>) {
+        out.push(BLOCK_VERSION);
+        put_u64(out, u64::from(self.boot_id));
+        put_u64(out, u64::from(self.table_version));
+        put_u64(out, self.base_mono_ms);
+
+        put_u64(out, self.defines.len() as u64);
+        for d in &self.defines {
+            put_u64(out, u64::from(d.local_id));
+            put_u64(out, d.stable_key);
+            put_str(out, &d.path);
+            put_u64(out, d.source);
+            out.push(d.value_type as u8);
+            put_str(out, &d.unit);
+            out.push(d.kind as u8);
+            out.push(d.scale.map_or(NO_SCALE, |s| s as u8));
+            put_u64(out, u64::from(d.heartbeat_ms));
+        }
+
+        put_u64(out, self.anchors.len() as u64);
+        for a in &self.anchors {
+            put_u64(out, a.mono_ms);
+            put_u64(out, a.utc_ms);
+            out.push(a.source as u8);
+            out.push(a.quality);
+            out.push(u8::from(a.valid) | (a.leap as u8) << 1);
+        }
+
+        put_u64(out, self.gaps.len() as u64);
+        for g in &self.gaps {
+            out.push(g.reason as u8);
+            out.push(g.lost_class);
+            put_u64(out, u64::from(g.from_boot));
+            put_u64(out, g.from_mono_ms);
+            put_u64(out, g.to_mono_ms);
+            put_u64(out, g.lost_first_seq);
+            put_u64(out, g.lost_records);
+        }
+
+        // Section 5: logbook entries.
+        put_u64(out, self.entries.len() as u64);
+        for e in &self.entries {
+            put_u64(out, e.mono_ms);
+            put_u64(out, e.utc_ms);
+            out.push(e.kind as u8);
+            put_str(out, &e.text);
+            put_u64(out, e.attachments.len() as u64);
+            for a in &e.attachments {
+                out.extend_from_slice(a);
+            }
+        }
+
+        put_u64(out, self.columns.len() as u64);
+        for c in &self.columns {
+            put_u64(out, u64::from(c.local_id));
+            out.push(c.value_type as u8);
+            put_u64(out, c.samples.len() as u64);
+            let scaled = scaled(c);
+            match &scaled {
+                Some((scale, _)) => {
+                    out.push(1);
+                    out.push(*scale as u8);
+                }
+                None => out.push(0),
+            }
+            let times: Vec<i64> = c
+                .samples
+                .iter()
+                .map(|(t, _)| t.wrapping_sub(self.base_mono_ms) as i64)
+                .collect();
+            put_series(out, &times);
+            match scaled {
+                Some((_, units)) => put_series(out, &units),
+                None => encode_raw(out, c),
+            }
+        }
+    }
+
+    pub fn decode_bounded(buf: &[u8], max_records: u32) -> Result<Block, DecodeError> {
+        let mut r = Reader {
+            buf,
+            pos: 0,
+            records_left: u64::from(max_records),
+        };
+        let version = r.u8()?;
+        if version != BLOCK_VERSION {
+            return Err(DecodeError::BadTag(version));
+        }
+        let mut block = Block::new(r.u32()?, r.u32()?, r.u64()?);
+
+        for _ in 0..r.records()? {
+            let local_id = r.u32()?;
+            let stable_key = r.u64()?;
+            let path = r.string()?;
+            let source = r.u64()?;
+            let value_type = r.value_type()?;
+            let unit = r.string()?;
+            let kind = r.u8()?;
+            let kind = Kind::from_u8(kind).ok_or(DecodeError::BadTag(kind))?;
+            let scale = r.scale_byte()?;
+            let heartbeat_ms = r.u32()?;
+            block.defines.push(Define {
+                local_id,
+                stable_key,
+                path,
+                source,
+                value_type,
+                unit,
+                kind,
+                scale,
+                heartbeat_ms,
+            });
+        }
+
+        for _ in 0..r.records()? {
+            let mono_ms = r.u64()?;
+            let utc_ms = r.u64()?;
+            let source = r.u8()?;
+            let source = AnchorSource::from_u8(source).ok_or(DecodeError::BadTag(source))?;
+            let quality = r.u8()?;
+            let flags = r.u8()?;
+            let leap = match (flags >> 1) & 0b11 {
+                0 => Leap::None,
+                1 => Leap::Insert,
+                2 => Leap::Delete,
+                _ => return Err(DecodeError::BadTag(flags)),
+            };
+            if flags & !0b111 != 0 {
+                return Err(DecodeError::BadTag(flags));
+            }
+            block.anchors.push(TimeAnchor {
+                mono_ms,
+                utc_ms,
+                source,
+                quality,
+                valid: flags & 1 == 1,
+                leap,
+            });
+        }
+
+        for _ in 0..r.records()? {
+            let reason = r.u8()?;
+            let reason = GapReason::from_u8(reason).ok_or(DecodeError::BadTag(reason))?;
+            block.gaps.push(Gap {
+                reason,
+                lost_class: r.u8()?,
+                from_boot: r.u32()?,
+                from_mono_ms: r.u64()?,
+                to_mono_ms: r.u64()?,
+                lost_first_seq: r.u64()?,
+                lost_records: r.u64()?,
+            });
+        }
+
+        for _ in 0..r.records()? {
+            let mono_ms = r.u64()?;
+            let utc_ms = r.u64()?;
+            let kind = r.u8()?;
+            let kind = EntryKind::from_u8(kind).ok_or(DecodeError::BadTag(kind))?;
+            let text = r.string()?;
+            if text.len() > MAX_ENTRY_TEXT {
+                return Err(DecodeError::BadLength);
+            }
+            let n = r.u64()?;
+            if n > MAX_ATTACHMENTS as u64 {
+                return Err(DecodeError::BadLength);
+            }
+            let mut attachments = Vec::with_capacity(n as usize);
+            for _ in 0..n {
+                let mut a = [0u8; 32];
+                a.copy_from_slice(r.bytes(32)?);
+                attachments.push(a);
+            }
+            block.entries.push(Entry {
+                mono_ms,
+                utc_ms,
+                kind,
+                text,
+                attachments,
+            });
+        }
+
+        for _ in 0..r.count()? {
+            let local_id = r.u32()?;
+            let value_type = r.value_type()?;
+            let n = r.records()?;
+            let scale = match r.u8()? {
+                0 => None,
+                1 => {
+                    let s = r.u8()? as i8;
+                    if !(-MAX_SCALE..=MAX_SCALE).contains(&s)
+                        || !matches!(value_type, ValueType::F32 | ValueType::F64)
+                    {
+                        return Err(DecodeError::BadTag(s as u8));
+                    }
+                    Some(s)
+                }
+                other => return Err(DecodeError::BadTag(other)),
+            };
+            let base = block.base_mono_ms;
+            let times: Vec<u64> = r
+                .series(n)?
+                .into_iter()
+                .map(|t| base.wrapping_add(t as u64))
+                .collect();
+            let values = match scale {
+                Some(s) => r
+                    .series(n)?
+                    .into_iter()
+                    .map(|q| match value_type {
+                        ValueType::F32 => Value::F32(from_units(q, s) as f32),
+                        _ => Value::F64(from_units(q, s)),
+                    })
+                    .collect(),
+                None => decode_raw(&mut r, value_type, n)?,
+            };
+            block.columns.push(Column {
+                local_id,
+                value_type,
+                scale,
+                samples: times.into_iter().zip(values).collect(),
+            });
+        }
+
+        if r.pos != buf.len() {
+            return Err(DecodeError::Trailing);
+        }
+        Ok(block)
+    }
+}
+
+fn encode_raw(out: &mut Vec<u8>, c: &Column) {
+    match c.value_type {
+        ValueType::F64 => {
+            let mut prev = 0u64;
+            for (_, v) in &c.samples {
+                let bits = if let Value::F64(x) = v {
+                    x.to_bits()
+                } else {
+                    0
+                };
+                out.extend_from_slice(&(bits ^ prev).to_le_bytes());
+                prev = bits;
+            }
+        }
+        ValueType::F32 => {
+            let mut prev = 0u32;
+            for (_, v) in &c.samples {
+                let bits = if let Value::F32(x) = v {
+                    x.to_bits()
+                } else {
+                    0
+                };
+                out.extend_from_slice(&(bits ^ prev).to_le_bytes());
+                prev = bits;
+            }
+        }
+        ValueType::I64 => {
+            let ints: Vec<i64> = c
+                .samples
+                .iter()
+                .map(|(_, v)| if let Value::I64(x) = v { *x } else { 0 })
+                .collect();
+            put_series(out, &ints);
+        }
+        ValueType::Bool => {
+            let bits: Vec<u64> = c
+                .samples
+                .iter()
+                .map(|(_, v)| u64::from(matches!(v, Value::Bool(true))))
+                .collect();
+            pack(out, &bits);
+        }
+        ValueType::Enum => {
+            let values: Vec<u64> = c
+                .samples
+                .iter()
+                .map(|(_, v)| {
+                    if let Value::Enum(x) = v {
+                        u64::from(*x)
+                    } else {
+                        0
+                    }
+                })
+                .collect();
+            pack(out, &values);
+        }
+        ValueType::Position => {
+            let (lats, lons): (Vec<i64>, Vec<i64>) = c
+                .samples
+                .iter()
+                .map(|(_, v)| match v {
+                    Value::Position { lat_e7, lon_e7 } => (i64::from(*lat_e7), i64::from(*lon_e7)),
+                    _ => (0, 0),
+                })
+                .unzip();
+            put_series(out, &lats);
+            put_series(out, &lons);
+        }
+        ValueType::Blob => {
+            for (_, v) in &c.samples {
+                let bytes: &[u8] = if let Value::Blob(b) = v { b } else { &[] };
+                put_u64(out, bytes.len() as u64);
+                out.extend_from_slice(bytes);
+            }
+        }
+    }
+}
+
+fn decode_raw(
+    r: &mut Reader<'_>,
+    value_type: ValueType,
+    n: usize,
+) -> Result<Vec<Value>, DecodeError> {
+    let mut values = Vec::with_capacity(n);
+    match value_type {
+        ValueType::F64 => {
+            let mut prev = 0u64;
+            for _ in 0..n {
+                let mut raw = [0u8; 8];
+                raw.copy_from_slice(r.bytes(8)?);
+                prev ^= u64::from_le_bytes(raw);
+                values.push(Value::F64(f64::from_bits(prev)));
+            }
+        }
+        ValueType::F32 => {
+            let mut prev = 0u32;
+            for _ in 0..n {
+                let mut raw = [0u8; 4];
+                raw.copy_from_slice(r.bytes(4)?);
+                prev ^= u32::from_le_bytes(raw);
+                values.push(Value::F32(f32::from_bits(prev)));
+            }
+        }
+        ValueType::I64 => {
+            for x in r.series(n)? {
+                values.push(Value::I64(x));
+            }
+        }
+        ValueType::Bool => {
+            for b in unpack(r.buf, &mut r.pos, n)? {
+                match b {
+                    0 => values.push(Value::Bool(false)),
+                    1 => values.push(Value::Bool(true)),
+                    _ => return Err(DecodeError::BadTag(b as u8)),
+                }
+            }
+        }
+        ValueType::Enum => {
+            for x in unpack(r.buf, &mut r.pos, n)? {
+                values.push(Value::Enum(
+                    u32::try_from(x).map_err(|_| DecodeError::Overflow)?,
+                ));
+            }
+        }
+        ValueType::Position => {
+            let lats = r.series(n)?;
+            let lons = r.series(n)?;
+            for (lat, lon) in lats.into_iter().zip(lons) {
+                values.push(Value::Position {
+                    lat_e7: i32::try_from(lat).map_err(|_| DecodeError::Overflow)?,
+                    lon_e7: i32::try_from(lon).map_err(|_| DecodeError::Overflow)?,
+                });
+            }
+        }
+        ValueType::Blob => {
+            for _ in 0..n {
+                let len = r.count()?;
+                values.push(Value::Blob(r.bytes(len)?.to_vec()));
+            }
+        }
+    }
+    Ok(values)
+}
+
+struct Reader<'a> {
+    buf: &'a [u8],
+    pos: usize,
+    records_left: u64,
+}
+
+impl<'a> Reader<'a> {
+    fn remaining(&self) -> usize {
+        self.buf.len() - self.pos
+    }
+
+    fn u8(&mut self) -> Result<u8, DecodeError> {
+        let b = *self.buf.get(self.pos).ok_or(DecodeError::Truncated)?;
+        self.pos += 1;
+        Ok(b)
+    }
+
+    fn u64(&mut self) -> Result<u64, DecodeError> {
+        get_varint(self.buf, &mut self.pos)
+    }
+
+    /// `n` integers written by `put_series`.
+    fn series(&mut self, n: usize) -> Result<Vec<i64>, DecodeError> {
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        let first = unzigzag(self.u64()?);
+        let deltas = unpack(self.buf, &mut self.pos, n - 1)?;
+        let mut out = Vec::with_capacity(n);
+        out.push(first);
+        let mut prev = first;
+        for d in deltas {
+            prev = prev.wrapping_add(unzigzag(d));
+            out.push(prev);
+        }
+        Ok(out)
+    }
+
+    fn u32(&mut self) -> Result<u32, DecodeError> {
+        u32::try_from(self.u64()?).map_err(|_| DecodeError::Overflow)
+    }
+
+    /// A count or length: never more than the bytes left, checked before allocating.
+    fn count(&mut self) -> Result<usize, DecodeError> {
+        let n = self.u64()?;
+        if n > self.remaining() as u64 {
+            return Err(DecodeError::BadLength);
+        }
+        Ok(n as usize)
+    }
+
+    /// A count of records, also held against the block's record allowance.
+    fn records(&mut self) -> Result<usize, DecodeError> {
+        let n = self.u64()?;
+        if n > self.records_left {
+            return Err(DecodeError::TooManyRecords);
+        }
+        // A packed column of zeros takes one byte for any count, so the allowance, not the
+        // input length, bounds what is allocated.
+        self.records_left -= n;
+        Ok(n as usize)
+    }
+
+    fn bytes(&mut self, n: usize) -> Result<&'a [u8], DecodeError> {
+        if n > self.remaining() {
+            return Err(DecodeError::Truncated);
+        }
+        let slice = &self.buf[self.pos..self.pos + n];
+        self.pos += n;
+        Ok(slice)
+    }
+
+    fn string(&mut self) -> Result<String, DecodeError> {
+        let n = self.count()?;
+        core::str::from_utf8(self.bytes(n)?)
+            .map(String::from)
+            .map_err(|_| DecodeError::BadUtf8)
+    }
+
+    fn value_type(&mut self) -> Result<ValueType, DecodeError> {
+        let tag = self.u8()?;
+        ValueType::from_u8(tag).ok_or(DecodeError::BadTag(tag))
+    }
+
+    fn scale_byte(&mut self) -> Result<Option<i8>, DecodeError> {
+        let b = self.u8()?;
+        if b == NO_SCALE {
+            return Ok(None);
+        }
+        let s = b as i8;
+        if !(-MAX_SCALE..=MAX_SCALE).contains(&s) {
+            return Err(DecodeError::BadTag(b));
+        }
+        Ok(Some(s))
+    }
+}

@@ -5,6 +5,7 @@ pub use coset;
 
 pub mod alg;
 pub mod bitpack;
+pub mod block;
 pub mod cbor;
 pub mod device_cert;
 pub mod identity;
