@@ -67,7 +67,7 @@ pub fn decode(bytes: &[u8], cap: usize, known: &[u64]) -> Result<Map, Refusal> {
 /// keeps its entries as read. So every map, at any depth and under any key (ignored ones
 /// included), must have strictly ascending keys in the bytewise order of their encodings
 /// (RFC 8949 §4.2.1), which also rules out duplicates.
-fn deterministic(value: &Value) -> Result<(), Refusal> {
+pub(crate) fn deterministic(value: &Value) -> Result<(), Refusal> {
     match value {
         Value::Map(entries) => {
             let mut prev: Option<Vec<u8>> = None;
