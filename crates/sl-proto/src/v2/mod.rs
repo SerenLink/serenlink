@@ -8,6 +8,7 @@ pub mod bitpack;
 pub mod block;
 pub mod cbor;
 pub mod device_cert;
+pub mod frame;
 pub mod identity;
 pub mod manifest;
 pub mod refusal;
