@@ -62,15 +62,31 @@ def items():
         after = page['pageInfo']['endCursor']
 
 
-def blockers(issue):
-    """Issues named on `Blocked by:` lines (`#12`, `owner/repo#12` or URLs) that are still open."""
-    repo = issue['repository']['nameWithOwner']
+# A line that starts with `Blocked by:`, also as a list item, task, quote or in bold.
+BLOCKED_BY = re.compile(r'(?im)^[ \t>]*(?:(?:[-*+]|\d+[.)])[ \t]+)?(?:\[[ xX]\][ \t]+)?'
+                        r'(?:\*\*|__)?blocked by(?:\*\*|__)?:(?:\*\*|__)?(.*)$')
+# An issue URL, `owner/repo#12` or `#12`. A `#` glued to a word (`other-repo#4`, `notes.md#4`,
+# `.../pull/9#4`) is not a reference, as on GitHub.
+ISSUE_REF = re.compile(r'(?:(?:https?://)?(?:www\.)?github\.com/([\w.-]+/[\w.-]+)/issues/'
+                       r'|(?:(?<![\w./-])([\w.-]+/[\w.-]+)|(?<![\w.]))#)(\d+)')
+
+
+def blocked_refs(body, repo):
+    """(repo, number) for each issue named on a `Blocked by:` line, once each; a bare `#12` is in `repo`.
+
+    Only the header counts, so prose that says "blocked by #4" does not; anything after the header
+    on its line is read, so `Blocked by: none (#3 closed)` still names #3."""
     refs = []
-    for line in re.findall(r'(?im)^\s*[-*]?\s*blocked by:(.*)$', issue['body'] or ''):
-        for m in re.finditer(r'(?:https://github\.com/([\w.-]+/[\w.-]+)/issues/|([\w.-]+/[\w.-]+)?#)(\d+)', line):
+    for line in BLOCKED_BY.findall(body or ''):
+        for m in ISSUE_REF.finditer(line):
             refs.append((m.group(1) or m.group(2) or repo, int(m.group(3))))
+    return list(dict.fromkeys(refs))
+
+
+def blockers(issue):
+    """Issues named on `Blocked by:` lines that are still open (or whose state could not be read)."""
     open_ = []
-    for r, n in refs:
+    for r, n in blocked_refs(issue['body'], issue['repository']['nameWithOwner']):
         s = subprocess.run(['gh', 'api', f'repos/{r}/issues/{n}', '--jq', '.state'], capture_output=True, text=True)
         if s.stdout.strip() != 'closed':
             open_.append(f'{r}#{n}')
