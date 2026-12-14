@@ -4,4 +4,5 @@
 pub use coset;
 
 pub mod alg;
+pub mod cbor;
 pub mod refusal;
