@@ -103,3 +103,107 @@ fn a_rewritten_past_is_not_consistent() {
         &proof
     ));
 }
+
+#[test]
+fn any_change_to_a_proof_fails() {
+    let t = tree(40);
+    for size in 1..=40u64 {
+        let root = t.root_at(size).unwrap();
+        for i in 0..size {
+            let leaf = leaf_hash(&i.to_le_bytes());
+            let path = t.inclusion_proof(i, size).unwrap();
+            for k in 0..path.len() {
+                let mut bad = path.clone();
+                bad[k][31] ^= 0x80;
+                assert!(
+                    !verify_inclusion(&leaf, i, size, &bad, &root),
+                    "flip {k} of leaf {i} of {size}"
+                );
+            }
+            if !path.is_empty() {
+                assert!(!verify_inclusion(
+                    &leaf,
+                    i,
+                    size,
+                    &path[..path.len() - 1],
+                    &root
+                ));
+            }
+            let mut longer = path.clone();
+            longer.push([7; 32]);
+            assert!(!verify_inclusion(&leaf, i, size, &longer, &root));
+        }
+        for old in 1..size {
+            let old_root = t.root_at(old).unwrap();
+            let proof = t.consistency_proof(old, size).unwrap();
+            for k in 0..proof.len() {
+                let mut bad = proof.clone();
+                bad[k][31] ^= 0x80;
+                assert!(
+                    !verify_consistency(old, &old_root, size, &root, &bad),
+                    "flip {k} of {old} -> {size}"
+                );
+            }
+            assert!(!verify_consistency(
+                old,
+                &old_root,
+                size,
+                &root,
+                &proof[..proof.len() - 1]
+            ));
+            let mut longer = proof.clone();
+            longer.push([7; 32]);
+            assert!(!verify_consistency(old, &old_root, size, &root, &longer));
+            for other in 1..size {
+                if other != old {
+                    let other_root = t.root_at(other).unwrap();
+                    assert!(
+                        !verify_consistency(other, &other_root, size, &root, &proof),
+                        "{old} as {other} -> {size}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn equal_sizes_need_equal_roots_and_an_empty_proof() {
+    let t = tree(5);
+    let root = t.root();
+    assert!(verify_consistency(5, &root, 5, &root, &[]));
+    assert!(!verify_consistency(
+        5,
+        &root,
+        5,
+        &t.root_at(4).unwrap(),
+        &[]
+    ));
+    assert!(!verify_consistency(5, &root, 5, &root, &[root]));
+    assert!(!verify_consistency(
+        5,
+        &root,
+        4,
+        &t.root_at(4).unwrap(),
+        &[]
+    ));
+}
+
+#[test]
+fn an_empty_tree_proves_no_inclusion() {
+    assert!(MemTree::new().inclusion_proof(0, 0).is_none());
+    assert!(!verify_inclusion(&leaf_hash(b""), 0, 0, &[], &empty_root()));
+}
+
+#[test]
+fn proofs_at_the_largest_sizes_are_refused_without_panic() {
+    let leaf = leaf_hash(b"x");
+    let path = [[3u8; 32]; 64];
+    for size in [u64::MAX, u64::MAX - 1, 1 << 63] {
+        assert!(!verify_inclusion(&leaf, size - 1, size, &path, &leaf));
+        assert!(!verify_consistency(size - 1, &leaf, size, &leaf, &path));
+        assert!(!verify_consistency(3, &leaf, size, &leaf, &path));
+    }
+    assert!(!verify_inclusion(&leaf, 0, 2, &[[0; 32]; 65], &leaf));
+    assert!(!verify_consistency(1, &leaf, 2, &leaf, &[[0; 32]; 65]));
+}
