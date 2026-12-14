@@ -31,6 +31,10 @@ use crate::varint::put_u64;
 pub const MAX_FRAME_BLOCKS_BYTES: usize = 256 * 1024;
 /// A whole signed frame: the blocks, their framing, the header and the signature.
 pub const MAX_FRAME_BYTES: usize = MAX_FRAME_BLOCKS_BYTES + 8 * 1024;
+/// The records of one frame, summed over its blocks (spec 3.3). Bytes alone cannot bound a
+/// frame: a packed run of equal values takes about a byte for any number of samples, so the
+/// record allowance is what bounds the decoder's allocation.
+pub const MAX_FRAME_RECORDS: u32 = 65_536;
 const MAX_BOOT_IDS: usize = 16;
 
 pub type ChainHash = [u8; 32];
@@ -107,15 +111,22 @@ pub fn seal(
     let mut seq = header.first_seq;
     let mut chain = header.chain_before;
     let mut body = Vec::new();
+    let mut records: u32 = 0;
     for b in blocks {
         if b.first_seq != seq || b.count == 0 {
             return Err(Refusal::Malformed);
         }
+        records = records
+            .checked_add(b.count)
+            .filter(|r| *r <= MAX_FRAME_RECORDS)
+            .ok_or(Refusal::TooLarge)?;
         chain = chain_hash(&chain, seq, b.count, &block_hash(&b.encoded));
         put_u64(&mut body, u64::from(b.count));
         put_u64(&mut body, b.encoded.len() as u64);
         body.extend_from_slice(&b.encoded);
-        seq += u64::from(b.count);
+        seq = seq
+            .checked_add(u64::from(b.count))
+            .ok_or(Refusal::Malformed)?;
     }
     if body.len() > MAX_FRAME_BLOCKS_BYTES {
         return Err(Refusal::TooLarge);
@@ -153,6 +164,7 @@ fn varint(buf: &[u8], pos: &mut usize) -> Result<u64, Refusal> {
 }
 
 /// Map `mono` to UTC by the latest valid anchor of `boot` at or before it, else the earliest.
+/// A time that would fall outside `u64` has no UTC time: the sample counts as unanchored.
 fn to_utc(anchors: &[(u32, u64, u64)], boot: u32, mono: u64) -> Option<u64> {
     let of_boot = anchors.iter().filter(|(b, _, _)| *b == boot);
     let anchor = of_boot
@@ -161,7 +173,11 @@ fn to_utc(anchors: &[(u32, u64, u64)], boot: u32, mono: u64) -> Option<u64> {
         .max_by_key(|(_, m, _)| *m)
         .or_else(|| of_boot.min_by_key(|(_, m, _)| *m))?;
     let (_, anchor_mono, anchor_utc) = *anchor;
-    Some(anchor_utc.wrapping_add(mono.wrapping_sub(anchor_mono)))
+    if mono >= anchor_mono {
+        anchor_utc.checked_add(mono - anchor_mono)
+    } else {
+        anchor_utc.checked_sub(anchor_mono - mono)
+    }
 }
 
 fn summarise(decoded: &[Block]) -> Summary {
@@ -231,11 +247,18 @@ pub fn open(signed_frame: &[u8], device_public: &[u8; 32]) -> Result<Frame, Refu
     let mut chain = header.chain_before;
     let mut blocks = Vec::new();
     let mut decoded = Vec::new();
+    let mut records: u32 = 0;
     while pos < body.len() {
         let count = u32::try_from(varint(&body, &mut pos)?)
             .ok()
             .filter(|c| *c > 0)
             .ok_or(Refusal::Malformed)?;
+        // The frame's record cap, before any block is decoded: the counts are the decoder's
+        // allowance, so they bound what decoding allocates.
+        records = records
+            .checked_add(count)
+            .filter(|r| *r <= MAX_FRAME_RECORDS)
+            .ok_or(Refusal::TooLarge)?;
         let len = usize::try_from(varint(&body, &mut pos)?).map_err(|_| Refusal::Malformed)?;
         let end = pos
             .checked_add(len)

@@ -8,7 +8,10 @@ use sl_proto::record::AnchorSource;
 use sl_proto::v2::block::{Block, Leap, TimeAnchor};
 use sl_proto::v2::cbor::{self, bytes, map, uint};
 use sl_proto::v2::device_cert::DeviceCert;
-use sl_proto::v2::frame::{FrameHeader, SealedBlock, open, seal, verify_chain, verify_chain_at};
+use sl_proto::v2::frame::{
+    FrameHeader, MAX_FRAME_RECORDS, SealedBlock, block_hash, chain_hash, open, seal, verify_chain,
+    verify_chain_at,
+};
 use sl_proto::v2::identity::IdentityCert;
 use sl_proto::v2::refusal::Refusal;
 use sl_proto::v2::release::Roles;
@@ -273,4 +276,131 @@ fn the_summary_maps_samples_to_utc_by_the_anchors() {
     .unwrap();
     assert_eq!(f.summary.data_utc_ms, None);
     assert_eq!(f.summary.unanchored_samples, 6);
+}
+
+/// A frame signed as given, its chain computed from the blocks: `seal`'s own checks bypassed.
+fn hand_sealed(bs: &[SealedBlock], device: &KeySigner) -> Vec<u8> {
+    let mut body = Vec::new();
+    let mut chain = [0; 32];
+    for b in bs {
+        sl_proto::varint::put_u64(&mut body, u64::from(b.count));
+        sl_proto::varint::put_u64(&mut body, b.encoded.len() as u64);
+        body.extend_from_slice(&b.encoded);
+        chain = chain_hash(&chain, b.first_seq, b.count, &block_hash(&b.encoded));
+    }
+    let last = bs.last().unwrap();
+    let payload = cbor::encode(&map(vec![
+        (1, bytes(&[7; 16])),
+        (2, bytes(&[2; 16])),
+        (3, uint(1)),
+        (4, uint(bs[0].first_seq)),
+        (5, uint(last.first_seq + u64::from(last.count))),
+        (6, bytes(&[0; 32])),
+        (7, bytes(&chain)),
+        (8, uint(0)),
+        (
+            9,
+            sl_proto::v2::coset::cbor::value::Value::Array(vec![uint(1)]),
+        ),
+        (10, bytes(&body)),
+    ]));
+    seal_one(Kind::Frame, payload, device)
+}
+
+/// One block of `n` equal samples: a packed run, a few bytes for any `n`.
+fn equal_samples(n: u64, first_seq: u64) -> SealedBlock {
+    let mut b = Block::new(1, 1, 0);
+    for _ in 0..n {
+        b.push_sample(1, Some(-2), 0, Value::F64(1.0));
+    }
+    let mut encoded = Vec::new();
+    b.encode(&mut encoded);
+    SealedBlock {
+        first_seq,
+        count: b.record_count(),
+        encoded,
+    }
+}
+
+#[test]
+fn a_frame_holds_at_most_its_record_cap() {
+    let device = KeySigner::from_seed([5; 32]);
+    let at_cap = vec![equal_samples(MAX_FRAME_RECORDS as u64, 100)];
+    let signed = seal(&header(Compression::None), &at_cap, &device).unwrap();
+    assert_eq!(open(&signed, &device.public_key()).unwrap().blocks, at_cap);
+
+    // Over the cap, in one block or summed across two.
+    let one = vec![equal_samples(MAX_FRAME_RECORDS as u64 + 1, 100)];
+    let two = vec![equal_samples(40_000, 100), equal_samples(40_000, 40_100)];
+    for bs in [&one, &two] {
+        assert_eq!(
+            seal(&header(Compression::None), bs, &device),
+            Err(Refusal::TooLarge)
+        );
+        assert_eq!(
+            open(&hand_sealed(bs, &device), &device.public_key()).err(),
+            Some(Refusal::TooLarge)
+        );
+    }
+}
+
+#[test]
+fn a_block_claiming_a_huge_count_is_refused_before_it_is_decoded() {
+    // A few bytes of packed run that would decode to four billion samples if allowed.
+    let device = KeySigner::from_seed([5; 32]);
+    let mut lying = equal_samples(1_000, 100);
+    lying.count = u32::MAX;
+    assert_eq!(
+        open(&hand_sealed(&[lying], &device), &device.public_key()).err(),
+        Some(Refusal::TooLarge)
+    );
+}
+
+#[test]
+fn a_sequence_past_the_end_of_u64_is_refused_when_sealing() {
+    let device = KeySigner::from_seed([5; 32]);
+    let mut h = header(Compression::None);
+    h.first_seq = u64::MAX - 1;
+    let bs = vec![equal_samples(3, u64::MAX - 1)];
+    assert_eq!(seal(&h, &bs, &device), Err(Refusal::Malformed));
+}
+
+#[test]
+fn a_sample_whose_utc_would_fall_outside_u64_counts_as_unanchored() {
+    let device = KeySigner::from_seed([5; 32]);
+    let mut b = Block::new(1, 1, 0);
+    // 10 s of uptime at 1 s past the epoch: a sample at mono 0 would be 9 s before it.
+    b.anchors.push(TimeAnchor {
+        mono_ms: 10_000,
+        utc_ms: 1_000,
+        source: AnchorSource::Gnss,
+        quality: 3,
+        valid: true,
+        leap: Leap::None,
+    });
+    b.anchors.push(TimeAnchor {
+        mono_ms: 20_000,
+        utc_ms: u64::MAX - 100,
+        source: AnchorSource::Gnss,
+        quality: 3,
+        valid: true,
+        leap: Leap::None,
+    });
+    for t in [0u64, 10_500, 20_050, 20_200] {
+        b.push_sample(1, None, t, Value::I64(1));
+    }
+    let mut encoded = Vec::new();
+    b.encode(&mut encoded);
+    let sealed = vec![SealedBlock {
+        first_seq: 100,
+        count: b.record_count(),
+        encoded,
+    }];
+    let f = open(
+        &seal(&header(Compression::None), &sealed, &device).unwrap(),
+        &device.public_key(),
+    )
+    .unwrap();
+    assert_eq!(f.summary.data_utc_ms, Some((1_500, u64::MAX - 50)));
+    assert_eq!(f.summary.unanchored_samples, 2);
 }
