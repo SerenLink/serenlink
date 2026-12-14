@@ -1,0 +1,107 @@
+mod common;
+
+use common::secret;
+use sl_proto::auth::{KeySigner, Signer as _};
+use sl_proto::v2::device_cert::{DeviceCert, MAX_DEVICE_CERT_BYTES};
+use sl_proto::v2::identity::IdentityCert;
+use sl_proto::v2::refusal::Refusal;
+use sl_proto::v2::release::{ReleaseSecret, Roles};
+use sl_proto::v2::trust::{Thresholds, TrustStore};
+
+fn store_with(key: &ReleaseSecret) -> TrustStore {
+    TrustStore {
+        version: 1,
+        fresh_until_ms: u64::MAX,
+        release_keys: vec![key.public(Roles::ALL)],
+        thresholds: Thresholds::ONE,
+        min_identity_serial: 1,
+        revoked_identity_serials: vec![4],
+        min_full_version: 2,
+        appliance_tls_root: None,
+        revoked_devices: vec![],
+    }
+}
+
+fn identity(serial: u64, hardware_ids: Vec<String>) -> IdentityCert {
+    IdentityCert {
+        public_key: KeySigner::from_seed([9; 32]).public_key(),
+        hostnames: vec!["gateway.example".into()],
+        serial,
+        hardware_ids,
+    }
+}
+
+#[test]
+fn an_identity_certificate_opens_for_its_host_and_scope() {
+    let k = secret(1);
+    let store = store_with(&k);
+    let cert = identity(2, vec!["pi-linux-arm64".into()]);
+    let signed = cert.sign(&[&k]);
+    assert_eq!(
+        IdentityCert::open(
+            &signed,
+            &store,
+            Some("gateway.example"),
+            Some("pi-linux-arm64")
+        ),
+        Ok(cert)
+    );
+    assert_eq!(
+        IdentityCert::open(&signed, &store, Some("other.example"), None),
+        Err(Refusal::WrongHost)
+    );
+    assert_eq!(
+        IdentityCert::open(&signed, &store, None, Some("esp32s3-v1")),
+        Err(Refusal::WrongHardware)
+    );
+}
+
+#[test]
+fn an_unscoped_identity_serves_any_hardware() {
+    let k = secret(1);
+    let signed = identity(2, vec![]).sign(&[&k]);
+    assert!(IdentityCert::open(&signed, &store_with(&k), None, Some("esp32s3-v1")).is_ok());
+}
+
+#[test]
+fn a_revoked_identity_is_refused() {
+    let k = secret(1);
+    let signed = identity(4, vec![]).sign(&[&k]);
+    assert_eq!(
+        IdentityCert::open(&signed, &store_with(&k), None, None),
+        Err(Refusal::Revoked)
+    );
+}
+
+#[test]
+fn an_identity_signed_by_a_stranger_is_refused() {
+    let (k, stranger) = (secret(1), secret(2));
+    let signed = identity(2, vec![]).sign(&[&stranger]);
+    assert_eq!(
+        IdentityCert::open(&signed, &store_with(&k), None, None),
+        Err(Refusal::ThresholdNotMet)
+    );
+}
+
+#[test]
+fn a_device_certificate_is_small_and_bound_to_its_issuer() {
+    let issuer = KeySigner::from_seed([9; 32]);
+    let cert = DeviceCert {
+        public_key: KeySigner::from_seed([5; 32]).public_key(),
+        device_id: [7; 16],
+        hardware_id: "signalk-wasm".into(),
+        serial: 10,
+    };
+    let signed = cert.sign(&issuer);
+    assert!(
+        signed.len() <= MAX_DEVICE_CERT_BYTES,
+        "{} bytes",
+        signed.len()
+    );
+    assert_eq!(DeviceCert::open(&signed, &issuer.public_key()), Ok(cert));
+    let other = KeySigner::from_seed([8; 32]);
+    assert_eq!(
+        DeviceCert::open(&signed, &other.public_key()),
+        Err(Refusal::BadSignature)
+    );
+}

@@ -1,0 +1,117 @@
+//! The server identity certificate (spec 1.5): the identity key, the hosts it may serve and
+//! its scope of hardware, certified by release keys holding the identity role. No expiry
+//! (ADR 0011): freshness and revocation come from the trust store.
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+
+use coset::cbor::value::Value;
+
+use super::cbor::{self, bytes, map, text, uint};
+use super::refusal::Refusal;
+use super::release::{ReleaseSecret, Roles};
+use super::signed::{self, Kind};
+use super::trust::TrustStore;
+
+pub const MAX_IDENTITY_CERT_BYTES: usize = 10 * 1024;
+pub const MAX_HOSTNAMES: usize = 8;
+pub const MAX_HOSTNAME_LEN: usize = 253;
+pub const MAX_HARDWARE_IDS: usize = 16;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IdentityCert {
+    pub public_key: [u8; 32],
+    pub hostnames: Vec<String>,
+    pub serial: u64,
+    /// The hardware it may serve; empty means any.
+    pub hardware_ids: Vec<String>,
+}
+
+fn texts(values: &[Value], max_count: usize, max_len: usize) -> Result<Vec<String>, Refusal> {
+    if values.len() > max_count {
+        return Err(Refusal::TooLarge);
+    }
+    values
+        .iter()
+        .map(|v| {
+            let t = cbor::as_text(v)?;
+            if t.is_empty() || t.len() > max_len {
+                return Err(Refusal::Malformed);
+            }
+            Ok(String::from(t))
+        })
+        .collect()
+}
+
+impl IdentityCert {
+    pub fn to_payload(&self) -> Vec<u8> {
+        cbor::encode(&map(vec![
+            (1, bytes(&self.public_key)),
+            (
+                2,
+                Value::Array(self.hostnames.iter().map(|h| text(h)).collect()),
+            ),
+            (3, uint(self.serial)),
+            (
+                4,
+                Value::Array(self.hardware_ids.iter().map(|h| text(h)).collect()),
+            ),
+        ]))
+    }
+
+    pub fn from_payload(payload: &[u8]) -> Result<IdentityCert, Refusal> {
+        let m = cbor::decode(payload, MAX_IDENTITY_CERT_BYTES, &[1, 2, 3, 4])?;
+        let hostnames = texts(m.array(2)?, MAX_HOSTNAMES, MAX_HOSTNAME_LEN)?;
+        if hostnames.is_empty() {
+            return Err(Refusal::Malformed);
+        }
+        Ok(IdentityCert {
+            public_key: cbor::fixed(m.bytes(1)?)?,
+            hostnames,
+            serial: m.u64(3)?,
+            hardware_ids: texts(
+                m.array(4)?,
+                MAX_HARDWARE_IDS,
+                super::manifest::MAX_HARDWARE_ID_LEN,
+            )?,
+        })
+    }
+
+    pub fn sign(&self, signers: &[&ReleaseSecret]) -> Vec<u8> {
+        signed::seal_multi(Kind::IdentityCert, self.to_payload(), signers)
+    }
+
+    /// A certificate `store` vouches for. `hostname` and `hardware_id`, when given, must be
+    /// within it; a third party verifying a record passes neither.
+    pub fn open(
+        signed_cert: &[u8],
+        store: &TrustStore,
+        hostname: Option<&str>,
+        hardware_id: Option<&str>,
+    ) -> Result<IdentityCert, Refusal> {
+        let payload = signed::open_multi(
+            signed_cert,
+            Kind::IdentityCert,
+            MAX_IDENTITY_CERT_BYTES,
+            &store.release_keys,
+            Roles::IDENTITY,
+            store.threshold(Roles::IDENTITY),
+        )?;
+        let cert = Self::from_payload(&payload)?;
+        if !store.identity_ok(cert.serial) {
+            return Err(Refusal::Revoked);
+        }
+        if let Some(host) = hostname
+            && !cert.hostnames.iter().any(|h| h == host)
+        {
+            return Err(Refusal::WrongHost);
+        }
+        if let Some(hw) = hardware_id
+            && !cert.hardware_ids.is_empty()
+            && !cert.hardware_ids.iter().any(|h| h == hw)
+        {
+            return Err(Refusal::WrongHardware);
+        }
+        Ok(cert)
+    }
+}
