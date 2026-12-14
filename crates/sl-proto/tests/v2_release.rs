@@ -43,3 +43,14 @@ fn roles_contain_their_members_only() {
     assert!(!Roles::TRUST.contains(Roles::FIRMWARE));
     assert!(!Roles::ALL.contains(Roles::LOG));
 }
+
+#[test]
+fn a_window_includes_both_ends() {
+    let k = secret(9).public(Roles::LOG).with_window(10, Some(20));
+    assert!(!k.valid_at(9));
+    assert!(k.valid_at(10));
+    assert!(k.valid_at(20));
+    assert!(!k.valid_at(21));
+    // A release key has no window.
+    assert!(secret(1).public(Roles::ALL).valid_at(u64::MAX));
+}
