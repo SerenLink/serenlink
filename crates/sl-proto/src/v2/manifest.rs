@@ -1,6 +1,7 @@
 //! Release manifests (spec 1.5): what to install, for which hardware, speaking which protocol
 //! versions, signed by release keys holding the role for its kind. A device refuses a
-//! manifest for other hardware, and a stale one when it knows the time.
+//! manifest for other hardware, and a stale one when it knows the time. A tables or config
+//! manifest without `fresh_until` is malformed, and so is one for an empty body.
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -35,6 +36,11 @@ pub fn role_for(kind: ArtifactKind) -> Roles {
         ArtifactKind::Firmware => Roles::FIRMWARE,
         ArtifactKind::Trust => Roles::TRUST,
     }
+}
+
+/// Tables and config must say how long they stay fresh; firmware and trust may.
+fn needs_fresh_until(kind: ArtifactKind) -> bool {
+    matches!(kind, ArtifactKind::Tables | ArtifactKind::Configuration)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -94,11 +100,18 @@ impl Manifest {
             Some(v) => Some(cbor::as_u64(v)?),
             None => None,
         };
+        if fresh_until_ms.is_none() && needs_fresh_until(kind) {
+            return Err(Refusal::Malformed);
+        }
+        let size = m.u64(4)?;
+        if size == 0 {
+            return Err(Refusal::Malformed);
+        }
         Ok(Manifest {
             kind,
             version: u32::try_from(m.u64(2)?).map_err(|_| Refusal::Malformed)?,
             hardware_id: String::from(hardware_id),
-            size: m.u64(4)?,
+            size,
             sha256: cbor::fixed(m.bytes(5)?)?,
             protocol_versions,
             fresh_until_ms,
