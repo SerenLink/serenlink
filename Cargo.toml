@@ -14,3 +14,9 @@ sl-proto = { path = "crates/sl-proto", default-features = false }
 
 [profile.release]
 panic = "abort"
+
+[profile.dev.package.slh-dsa]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3
