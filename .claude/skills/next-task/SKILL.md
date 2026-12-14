@@ -5,8 +5,9 @@ description: Use when asked to take, pick up or continue work on the SerenLink V
 # Take the next task from the SerenLink V3 Project
 
 The Project (org `serenlink`, project 1) holds work state; specs, plans and ADRs in the repo hold
-what and why. An issue only links to them. If an issue and its spec disagree, the spec wins:
-stop and comment on the issue rather than guess.
+what and why. An issue only links to them. If an issue or a plan task disagrees with the spec,
+the spec wins, but you don't decide how: stop, comment on the issue and ask the owner, even when
+the fix looks obvious (a review finding that the plan's code breaks the spec included).
 
 ## 1. Pick
 - First `scripts/project.py sweep`: it moves In review issues whose PR has merged to Done, since
@@ -33,7 +34,8 @@ stop and comment on the issue rather than guess.
 ## 3. Hand over
 - Push and open a PR: title as the issue, body from the PR template, `Closes <issue-url>`.
 - Review: dispatch a Claude code-review agent on the diff (superpowers:requesting-code-review),
-  and run Copilot CLI as a second model (`copilot -p "Review this diff for bugs: $(git diff origin/main...HEAD)"`; it reads the diff but
+  and run Copilot CLI as a second model (`env -u GH_TOKEN copilot -p "Review this diff for bugs: $(git diff origin/main...HEAD)"`:
+  `GH_TOKEN` is the App's token, which has no Copilot access; it reads the diff but
   cannot run commands non-interactively, so say so in the PR).
   Fix what holds up (superpowers:receiving-code-review); note what you rejected and why in the PR.
 - `scripts/project.py set <issue-url> Status="In review"`.
