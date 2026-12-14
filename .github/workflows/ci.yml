@@ -17,6 +17,9 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+          # The PR's own commits, not GitHub's synthetic merge commit (which carries the PR
+          # author's account email and would always fail the identity check).
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - name: Nothing private enters this public repository
         env:
           PUBLIC_GUARD_PATTERNS: ${{ secrets.PUBLIC_GUARD_PATTERNS }}

@@ -33,7 +33,8 @@ stop and comment on the issue rather than guess.
 - `scripts/project.py set <issue-url> Status="In review"`.
 - **Owner gate.** If the PR touches a CODEOWNERS path (`.github/CODEOWNERS`) or the issue has the
   label `owner-gate`, stop here: the owner merges. Otherwise, once CI is green:
-  `gh pr merge --auto --squash`.
+  `gh pr merge --auto --rebase` (this public repo allows rebase merges only: a squash commit
+  would be authored with the account's email, not the commits' noreply address).
 - Report: the PR URL, the checks run with their results, and anything left open.
 
 ## Never
