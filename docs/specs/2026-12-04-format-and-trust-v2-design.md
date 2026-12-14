@@ -178,8 +178,10 @@ the installed one is refused (anti-rollback). A trust-store artifact is capped a
 store's 32 KiB.
 
 **Server identity certificate** (cap 10 KiB, was 1 KiB): identity public key, hostnames (up to
-8), serial, scope (the hardware ids and fleets it may serve). A scoped identity cannot vouch for
-a device certificate whose hardware id is outside its scope.
+8), serial, scope (the hardware ids it may serve; none means any). A scoped identity cannot
+vouch for a device certificate whose hardware id is outside its scope. Fleets are not part of the
+scope in format 2; if they come, it is as an optional payload key omitted when empty, so
+certificates without fleets stay valid on every device.
 
 **Device certificate** (cap 1 KiB, new): device public key, device id, hardware id, serial,
 issued by the server identity key at pairing. It binds a device, not a boat: resale changes the
