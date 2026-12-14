@@ -130,6 +130,14 @@ Sizes: SLH-DSA-SHA2-128s public key 32 B, signature 7,856 B (`SEC/D19_FIPS-205-S
 Measured in `docs/reviews/2026-12-03-rationale-review/11-pq-signatures.md`: verify 0.1 ms native,
 0.4 ms under Node WASI; signing 0.1–0.5 s, offline only.
 
+**SLH-DSA signing variant.** Release keys and the log key sign with FIPS 205's hedged variant
+(fresh `addrnd` from the platform's random generator), which FIPS 205 makes the default and
+recommends where side-channel or fault attacks are a concern (`SEC/D19_FIPS-205-SLH-DSA.pdf p.46`).
+That covers the log key above all, which signs online many times a day. Test keys sign with the
+deterministic variant so that committed vectors are byte-stable; a key is used with one variant
+only (`SEC/D19_FIPS-205-SLH-DSA.pdf p.44`), and test keys are never release keys. Both variants
+verify the same way (`SEC/D53_Draft-COSE-SLH-DSA-11.md §15`), so verifiers do not change.
+
 ### 1.4 Hybrid rule and threshold
 
 A release key is a pair of public keys (Ed25519, SLH-DSA). It counts towards a threshold only if
