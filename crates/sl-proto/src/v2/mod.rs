@@ -5,6 +5,8 @@ pub use coset;
 
 pub mod alg;
 pub mod cbor;
+pub mod device_cert;
+pub mod identity;
 pub mod manifest;
 pub mod refusal;
 pub mod release;
