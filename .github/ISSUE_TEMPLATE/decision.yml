@@ -1,0 +1,24 @@
+name: Decision
+description: A question only the owner can settle; the answer becomes an ADR
+body:
+  - type: textarea
+    id: question
+    attributes: { label: Question }
+    validations: { required: true }
+  - type: textarea
+    id: context
+    attributes:
+      label: Context
+      description: Why it matters now, what it blocks, where it came from (spec, review, measurement).
+    validations: { required: true }
+  - type: textarea
+    id: options
+    attributes:
+      label: Options
+      description: Each with its consequences. Recommended first.
+    validations: { required: true }
+  - type: textarea
+    id: trigger
+    attributes:
+      label: Deadline or trigger
+      description: When this must be decided, or the measurable event that forces it.

@@ -1,0 +1,15 @@
+# Owner-gated paths (tiered merge; see AGENTS.md). The format *contract* is gated: the spec, the
+# ADRs, the committed vectors and the CDDL. Implementation is not: a wrong one fails the vectors
+# and the independent Python verifier, and changing those needs the owner.
+/docs/specs/                 @serenlink/owners
+/docs/adr/                   @serenlink/owners
+/docs/architecture.md        @serenlink/owners
+/crates/sl-proto/vectors/    @serenlink/owners
+/crates/sl-proto/cddl/       @serenlink/owners
+/tools/verify_evidence.py    @serenlink/owners
+/.github/                    @serenlink/owners
+/.claude/                    @serenlink/owners
+/scripts/check-public.sh     @serenlink/owners
+/AGENTS.md                   @serenlink/owners
+/CLAUDE.md                   @serenlink/owners
+/flake.nix                   @serenlink/owners

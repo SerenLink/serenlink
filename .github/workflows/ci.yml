@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  merge_group:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  public-guard:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Nothing private enters this public repository
+        env:
+          PUBLIC_GUARD_PATTERNS: ${{ secrets.PUBLIC_GUARD_PATTERNS }}
+        run: |
+          if [ -z "$PUBLIC_GUARD_PATTERNS" ] && [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo "PUBLIC_GUARD_PATTERNS secret is missing" >&2; exit 1
+          fi
+          base=${{ github.event.pull_request.base.sha }}
+          scripts/check-public.sh $base
+
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: cachix/install-nix-action@v32
+      - uses: Swatinem/rust-cache@v2
+      - name: Format
+        run: nix develop -c cargo fmt --all --check
+      - name: Clippy
+        run: nix develop -c cargo clippy --workspace --all-targets -- -D warnings
+      - name: Tests (with zstd)
+        run: nix develop -c cargo test --workspace --features sl-core/zstd
+      - name: no_std
+        run: nix develop -c cargo check --no-default-features -p sl-proto -p sl-core
+
+  agent-docs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: python3 scripts/check-agent-docs.py

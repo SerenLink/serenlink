@@ -1,0 +1,14 @@
+name: Bug
+description: Something behaves differently from its spec or doc
+body:
+  - type: textarea
+    id: what
+    attributes: { label: What happens, and what should }
+    validations: { required: true }
+  - type: textarea
+    id: repro
+    attributes: { label: How to reproduce (seed, test, command) }
+    validations: { required: true }
+  - type: textarea
+    id: spec
+    attributes: { label: Which spec, doc or invariant says otherwise }

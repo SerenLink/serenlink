@@ -1,0 +1,156 @@
+#!/usr/bin/env python3
+"""The SerenLink V3 Project, from the command line (through `gh api graphql`).
+
+    project.py next [--area A] [--repo owner/name]   the Ready issue an agent should take next
+    project.py ready [--area A] [--repo owner/name]  every Ready issue, in pick order
+    project.py wip                                   issues In progress (the cap is WIP_CAP)
+    project.py set <issue-url> <Field>=<Option> ...  set single-select fields on an issue's item
+    project.py add <issue-url> <Field>=<Option> ...  add an issue to the Project, then set fields
+    project.py show <issue-url>                      an issue's field values
+
+Pick order: Priority (Urgent, High, Normal, Low), then Milestone (M0 first), then issue number.
+An issue is skipped while any issue named on a `Blocked by:` line of its body is still open.
+Field and option ids are looked up by name on every run, so nothing here goes stale.
+"""
+import json, re, subprocess, sys
+
+ORG, NUMBER = 'serenlink', 1
+WIP_CAP = 3
+PRIORITY = ['Urgent', 'High', 'Normal', 'Low']
+
+
+def gql(query, **vars):
+    args = ['gh', 'api', 'graphql', '-f', f'query={query}']
+    for k, v in vars.items():
+        args += ['-F' if isinstance(v, int) else '-f', f'{k}={v}']
+    out = subprocess.run(args, capture_output=True, text=True)
+    if out.returncode != 0:
+        sys.exit(f'gh api graphql failed: {out.stderr.strip()}')
+    return json.loads(out.stdout)['data']
+
+
+def project():
+    d = gql('''query($org:String!,$n:Int!){organization(login:$org){projectV2(number:$n){id
+      fields(first:50){nodes{... on ProjectV2SingleSelectField{id name options{id name}}}}}}}''',
+            org=ORG, n=NUMBER)['organization']['projectV2']
+    fields = {f['name']: f for f in d['fields']['nodes'] if f}
+    return d['id'], fields
+
+
+def items():
+    out, after = [], None
+    while True:
+        q = '''query($org:String!,$n:Int!,$after:String){organization(login:$org){projectV2(number:$n){
+          items(first:100,after:$after){pageInfo{hasNextPage endCursor} nodes{id
+            content{... on Issue{url number title state body repository{nameWithOwner}}}
+            fieldValues(first:30){nodes{... on ProjectV2ItemFieldSingleSelectValue{name
+              field{... on ProjectV2SingleSelectField{name}}}}}}}}}}'''
+        vars = dict(org=ORG, n=NUMBER)
+        if after:
+            vars['after'] = after
+        page = gql(q, **vars)['organization']['projectV2']['items']
+        for node in page['nodes']:
+            c = node['content']
+            if not c or 'url' not in c:
+                continue  # draft items and pull requests are not work items
+            vals = {v['field']['name']: v['name'] for v in node['fieldValues']['nodes'] if v and 'field' in v}
+            out.append(dict(item=node['id'], **c, fields=vals))
+        if not page['pageInfo']['hasNextPage']:
+            return out
+        after = page['pageInfo']['endCursor']
+
+
+def blockers(issue):
+    """Issues named on `Blocked by:` lines (`#12`, `owner/repo#12` or URLs) that are still open."""
+    repo = issue['repository']['nameWithOwner']
+    refs = []
+    for line in re.findall(r'(?im)^\s*[-*]?\s*blocked by:(.*)$', issue['body'] or ''):
+        for m in re.finditer(r'(?:https://github\.com/([\w.-]+/[\w.-]+)/issues/|([\w.-]+/[\w.-]+)?#)(\d+)', line):
+            refs.append((m.group(1) or m.group(2) or repo, int(m.group(3))))
+    open_ = []
+    for r, n in refs:
+        s = subprocess.run(['gh', 'api', f'repos/{r}/issues/{n}', '--jq', '.state'], capture_output=True, text=True)
+        if s.stdout.strip() != 'closed':
+            open_.append(f'{r}#{n}')
+    return open_
+
+
+def order(i):
+    f = i['fields']
+    p = PRIORITY.index(f['Priority']) if f.get('Priority') in PRIORITY else len(PRIORITY)
+    m = f.get('Milestone', 'M9')
+    return (p, m, i['number'])
+
+
+def ready(args):
+    area = args[args.index('--area') + 1] if '--area' in args else None
+    repo = args[args.index('--repo') + 1] if '--repo' in args else None
+    out = []
+    for i in sorted(items(), key=order):
+        f = i['fields']
+        if i['state'] != 'OPEN' or f.get('Status') != 'Ready':
+            continue
+        if area and f.get('Area') != area or repo and i['repository']['nameWithOwner'] != repo:
+            continue
+        out.append((i, blockers(i)))
+    return out
+
+
+def find(url):
+    for i in items():
+        if i['url'] == url:
+            return i
+    sys.exit(f'{url} is not on the Project')
+
+
+def set_fields(pid, fields, item, pairs):
+    for pair in pairs:
+        name, _, value = pair.partition('=')
+        f = fields.get(name) or sys.exit(f'no single-select field {name!r}; fields: {", ".join(fields)}')
+        opt = next((o['id'] for o in f['options'] if o['name'] == value), None) or sys.exit(
+            f'{name} has no option {value!r}; options: {", ".join(o["name"] for o in f["options"])}')
+        gql('''mutation($p:ID!,$i:ID!,$f:ID!,$o:String!){updateProjectV2ItemFieldValue(input:{
+              projectId:$p,itemId:$i,fieldId:$f,value:{singleSelectOptionId:$o}}){projectV2Item{id}}}''',
+            p=pid, i=item, f=f['id'], o=opt)
+
+
+def main(argv):
+    if not argv or argv[0] in ('-h', '--help'):
+        print(__doc__); return
+    cmd, args = argv[0], argv[1:]
+    if cmd in ('next', 'ready'):
+        wip = sum(1 for i in items() if i['state'] == 'OPEN' and i['fields'].get('Status') == 'In progress')
+        if cmd == 'next' and wip >= WIP_CAP:
+            sys.exit(f'{wip} issues are In progress (cap {WIP_CAP}): finish or review one first')
+        for i, blocked in ready(args):
+            line = f"{i['url']}  [{i['fields'].get('Priority', '-')}/{i['fields'].get('Milestone', '-')}/{i['fields'].get('Area', '-')}]  {i['title']}"
+            if blocked:
+                print(f'(blocked by {", ".join(blocked)}) {line}'); continue
+            print(line)
+            if cmd == 'next':
+                return
+        if cmd == 'next':
+            sys.exit('no unblocked Ready issue')
+    elif cmd == 'wip':
+        for i in items():
+            if i['state'] == 'OPEN' and i['fields'].get('Status') == 'In progress':
+                print(f"{i['url']}  {i['title']}")
+    elif cmd == 'show':
+        i = find(args[0]); print(json.dumps(i['fields'], indent=2))
+    elif cmd == 'set':
+        pid, fields = project(); set_fields(pid, fields, find(args[0])['item'], args[1:])
+    elif cmd == 'add':
+        pid, fields = project()
+        m = re.match(r'https://github\.com/([\w.-]+/[\w.-]+)/issues/(\d+)$', args[0]) or sys.exit('need an issue URL')
+        node = subprocess.run(['gh', 'api', f'repos/{m.group(1)}/issues/{m.group(2)}', '--jq', '.node_id'],
+                              capture_output=True, text=True, check=True).stdout.strip()
+        item = gql('''mutation($p:ID!,$c:ID!){addProjectV2ItemById(input:{projectId:$p,contentId:$c}){item{id}}}''',
+                   p=pid, c=node)['addProjectV2ItemById']['item']['id']
+        set_fields(pid, fields, item, args[1:])
+        print(item)
+    else:
+        sys.exit(__doc__)
+
+
+if __name__ == '__main__':
+    main(sys.argv[1:])

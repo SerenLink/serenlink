@@ -1,0 +1,43 @@
+name: Agent task
+description: One PR-sized piece of work, ready for an agent (the next-task skill)
+labels: []
+body:
+  - type: markdown
+    attributes:
+      value: |
+        One issue = one PR. Link the design, never copy it: the spec or plan wins if they differ.
+        Add `Blocked by: #n` lines in Context for every issue that must land first.
+  - type: textarea
+    id: goal
+    attributes:
+      label: Goal
+      description: One or two sentences. What is true when this is done?
+    validations: { required: true }
+  - type: textarea
+    id: context
+    attributes:
+      label: Context
+      description: Links to the plan task, spec section and ADRs. Then any `Blocked by:` lines.
+      placeholder: |
+        Plan: docs/plans/2026-12-04-format-v2-proto.md, Task 3
+        Spec: §1.4. ADR: 0002
+        Blocked by: #4
+    validations: { required: true }
+  - type: textarea
+    id: files
+    attributes:
+      label: Files
+      description: Files to create or modify (from the plan task).
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance
+      description: Commands that must pass, with expected results.
+      value: |
+        - [ ] the plan task's own test commands
+        - [ ] the CI commands in AGENTS.md
+    validations: { required: true }
+  - type: textarea
+    id: out-of-scope
+    attributes:
+      label: Out of scope
