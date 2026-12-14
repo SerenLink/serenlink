@@ -1,0 +1,81 @@
+use sl_proto::v2::cbor::{self, bytes, decode, map, text, uint};
+use sl_proto::v2::refusal::Refusal;
+
+#[test]
+fn a_map_round_trips() {
+    let b = cbor::encode(&map(vec![
+        (2, text("x")),
+        (1, uint(7)),
+        (3, bytes(&[1, 2])),
+    ]));
+    let m = decode(&b, 100, &[1, 2, 3]).unwrap();
+    assert_eq!(m.u64(1), Ok(7));
+    assert_eq!(m.text(2), Ok("x"));
+    assert_eq!(m.bytes(3), Ok(&[1u8, 2][..]));
+}
+
+#[test]
+fn keys_are_written_in_ascending_order() {
+    let b = cbor::encode(&map(vec![(2, uint(0)), (1, uint(0))]));
+    assert_eq!(b, [0xa2, 0x01, 0x00, 0x02, 0x00]);
+}
+
+#[test]
+fn a_non_shortest_integer_is_refused() {
+    // {1: 5} with 5 written as 0x18 0x05.
+    assert_eq!(
+        decode(&[0xa1, 0x01, 0x18, 0x05], 100, &[1]).err(),
+        Some(Refusal::NonCanonical)
+    );
+}
+
+#[test]
+fn keys_out_of_order_are_refused() {
+    assert_eq!(
+        decode(&[0xa2, 0x02, 0x00, 0x01, 0x00], 100, &[1, 2]).err(),
+        Some(Refusal::NonCanonical)
+    );
+}
+
+#[test]
+fn an_indefinite_length_map_is_refused() {
+    assert_eq!(
+        decode(&[0xbf, 0x01, 0x00, 0xff], 100, &[1]).err(),
+        Some(Refusal::NonCanonical)
+    );
+}
+
+#[test]
+fn trailing_bytes_are_refused() {
+    let mut b = cbor::encode(&map(vec![(1, uint(0))]));
+    b.push(0x00);
+    assert!(decode(&b, 100, &[1]).is_err());
+}
+
+#[test]
+fn an_unknown_key_below_1000_is_refused() {
+    let b = cbor::encode(&map(vec![(1, uint(0)), (5, uint(0))]));
+    assert_eq!(decode(&b, 100, &[1]).err(), Some(Refusal::UnknownCritical));
+}
+
+#[test]
+fn an_unknown_key_from_1000_is_ignored() {
+    let b = cbor::encode(&map(vec![(1, uint(0)), (1000, uint(9))]));
+    let m = decode(&b, 100, &[1]).unwrap();
+    assert!(m.get(1000).is_none());
+    assert_eq!(m.u64(1), Ok(0));
+}
+
+#[test]
+fn over_the_cap_is_refused() {
+    let b = cbor::encode(&map(vec![(1, bytes(&[0; 64]))]));
+    assert_eq!(decode(&b, 10, &[1]).err(), Some(Refusal::TooLarge));
+}
+
+#[test]
+fn a_missing_or_mistyped_field_is_malformed() {
+    let b = cbor::encode(&map(vec![(1, text("x"))]));
+    let m = decode(&b, 100, &[1, 2]).unwrap();
+    assert_eq!(m.u64(1), Err(Refusal::Malformed));
+    assert_eq!(m.u64(2), Err(Refusal::Malformed));
+}
