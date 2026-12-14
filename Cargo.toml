@@ -1,0 +1,16 @@
+[workspace]
+resolver = "3"
+members = ["crates/sl-proto", "crates/sl-core"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "Apache-2.0"
+repository = "https://github.com/serenlink/serenlink"
+
+[workspace.dependencies]
+sl-proto = { path = "crates/sl-proto", default-features = false }
+
+[profile.release]
+panic = "abort"
