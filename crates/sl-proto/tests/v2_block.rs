@@ -340,3 +340,13 @@ fn a_scaled_value_that_would_re_encode_differently_is_refused() {
     let at_limit = one_scaled_sample(ValueType::F64, 0, 9_000_000_000_000_000);
     assert!(Block::decode_bounded(&at_limit, u32::MAX).is_ok());
 }
+
+#[test]
+fn a_scaled_column_written_raw_decodes_without_a_scale() {
+    let mut b = Block::new(1, 1, 0);
+    b.push_sample(1, Some(-2), 0, Value::F64(f64::INFINITY));
+    b.push_sample(1, Some(-2), 1, Value::F64(1.5));
+    let back = round_trip(&b);
+    assert_eq!(back.columns[0].scale, None);
+    assert_eq!(back.columns[0].samples, b.columns[0].samples);
+}

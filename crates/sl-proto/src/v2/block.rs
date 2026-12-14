@@ -100,6 +100,9 @@ pub struct Entry {
 pub struct Column {
     pub local_id: u32,
     pub value_type: ValueType,
+    /// How the column is written, not the signal's resolution, which its define holds. A
+    /// column asked to be scaled is written raw when a value is not finite or does not fit;
+    /// it then decodes with `scale: None`, its values exact.
     pub scale: Option<i8>,
     pub samples: Vec<(u64, Value)>,
 }
