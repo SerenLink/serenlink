@@ -10,7 +10,11 @@ the spec wins, but you don't decide how: stop, comment on the issue and ask the 
 the fix looks obvious (a review finding that the plan's code breaks the spec included).
 
 ## 1. Pick
-- First `scripts/project.py sweep`: it moves In review issues whose PR has merged to Done, since
+- First bring the main checkout up to date, since this skill and the docs are read from it:
+  `git -C "$(git worktree list --porcelain | sed -n '1s/^worktree //p')" pull --ff-only`.
+  If this file changed, read it again before going on. If the pull fails (not on `main`, local
+  changes, diverged), stop and tell the owner; don't repair the checkout.
+- Then `scripts/project.py sweep`: it moves In review issues whose PR has merged to Done, since
   the owner may merge after the session that opened the PR has gone.
 - Given an issue URL, take that one. Otherwise `scripts/project.py next --repo serenlink/serenlink`
   (it refuses when 3 issues are already In progress, and skips issues whose `Blocked by:` are open).
@@ -49,6 +53,7 @@ the fix looks obvious (a review finding that the plan's code breaks the spec inc
   merge closes the issue, and every session's first `sweep` is the backstop. Never leave it to
   the owner, nor list it as open.
 - Before reporting, wait for CI: `gh pr checks <n> --watch`. Red: fix it, don't report.
+  If the PR has merged by then, pull the main checkout again (the first step of Pick).
 - Report. **The first line is the verdict**, exactly one of:
   - `**Needs you: nothing.** <PR URL> merges itself on green CI. Safe to /clear and take the next task.`
   - `**Needs you:**` then each item, with its link: a PR waiting for your review or merge (owner
