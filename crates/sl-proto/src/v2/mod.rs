@@ -11,6 +11,7 @@ pub mod device_cert;
 pub mod frame;
 pub mod identity;
 pub mod manifest;
+pub mod merkle;
 pub mod refusal;
 pub mod release;
 pub mod signed;
