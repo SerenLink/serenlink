@@ -94,9 +94,10 @@ class Blockers(unittest.TestCase):
             self.assertEqual(project.blockers(issue), [f'{REPO}#99'])
 
 
-def item(status, state, merged):
+def item(status, state, merged, reason='COMPLETED'):
     """A Project item as `items()` returns it; `merged` holds one flag per closing PR."""
     return {'item': f'I_{status}_{state}', 'url': f'https://github.com/{REPO}/issues/1', 'state': state,
+            'stateReason': reason if state == 'CLOSED' else None,
             'fields': {'Status': status} if status else {}, 'prs': [{'merged': m} for m in merged]}
 
 
@@ -111,7 +112,9 @@ class Sweep(unittest.TestCase):
                   item('In review', 'CLOSED', []),         # closed by hand, no PR
                   item('In progress', 'CLOSED', [True]),   # never handed over
                   item('Done', 'CLOSED', [True]),
-                  item(None, 'CLOSED', [True])):
+                  item(None, 'CLOSED', [True]),
+                  item('In review', 'CLOSED', [True], 'NOT_PLANNED'),  # dropped, not landed
+                  item('In review', 'CLOSED', [True], 'DUPLICATE')):
             with self.subTest(i=i):
                 self.assertFalse(project.sweepable(i))
 
@@ -123,6 +126,21 @@ class Sweep(unittest.TestCase):
              mock.patch('builtins.print'):
             project.main(['sweep'])
         set_fields.assert_called_once_with('P', {}, done['item'], ['Status=Done'])
+
+    def test_items_flattens_the_closing_prs(self):
+        issue = {'url': f'https://github.com/{REPO}/issues/1', 'number': 1, 'title': 't', 'state': 'CLOSED',
+                 'stateReason': 'COMPLETED', 'body': '', 'repository': {'nameWithOwner': REPO},
+                 'closedByPullRequestsReferences': {'nodes': [{'merged': True}]}}
+        status = {'name': 'In review', 'field': {'name': 'Status'}}
+        page = {'organization': {'projectV2': {'items': {
+            'pageInfo': {'hasNextPage': False, 'endCursor': None},
+            'nodes': [{'id': 'I_1', 'content': issue, 'fieldValues': {'nodes': [status, {}]}},
+                      {'id': 'I_2', 'content': {}, 'fieldValues': {'nodes': []}}]}}}}  # a draft item
+        with mock.patch.object(project, 'gql', return_value=page):
+            [got] = project.items()
+        self.assertEqual(got['prs'], [{'merged': True}])
+        self.assertNotIn('closedByPullRequestsReferences', got)
+        self.assertTrue(project.sweepable(got))
 
 
 if __name__ == '__main__':

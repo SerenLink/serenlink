@@ -12,7 +12,7 @@
 Pick order: Priority (Urgent, High, Normal, Low), then Phase (M0 first), then issue number.
 An issue is skipped while any issue named on a `Blocked by:` line of its body is still open.
 Field and option ids are looked up by name on every run, so nothing here goes stale.
-Sweep moves an In review issue to Done once it is closed and a PR that closes it has merged; the
+Sweep moves an In review issue to Done once it is closed as completed and a PR that closes it has merged; the
 owner may merge long after the agent that opened the PR has gone, and closing does not move a card.
 """
 import json, re, subprocess, sys
@@ -47,7 +47,7 @@ def items():
     while True:
         q = '''query($org:String!,$n:Int!,$after:String){organization(login:$org){projectV2(number:$n){
           items(first:100,after:$after){pageInfo{hasNextPage endCursor} nodes{id
-            content{... on Issue{url number title state body repository{nameWithOwner}
+            content{... on Issue{url number title state stateReason body repository{nameWithOwner}
               closedByPullRequestsReferences(first:5,includeClosedPrs:true){nodes{merged}}}}
             fieldValues(first:30){nodes{... on ProjectV2ItemFieldSingleSelectValue{name
               field{... on ProjectV2SingleSelectField{name}}}}}}}}}}'''
@@ -120,9 +120,10 @@ def ready(args):
 
 
 def sweepable(i):
-    """In review, closed, and closed by a merged PR: the work has landed."""
+    """In review, closed as completed (not as not planned or a duplicate), and closed by a merged
+    PR: the work has landed."""
     return (i['fields'].get('Status') == 'In review' and i['state'] == 'CLOSED'
-            and any(p['merged'] for p in i['prs']))
+            and i['stateReason'] == 'COMPLETED' and any(p['merged'] for p in i['prs']))
 
 
 def find(url):
