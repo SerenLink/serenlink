@@ -1,0 +1,7 @@
+//! Format v2 (`docs/specs/2026-12-04-format-and-trust-v2-design.md`): COSE signed
+//! objects with hybrid release keys, block codec v2 and device-signed frames. It lives beside
+//! v1 until every consumer has moved; then v1 goes.
+pub use coset;
+
+pub mod alg;
+pub mod refusal;

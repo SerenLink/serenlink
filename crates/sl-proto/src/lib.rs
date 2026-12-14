@@ -12,6 +12,7 @@ pub mod ids;
 pub mod lp;
 pub mod record;
 pub mod trust;
+pub mod v2;
 pub mod value;
 pub mod varint;
 pub mod wire;
