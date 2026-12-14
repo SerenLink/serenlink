@@ -79,3 +79,46 @@ fn a_missing_or_mistyped_field_is_malformed() {
     assert_eq!(m.u64(1), Err(Refusal::Malformed));
     assert_eq!(m.u64(2), Err(Refusal::Malformed));
 }
+
+#[test]
+fn a_nested_map_out_of_order_is_refused() {
+    // {1: {2: 0, 1: 0}}
+    assert_eq!(
+        decode(&[0xa1, 0x01, 0xa2, 0x02, 0x00, 0x01, 0x00], 100, &[1]).err(),
+        Some(Refusal::NonCanonical)
+    );
+}
+
+#[test]
+fn a_nested_duplicate_key_is_refused() {
+    // {1: [{1: 0, 1: 0}]}
+    assert_eq!(
+        decode(&[0xa1, 0x01, 0x81, 0xa2, 0x01, 0x00, 0x01, 0x00], 100, &[1]).err(),
+        Some(Refusal::NonCanonical)
+    );
+}
+
+#[test]
+fn nested_keys_follow_bytewise_order() {
+    // {1: {-1: 0, 10: 0}}: 10 (0x0a) sorts before -1 (0x20), so this order is wrong.
+    assert_eq!(
+        decode(&[0xa1, 0x01, 0xa2, 0x20, 0x00, 0x0a, 0x00], 100, &[1]).err(),
+        Some(Refusal::NonCanonical)
+    );
+    // {1: {10: 0, -1: 0}} is the deterministic order.
+    assert!(decode(&[0xa1, 0x01, 0xa2, 0x0a, 0x00, 0x20, 0x00], 100, &[1]).is_ok());
+}
+
+#[test]
+fn a_map_under_an_ignored_key_is_still_checked() {
+    // {1000: {2: 0, 1: 0}}
+    assert_eq!(
+        decode(
+            &[0xa1, 0x19, 0x03, 0xe8, 0xa2, 0x02, 0x00, 0x01, 0x00],
+            100,
+            &[]
+        )
+        .err(),
+        Some(Refusal::NonCanonical)
+    );
+}

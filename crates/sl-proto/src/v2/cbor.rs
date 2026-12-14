@@ -20,9 +20,13 @@ pub fn encode(value: &Value) -> Vec<u8> {
     out
 }
 
-/// A map value with its keys in ascending order.
+/// A map value with its keys in ascending order. Keys must be distinct.
 pub fn map(mut fields: Vec<(u64, Value)>) -> Value {
     fields.sort_by_key(|(k, _)| *k);
+    debug_assert!(
+        fields.windows(2).all(|w| w[0].0 < w[1].0),
+        "duplicate map key"
+    );
     Value::Map(
         fields
             .into_iter()
@@ -55,7 +59,33 @@ pub fn decode(bytes: &[u8], cap: usize, known: &[u64]) -> Result<Map, Refusal> {
     if encode(&value) != bytes {
         return Err(Refusal::NonCanonical);
     }
+    deterministic(&value)?;
     Map::from_value(value, known)
+}
+
+/// Re-encoding reproduces lengths and integer forms, but not map key order: a `Value::Map`
+/// keeps its entries as read. So every map, at any depth and under any key (ignored ones
+/// included), must have strictly ascending keys in the bytewise order of their encodings
+/// (RFC 8949 §4.2.1), which also rules out duplicates.
+fn deterministic(value: &Value) -> Result<(), Refusal> {
+    match value {
+        Value::Map(entries) => {
+            let mut prev: Option<Vec<u8>> = None;
+            for (k, v) in entries {
+                let key = encode(k);
+                if prev.as_ref().is_some_and(|p| key <= *p) {
+                    return Err(Refusal::NonCanonical);
+                }
+                deterministic(k)?;
+                deterministic(v)?;
+                prev = Some(key);
+            }
+            Ok(())
+        }
+        Value::Array(items) => items.iter().try_for_each(deterministic),
+        Value::Tag(_, inner) => deterministic(inner),
+        _ => Ok(()),
+    }
 }
 
 impl Map {
