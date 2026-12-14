@@ -8,3 +8,4 @@ pub mod cbor;
 pub mod refusal;
 pub mod release;
 pub mod signed;
+pub mod trust;

@@ -1,0 +1,344 @@
+//! The v2 trust store (spec 1.5): release keys and log keys with roles and per-role
+//! thresholds, freshness, certificate revocation, the oldest protocol version given full
+//! service, and the appliance's TLS root.
+//!
+//! A successor is accepted only if the current store's keys sign it to the current trust
+//! threshold **and** its own keys sign it to its own trust threshold, as TUF requires of a
+//! new root: the first proves authority, the second that the new keys are really held. A
+//! verifier outside SerenLink starts from a pinned root, the SHA-256 of the first store it
+//! trusts, published out of band (`open_pinned`); a store that only signs itself proves
+//! nothing.
+use alloc::vec;
+use alloc::vec::Vec;
+
+use coset::cbor::value::Value;
+use sha2::{Digest, Sha256};
+
+use super::cbor::{self, Map, bytes, map, uint};
+use super::refusal::Refusal;
+use super::release::{ReleaseKey, ReleaseSecret, Roles};
+use super::signed::{self, Kind};
+
+/// Three hybrid signatures (about 8 KB each) and a full payload fit.
+pub const MAX_TRUST_STORE_BYTES: usize = 32 * 1024;
+/// Release keys and log keys together.
+pub const MAX_RELEASE_KEYS: usize = 6;
+pub const MAX_REVOKED_IDENTITIES: usize = 64;
+pub const MAX_REVOKED_DEVICES: usize = 256;
+pub const MAX_TLS_ROOT_BYTES: usize = 2048;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Thresholds {
+    pub trust: u8,
+    pub firmware: u8,
+    pub tables: u8,
+    pub config: u8,
+    pub identity: u8,
+}
+
+impl Thresholds {
+    pub const ONE: Thresholds = Thresholds {
+        trust: 1,
+        firmware: 1,
+        tables: 1,
+        config: 1,
+        identity: 1,
+    };
+
+    /// The threshold for `role`; a role this store does not know cannot be met.
+    pub fn for_role(&self, role: Roles) -> usize {
+        usize::from(match role {
+            Roles::TRUST => self.trust,
+            Roles::FIRMWARE => self.firmware,
+            Roles::TABLES => self.tables,
+            Roles::CONFIG => self.config,
+            Roles::IDENTITY => self.identity,
+            _ => u8::MAX,
+        })
+    }
+}
+
+/// A revoked device certificate. Frames registered before `from_ms` keep their standing;
+/// later ones are refused. Without a proven registration time every revocation applies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeviceRevocation {
+    pub serial: u64,
+    pub from_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrustStore {
+    pub version: u64,
+    pub fresh_until_ms: u64,
+    pub release_keys: Vec<ReleaseKey>,
+    pub thresholds: Thresholds,
+    /// Server identity certificates (signed by release keys) below this serial are revoked.
+    pub min_identity_serial: u64,
+    pub revoked_identity_serials: Vec<u64>,
+    pub min_full_version: u32,
+    pub appliance_tls_root: Option<Vec<u8>>,
+    /// Device certificates (signed by the identity key) have their own serial space.
+    pub revoked_devices: Vec<DeviceRevocation>,
+}
+
+const KEY_FIELDS: &[u64] = &[1, 2, 3, 4, 5];
+
+impl TrustStore {
+    pub fn to_payload(&self) -> Vec<u8> {
+        let keys = self
+            .release_keys
+            .iter()
+            .map(|k| {
+                let mut fields = vec![
+                    (1, bytes(&k.ed25519)),
+                    (2, bytes(&k.slh_dsa)),
+                    (3, uint(k.roles.0.into())),
+                ];
+                if k.valid_from_ms != 0 {
+                    fields.push((4, uint(k.valid_from_ms)));
+                }
+                if let Some(until) = k.valid_until_ms {
+                    fields.push((5, uint(until)));
+                }
+                map(fields)
+            })
+            .collect();
+        let t = &self.thresholds;
+        let thresholds = map(vec![
+            (1, uint(t.trust.into())),
+            (2, uint(t.firmware.into())),
+            (3, uint(t.tables.into())),
+            (4, uint(t.config.into())),
+            (5, uint(t.identity.into())),
+        ]);
+        let mut fields = vec![
+            (1, uint(self.version)),
+            (2, uint(self.fresh_until_ms)),
+            (3, Value::Array(keys)),
+            (4, thresholds),
+            (5, uint(self.min_identity_serial)),
+            (
+                6,
+                Value::Array(
+                    self.revoked_identity_serials
+                        .iter()
+                        .map(|s| uint(*s))
+                        .collect(),
+                ),
+            ),
+            (7, uint(self.min_full_version.into())),
+        ];
+        if let Some(root) = &self.appliance_tls_root {
+            fields.push((8, bytes(root)));
+        }
+        fields.push((
+            9,
+            Value::Array(
+                self.revoked_devices
+                    .iter()
+                    .map(|r| Value::Array(vec![uint(r.serial), uint(r.from_ms)]))
+                    .collect(),
+            ),
+        ));
+        cbor::encode(&map(fields))
+    }
+
+    pub fn from_payload(payload: &[u8]) -> Result<TrustStore, Refusal> {
+        let m = cbor::decode(payload, MAX_TRUST_STORE_BYTES, &[1, 2, 3, 4, 5, 6, 7, 8, 9])?;
+        let keys = m.array(3)?;
+        if keys.is_empty() {
+            return Err(Refusal::Malformed);
+        }
+        if keys.len() > MAX_RELEASE_KEYS {
+            return Err(Refusal::TooLarge);
+        }
+        let mut release_keys: Vec<ReleaseKey> = Vec::with_capacity(keys.len());
+        for k in keys {
+            let k = Map::from_value(k.clone(), KEY_FIELDS)?;
+            let roles = Roles(u8::try_from(k.u64(3)?).map_err(|_| Refusal::Malformed)?);
+            let any = Roles(Roles::ALL.0 | Roles::LOG.0);
+            if roles.0 == 0
+                || !any.contains(roles)
+                || (roles.contains(Roles::LOG) && roles != Roles::LOG)
+            {
+                return Err(Refusal::Malformed);
+            }
+            let key = ReleaseKey {
+                ed25519: cbor::fixed(k.bytes(1)?)?,
+                slh_dsa: cbor::fixed(k.bytes(2)?)?,
+                roles,
+                valid_from_ms: match k.get(4) {
+                    Some(v) => cbor::as_u64(v)?,
+                    None => 0,
+                },
+                valid_until_ms: match k.get(5) {
+                    Some(v) => Some(cbor::as_u64(v)?),
+                    None => None,
+                },
+            };
+            // A half shared between entries would let one key count twice.
+            if release_keys
+                .iter()
+                .any(|o| o.ed25519 == key.ed25519 || o.slh_dsa == key.slh_dsa)
+            {
+                return Err(Refusal::Malformed);
+            }
+            if key
+                .valid_until_ms
+                .is_some_and(|until| until < key.valid_from_ms)
+            {
+                return Err(Refusal::Malformed);
+            }
+            release_keys.push(key);
+        }
+        let t = Map::from_value(m.req(4)?.clone(), &[1, 2, 3, 4, 5])?;
+        let threshold = |key: u64, role: Roles| -> Result<u8, Refusal> {
+            let v = t.u64(key)?;
+            let holders = release_keys
+                .iter()
+                .filter(|k| k.roles.contains(role))
+                .count() as u64;
+            // Zero would accept anything; more than the role's keys could never be met again.
+            if v == 0 || v > holders {
+                return Err(Refusal::Malformed);
+            }
+            Ok(v as u8)
+        };
+        let thresholds = Thresholds {
+            trust: threshold(1, Roles::TRUST)?,
+            firmware: threshold(2, Roles::FIRMWARE)?,
+            tables: threshold(3, Roles::TABLES)?,
+            config: threshold(4, Roles::CONFIG)?,
+            identity: threshold(5, Roles::IDENTITY)?,
+        };
+        let revoked_identity_serials = m
+            .array(6)?
+            .iter()
+            .map(cbor::as_u64)
+            .collect::<Result<Vec<_>, _>>()?;
+        if revoked_identity_serials.len() > MAX_REVOKED_IDENTITIES {
+            return Err(Refusal::TooLarge);
+        }
+        let appliance_tls_root = match m.get(8) {
+            Some(v) => {
+                let root = cbor::as_bytes(v)?;
+                if root.is_empty() {
+                    return Err(Refusal::Malformed);
+                }
+                if root.len() > MAX_TLS_ROOT_BYTES {
+                    return Err(Refusal::TooLarge);
+                }
+                Some(root.to_vec())
+            }
+            None => None,
+        };
+        let devices = m.array(9)?;
+        if devices.len() > MAX_REVOKED_DEVICES {
+            return Err(Refusal::TooLarge);
+        }
+        let revoked_devices = devices
+            .iter()
+            .map(|r| match cbor::as_array(r)? {
+                [serial, from] => Ok(DeviceRevocation {
+                    serial: cbor::as_u64(serial)?,
+                    from_ms: cbor::as_u64(from)?,
+                }),
+                _ => Err(Refusal::Malformed),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(TrustStore {
+            version: m.u64(1)?,
+            fresh_until_ms: m.u64(2)?,
+            release_keys,
+            thresholds,
+            min_identity_serial: m.u64(5)?,
+            revoked_identity_serials,
+            min_full_version: u32::try_from(m.u64(7)?).map_err(|_| Refusal::Malformed)?,
+            appliance_tls_root,
+            revoked_devices,
+        })
+    }
+
+    pub fn sign(&self, signers: &[&ReleaseSecret]) -> Vec<u8> {
+        signed::seal_multi(Kind::TrustStore, self.to_payload(), signers)
+    }
+
+    fn self_signed(signed_store: &[u8], store: &TrustStore) -> Result<(), Refusal> {
+        signed::open_multi(
+            signed_store,
+            Kind::TrustStore,
+            MAX_TRUST_STORE_BYTES,
+            &store.release_keys,
+            Roles::TRUST,
+            store.threshold(Roles::TRUST),
+        )
+        .map(|_| ())
+    }
+
+    /// A store signed by its own keys to its own trust threshold. Trust it only as a device
+    /// does, from its factory image; a verifier uses `open_pinned`.
+    pub fn open_baseline(signed_store: &[u8]) -> Result<TrustStore, Refusal> {
+        let payload =
+            signed::payload_unverified(signed_store, Kind::TrustStore, MAX_TRUST_STORE_BYTES)?;
+        let store = Self::from_payload(&payload)?;
+        Self::self_signed(signed_store, &store)?;
+        Ok(store)
+    }
+
+    /// The newest store of `chain`, whose first store must hash to `pin` and each later one
+    /// be an accepted successor of the one before.
+    pub fn open_pinned(chain: &[&[u8]], pin: &[u8; 32]) -> Result<TrustStore, Refusal> {
+        let (first, rest) = chain.split_first().ok_or(Refusal::Malformed)?;
+        if Sha256::digest(first).as_slice() != pin {
+            return Err(Refusal::NotPinned);
+        }
+        let mut store = Self::open_baseline(first)?;
+        for next in rest {
+            store = store.accept_successor(next)?;
+        }
+        Ok(store)
+    }
+
+    pub fn accept_successor(&self, signed_store: &[u8]) -> Result<TrustStore, Refusal> {
+        let payload = signed::open_multi(
+            signed_store,
+            Kind::TrustStore,
+            MAX_TRUST_STORE_BYTES,
+            &self.release_keys,
+            Roles::TRUST,
+            self.threshold(Roles::TRUST),
+        )?;
+        let next = Self::from_payload(&payload)?;
+        if next.version <= self.version {
+            return Err(Refusal::NotNewer);
+        }
+        Self::self_signed(signed_store, &next)?;
+        Ok(next)
+    }
+
+    pub fn threshold(&self, role: Roles) -> usize {
+        self.thresholds.for_role(role)
+    }
+
+    pub fn is_fresh(&self, now_utc_ms: u64) -> bool {
+        now_utc_ms <= self.fresh_until_ms
+    }
+
+    pub fn identity_ok(&self, serial: u64) -> bool {
+        serial >= self.min_identity_serial && !self.revoked_identity_serials.contains(&serial)
+    }
+
+    /// Whether a device certificate stands for data registered at `registered_ms`; `None`
+    /// (no proven time) means any revocation of the serial applies.
+    pub fn device_ok(&self, serial: u64, registered_ms: Option<u64>) -> bool {
+        self.revoked_devices
+            .iter()
+            .filter(|r| r.serial == serial)
+            .all(|r| registered_ms.is_some_and(|t| t < r.from_ms))
+    }
+
+    /// The keys that may sign log checkpoints (spec 3.5).
+    pub fn log_keys(&self) -> impl Iterator<Item = &ReleaseKey> {
+        self.release_keys.iter().filter(|k| k.roles == Roles::LOG)
+    }
+}
