@@ -2,21 +2,23 @@
 """The SerenLink V3 Project, from the command line (through `gh api graphql`).
 
     project.py next [--area A] [--repo owner/name]   the Ready issue an agent should take next
-    project.py ready [--area A] [--repo owner/name]  every Ready issue, in pick order
-    project.py wip                                   issues In progress (the cap is WIP_CAP)
+    project.py ready [--area A] [--repo owner/name]  every Ready agent issue (task, bug, chore, spike), in pick order
+    project.py wip                                   issues In progress (agent kinds count toward WIP_CAP)
     project.py set <issue-url> <Field>=<Option> ...  set single-select fields on an issue's item
     project.py add <issue-url> <Field>=<Option> ...  add an issue to the Project, then set fields
     project.py show <issue-url>                      an issue's field values
 
-Pick order: Priority (Urgent, High, Normal, Low), then Milestone (M0 first), then issue number.
+Pick order: Priority (Urgent, High, Normal, Low), then Phase (M0 first), then issue number.
 An issue is skipped while any issue named on a `Blocked by:` line of its body is still open.
 Field and option ids are looked up by name on every run, so nothing here goes stale.
 """
 import json, re, subprocess, sys
 
-ORG, NUMBER = 'serenlink', 1
+ORG, NUMBER = 'SerenLink', 1
 WIP_CAP = 3
 PRIORITY = ['Urgent', 'High', 'Normal', 'Low']
+# Kinds an agent takes. Epics, decisions, specs and plans belong to the owner and the main session.
+AGENT_KINDS = {'task', 'bug', 'chore', 'spike'}
 
 
 def gql(query, **vars):
@@ -78,7 +80,7 @@ def blockers(issue):
 def order(i):
     f = i['fields']
     p = PRIORITY.index(f['Priority']) if f.get('Priority') in PRIORITY else len(PRIORITY)
-    m = f.get('Milestone', 'M9')
+    m = f.get('Phase', 'M9')
     return (p, m, i['number'])
 
 
@@ -88,7 +90,7 @@ def ready(args):
     out = []
     for i in sorted(items(), key=order):
         f = i['fields']
-        if i['state'] != 'OPEN' or f.get('Status') != 'Ready':
+        if i['state'] != 'OPEN' or f.get('Status') != 'Ready' or f.get('Kind') not in AGENT_KINDS:
             continue
         if area and f.get('Area') != area or repo and i['repository']['nameWithOwner'] != repo:
             continue
@@ -119,11 +121,12 @@ def main(argv):
         print(__doc__); return
     cmd, args = argv[0], argv[1:]
     if cmd in ('next', 'ready'):
-        wip = sum(1 for i in items() if i['state'] == 'OPEN' and i['fields'].get('Status') == 'In progress')
+        wip = sum(1 for i in items() if i['state'] == 'OPEN' and i['fields'].get('Status') == 'In progress'
+                  and i['fields'].get('Kind') in AGENT_KINDS)
         if cmd == 'next' and wip >= WIP_CAP:
             sys.exit(f'{wip} issues are In progress (cap {WIP_CAP}): finish or review one first')
         for i, blocked in ready(args):
-            line = f"{i['url']}  [{i['fields'].get('Priority', '-')}/{i['fields'].get('Milestone', '-')}/{i['fields'].get('Area', '-')}]  {i['title']}"
+            line = f"{i['url']}  [{i['fields'].get('Priority', '-')}/{i['fields'].get('Phase', '-')}/{i['fields'].get('Area', '-')}]  {i['title']}"
             if blocked:
                 print(f'(blocked by {", ".join(blocked)}) {line}'); continue
             print(line)
