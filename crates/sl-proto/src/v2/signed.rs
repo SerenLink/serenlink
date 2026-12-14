@@ -1,0 +1,259 @@
+//! The COSE envelope of every signed object (spec 1.1–1.4). Objects a release key signs are
+//! COSE_Sign, one signature per half of each release key; device certificates and frames are
+//! COSE_Sign1 under an Ed25519 key, all tagged (98 and 18) as RFC 9942 and RFC 9943 expect of
+//! receipts and transparent statements. The body's protected header carries the content type, a
+//! `format` version and the `crit` list; a verifier refuses any critical label it does not
+//! know. Signatures are checked over the bytes as received: an object whose re-encoding
+//! differs is refused, so nothing is ever re-encoded before verifying.
+use alloc::collections::BTreeMap;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use coset::cbor::value::Value;
+use coset::{
+    CborSerializable, CoseSign, CoseSign1, CoseSign1Builder, CoseSignBuilder, CoseSignatureBuilder,
+    Header, HeaderBuilder, Label, ProtectedHeader, RegisteredLabel, RegisteredLabelWithPrivate,
+    TaggedCborSerializable,
+};
+
+use super::alg::{self, Alg};
+use super::refusal::Refusal;
+use super::release::{ReleaseKey, ReleaseSecret, Roles};
+use crate::auth::Signer;
+
+pub const FORMAT: u64 = 2;
+pub const FORMAT_LABEL: i64 = -65_538;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    TrustStore,
+    ReleaseManifest,
+    IdentityCert,
+    DeviceCert,
+    Frame,
+    Receipt,
+}
+
+impl Kind {
+    pub fn content_type(self) -> &'static str {
+        match self {
+            Kind::TrustStore => "application/x.serenlink.trust-store+cbor",
+            Kind::ReleaseManifest => "application/x.serenlink.release-manifest+cbor",
+            Kind::IdentityCert => "application/x.serenlink.identity-cert+cbor",
+            Kind::DeviceCert => "application/x.serenlink.device-cert+cbor",
+            Kind::Frame => "application/x.serenlink.frame+cbor",
+            Kind::Receipt => "application/x.serenlink.receipt+cbor",
+        }
+    }
+}
+
+pub(crate) fn body_header(kind: Kind) -> HeaderBuilder {
+    HeaderBuilder::new()
+        .content_type(String::from(kind.content_type()))
+        .add_critical_label(RegisteredLabelWithPrivate::PrivateUse(FORMAT_LABEL))
+        .value(FORMAT_LABEL, Value::Integer(FORMAT.into()))
+}
+
+/// Check the body's content type, `crit` list and `format`. `extra_crit` are the further
+/// private labels this kind lists as critical (receipts: tree size and time); each must be
+/// listed, and nothing else may be.
+pub(crate) fn check_body(h: &Header, kind: Kind, extra_crit: &[i64]) -> Result<(), Refusal> {
+    match &h.content_type {
+        Some(RegisteredLabel::Text(t)) if t == kind.content_type() => {}
+        _ => return Err(Refusal::WrongContentType),
+    }
+    let known = |c: &RegisteredLabelWithPrivate<coset::iana::HeaderParameter>| match c {
+        RegisteredLabelWithPrivate::PrivateUse(l) => *l == FORMAT_LABEL || extra_crit.contains(l),
+        _ => false,
+    };
+    if !h.crit.iter().all(known) {
+        return Err(Refusal::UnknownCritical);
+    }
+    let format_label = RegisteredLabelWithPrivate::PrivateUse(FORMAT_LABEL);
+    if !h.crit.contains(&format_label)
+        || extra_crit
+            .iter()
+            .any(|l| !h.crit.contains(&RegisteredLabelWithPrivate::PrivateUse(*l)))
+    {
+        return Err(Refusal::Malformed);
+    }
+    match h
+        .rest
+        .iter()
+        .find(|(l, _)| *l == Label::Int(FORMAT_LABEL))
+        .map(|(_, v)| v)
+    {
+        Some(Value::Integer(i)) if u64::try_from(*i).ok() == Some(FORMAT) => Ok(()),
+        Some(Value::Integer(_)) => Err(Refusal::UnsupportedFormat),
+        _ => Err(Refusal::Malformed),
+    }
+}
+
+pub(crate) fn canonical<T: TaggedCborSerializable + Clone>(
+    object: &T,
+    bytes: &[u8],
+) -> Result<(), Refusal> {
+    let again = object
+        .clone()
+        .to_tagged_vec()
+        .map_err(|_| Refusal::Malformed)?;
+    if again != bytes {
+        return Err(Refusal::NonCanonical);
+    }
+    Ok(())
+}
+
+/// coset keeps a protected header's bytes as received, so re-encoding the object never
+/// re-checks them: re-encode the parsed header and compare.
+pub(crate) fn canonical_protected(p: &ProtectedHeader) -> Result<(), Refusal> {
+    let Some(original) = &p.original_data else {
+        return Ok(());
+    };
+    if original.is_empty() {
+        return if p.header.is_empty() {
+            Ok(())
+        } else {
+            Err(Refusal::NonCanonical)
+        };
+    }
+    match p.header.clone().to_vec() {
+        Ok(again) if again == *original => Ok(()),
+        _ => Err(Refusal::NonCanonical),
+    }
+}
+
+/// Sign `payload` with both halves of every signer.
+pub fn seal_multi(kind: Kind, payload: Vec<u8>, signers: &[&ReleaseSecret]) -> Vec<u8> {
+    let mut builder = CoseSignBuilder::new()
+        .protected(body_header(kind).build())
+        .payload(payload);
+    for signer in signers {
+        for a in [Alg::Ed25519, Alg::SlhDsaSha2_128s] {
+            let mut h = HeaderBuilder::new().key_id(signer.kid().to_vec()).build();
+            h.alg = Some(a.to_cose());
+            let sig = CoseSignatureBuilder::new().protected(h).build();
+            builder = builder.add_created_signature(sig, b"", |tbs| signer.sign(a, tbs));
+        }
+    }
+    builder
+        .build()
+        .to_tagged_vec()
+        .expect("encoding a COSE_Sign cannot fail")
+}
+
+fn parse_multi(bytes: &[u8], kind: Kind, cap: usize) -> Result<CoseSign, Refusal> {
+    if bytes.len() > cap {
+        return Err(Refusal::TooLarge);
+    }
+    let s = CoseSign::from_tagged_slice(bytes).map_err(|_| Refusal::Malformed)?;
+    canonical(&s, bytes)?;
+    canonical_protected(&s.protected)?;
+    for sig in &s.signatures {
+        canonical_protected(&sig.protected)?;
+        if !sig.unprotected.is_empty() {
+            return Err(Refusal::Malformed);
+        }
+    }
+    check_body(&s.protected.header, kind, &[])?;
+    if !s.unprotected.is_empty() || s.payload.is_none() {
+        return Err(Refusal::Malformed);
+    }
+    Ok(s)
+}
+
+/// The payload before any signature is checked: only to learn which keys and role to check
+/// it against (a baseline store's own keys, a manifest's kind). Never act on it unverified.
+pub fn payload_unverified(bytes: &[u8], kind: Kind, cap: usize) -> Result<Vec<u8>, Refusal> {
+    Ok(parse_multi(bytes, kind, cap)?.payload.unwrap_or_default())
+}
+
+/// The payload, if at least `threshold` distinct keys among `keys` holding `role` signed it
+/// with both halves. A signature by a key not in `keys` is ignored; a bad signature by one
+/// that is refuses the whole object.
+pub fn open_multi(
+    bytes: &[u8],
+    kind: Kind,
+    cap: usize,
+    keys: &[ReleaseKey],
+    role: Roles,
+    threshold: usize,
+) -> Result<Vec<u8>, Refusal> {
+    let s = parse_multi(bytes, kind, cap)?;
+    let mut halves: BTreeMap<[u8; 16], (bool, bool)> = BTreeMap::new();
+    for sig in &s.signatures {
+        let h = &sig.protected.header;
+        let Ok(kid) = <[u8; 16]>::try_from(h.key_id.as_slice()) else {
+            continue;
+        };
+        let Some(key) = keys.iter().find(|k| k.kid() == kid) else {
+            continue;
+        };
+        if !h.crit.is_empty() {
+            return Err(Refusal::UnknownCritical);
+        }
+        let a = h
+            .alg
+            .as_ref()
+            .and_then(Alg::from_cose)
+            .ok_or(Refusal::UnknownAlgorithm)?;
+        if !key.verify(a, &s.tbs_data(b"", sig), &sig.signature) {
+            return Err(Refusal::BadSignature);
+        }
+        if !key.roles.contains(role) {
+            continue;
+        }
+        let entry = halves.entry(kid).or_default();
+        match a {
+            Alg::Ed25519 => entry.0 = true,
+            Alg::SlhDsaSha2_128s => entry.1 = true,
+        }
+    }
+    if halves.values().filter(|(ed, slh)| *ed && *slh).count() < threshold.max(1) {
+        return Err(Refusal::ThresholdNotMet);
+    }
+    Ok(s.payload.unwrap_or_default())
+}
+
+/// Sign `payload` with one Ed25519 key (device certificates, frames).
+pub fn seal_one(kind: Kind, payload: Vec<u8>, signer: &dyn Signer) -> Vec<u8> {
+    let mut h = body_header(kind)
+        .key_id(alg::kid(&[&signer.public_key()[..]]).to_vec())
+        .build();
+    h.alg = Some(Alg::Ed25519.to_cose());
+    CoseSign1Builder::new()
+        .protected(h)
+        .payload(payload)
+        .create_signature(b"", |tbs| signer.sign(tbs).to_vec())
+        .build()
+        .to_tagged_vec()
+        .expect("encoding a COSE_Sign1 cannot fail")
+}
+
+pub fn open_one(
+    bytes: &[u8],
+    kind: Kind,
+    cap: usize,
+    public: &[u8; 32],
+) -> Result<Vec<u8>, Refusal> {
+    if bytes.len() > cap {
+        return Err(Refusal::TooLarge);
+    }
+    let s = CoseSign1::from_tagged_slice(bytes).map_err(|_| Refusal::Malformed)?;
+    canonical(&s, bytes)?;
+    canonical_protected(&s.protected)?;
+    if !s.unprotected.is_empty() {
+        return Err(Refusal::Malformed);
+    }
+    let h = &s.protected.header;
+    check_body(h, kind, &[])?;
+    if h.alg.as_ref().and_then(Alg::from_cose) != Some(Alg::Ed25519) {
+        return Err(Refusal::UnknownAlgorithm);
+    }
+    if h.key_id.as_slice() != &alg::kid(&[&public[..]])[..] {
+        return Err(Refusal::BadSignature);
+    }
+    if !alg::verify_ed25519(public, &s.tbs_data(b""), &s.signature) {
+        return Err(Refusal::BadSignature);
+    }
+    s.payload.ok_or(Refusal::Malformed)
+}
