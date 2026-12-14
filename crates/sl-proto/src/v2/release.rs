@@ -75,6 +75,7 @@ pub struct ReleaseSecret {
 impl ReleaseSecret {
     /// From the ceremony's seeds: 32 bytes for Ed25519; 48 for SLH-DSA, being its `sk_seed`,
     /// `sk_prf` and `pk_seed` of 16 bytes each (FIPS 205 key generation).
+    /// Both halves wipe themselves on drop; the seed arrays are the caller's to wipe.
     pub fn from_seeds(ed25519_seed: &[u8; 32], slh_dsa_seed: &[u8; 48]) -> Self {
         Self {
             ed25519: SigningKey::from_bytes(ed25519_seed),
@@ -107,5 +108,19 @@ impl ReleaseSecret {
             Alg::Ed25519 => self.ed25519.sign(message).to_bytes().to_vec(),
             Alg::SlhDsaSha2_128s => self.slh_dsa.sign(message).to_bytes().as_slice().to_vec(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Both halves of a secret wipe themselves when dropped; this fails to compile if a
+    /// dependency's `zeroize` feature goes missing.
+    #[test]
+    fn both_halves_wipe_on_drop() {
+        fn wipes<T: zeroize::ZeroizeOnDrop>() {}
+        wipes::<SigningKey>();
+        wipes::<slh_dsa::SigningKey<Sha2_128s>>();
     }
 }
