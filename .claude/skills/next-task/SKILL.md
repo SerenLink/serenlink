@@ -45,9 +45,17 @@ the fix looks obvious (a review finding that the plan's code breaks the spec inc
 - **Owner gate.** If the PR touches a CODEOWNERS path (`.github/CODEOWNERS`) or the issue has the
   label `owner-gate`: `gh pr edit <n> --add-reviewer SerenLink/owners --add-label owner-gate`,
   and stop. Never bypass a rule; you can't (you act as the `serenlink-agent` App).
-- When the PR is merged: `scripts/project.py set <issue-url> Status=Done` (closing the issue
-  does not move the card; if you are gone by then, the next session's sweep does it).
-- Report: the PR URL, the checks run with their results, and anything left open.
+- Moving the card to Done is automatic: the Project's "Item closed" workflow does it when the
+  merge closes the issue, and every session's first `sweep` is the backstop. Never leave it to
+  the owner, nor list it as open.
+- Before reporting, wait for CI: `gh pr checks <n> --watch`. Red: fix it, don't report.
+- Report. **The first line is the verdict**, exactly one of:
+  - `**Needs you: nothing.** <PR URL> merges itself on green CI. Safe to /clear and take the next task.`
+  - `**Needs you:**` then each item, with its link: a PR waiting for your review or merge (owner
+    gate), or a question the work stopped on.
+  Then the sections **What landed**, **Checks run** (each command and its result), **Review**
+  (what was fixed, what was rejected and why), and **Filed for later** (new issues, already on
+  the Project, nothing to do now). Nothing that needs the owner goes below the verdict line.
 
 ## The same change in the other repo
 `scripts/project.py`, `scripts/check-agent-docs.py`, the templates and this skill exist in both
