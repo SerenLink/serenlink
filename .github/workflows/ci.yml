@@ -40,8 +40,13 @@ jobs:
         run: nix develop -c cargo fmt --all --check
       - name: Clippy
         run: nix develop -c cargo clippy --workspace --all-targets -- -D warnings
+      # nextest runs every test as its own process, all binaries at once, so the slow
+      # SLH-DSA signing tests spread over the runner's cores instead of queueing by binary.
       - name: Tests (with zstd)
-        run: nix develop -c cargo test --workspace --features sl-core/zstd
+        run: nix develop -c cargo nextest run --workspace --features sl-core/zstd --profile ci
+      # nextest does not run doctests.
+      - name: Doctests
+        run: nix develop -c cargo test --doc --workspace --features sl-core/zstd
       - name: no_std
         run: nix develop -c cargo check --no-default-features -p sl-proto -p sl-core
 

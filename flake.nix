@@ -10,7 +10,7 @@
     in {
       devShells = forAll (pkgs: {
         default = pkgs.mkShell {
-          nativeBuildInputs = with pkgs; [ rustc cargo clippy rustfmt rust-analyzer python3 ];
+          nativeBuildInputs = with pkgs; [ rustc cargo cargo-nextest clippy rustfmt rust-analyzer python3 ];
           env = {
             RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
             RUST_BACKTRACE = "1";

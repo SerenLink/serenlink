@@ -32,7 +32,8 @@ No `cargo` on PATH: everything runs in the flake's dev shell, from the repo root
 ```bash
 nix develop -c cargo fmt --all --check
 nix develop -c cargo clippy --workspace --all-targets -- -D warnings
-nix develop -c cargo test --workspace --features sl-core/zstd
+nix develop -c cargo nextest run --workspace --features sl-core/zstd
+nix develop -c cargo test --doc --workspace --features sl-core/zstd   # nextest skips doctests
 nix develop -c cargo check --no-default-features -p sl-proto -p sl-core   # must stay no_std
 scripts/check-public.sh            # set PUBLIC_GUARD_PATTERNS for the private patterns
 python3 scripts/check-agent-docs.py
