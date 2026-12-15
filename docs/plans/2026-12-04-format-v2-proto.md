@@ -324,11 +324,13 @@ git commit -m "sl-proto: v2 module with refusal codes, COSE algorithm ids and ke
 
 **Interfaces:**
 - Consumes: `refusal::Refusal`.
-- Produces: `cbor::{OPTIONAL_KEYS_FROM, MAX_DEPTH, encode, map, uint, bytes, text, decode, Map, as_u64, as_bytes, as_text, as_array, fixed}`; `Map::{from_value, get, req, u64, bytes, text, array}`; crate-internal `deterministic(&Value) -> Result<(), Refusal>` for Task 4. `Value` is `coset::cbor::value::Value`.
+- Produces: `cbor::{OPTIONAL_KEYS_FROM, MAX_DEPTH, encode, map, uint, bytes, text, decode, Map, as_u64, as_bytes, as_text, as_array, fixed}`; `Map::{from_value, get, req, u64, bytes, text, array}`; crate-internal `deterministic(&Value) -> Result<(), Refusal>` for Task 4 and `read(&mut &[u8]) -> Result<Value, Refusal>` for Tasks 4 and 12. `Value` is `coset::cbor::value::Value`.
 
 > **Amended 2026-12-15 (#27).** `decode` bounds nesting at `MAX_DEPTH` (16 levels of arrays, maps and tags, the outer map included) with ciborium's `from_reader_with_recursion_limit`, instead of its default of 256, so re-encoding, the order check and `Drop`, which recurse over the decoded value, stay within a small device stack. The deepest payload the format defines is the trust store at 3. The code and tests below include it.
 
 > **Amended 2026-12-15 (#36, from PR #35).** `deterministic` is `pub(crate)`: Task 4's `canonical_protected` runs it over a protected header's bytes as received, since coset writes the labels it does not know in the order it read them. The code below includes it.
+
+> **Amended 2026-12-15 (#71).** The bounded decode is `read`, crate-internal, which every decode of received bytes goes through: payloads here, COSE structures and protected headers (Task 4), inclusion proofs (Task 12). `MAX_DEPTH` bounds those too. The code below includes it.
 
 - [ ] **Step 1: Write the failing test**
 
@@ -522,7 +524,10 @@ Create `crates/sl-proto/src/v2/cbor.rs`:
 //!
 //! Nesting is bounded by [`MAX_DEPTH`] while decoding, before anything else recurses over the
 //! value (re-encoding, the order check, `Drop`), so a hostile payload cannot exhaust a small
-//! device stack.
+//! device stack. Every decode of received bytes goes through [`read`], which sets the bound:
+//! payloads here, COSE structures and protected headers in `signed`, inclusion proofs in
+//! `receipt`. ciborium's own default is 256 levels, and each of its `from_reader*` calls also
+//! puts a fixed 4 KiB scratch buffer on the stack.
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -535,7 +540,10 @@ pub const OPTIONAL_KEYS_FROM: u64 = 1000;
 
 /// The deepest nesting of arrays, maps and tags a payload may have, its outer map counted as
 /// one. The deepest payload the format defines (the trust store: map, array, map) has 3; the
-/// rest is room for optional fields from [`OPTIONAL_KEYS_FROM`]. Deeper is `Malformed`.
+/// rest is room for optional fields from [`OPTIONAL_KEYS_FROM`]. Deeper is `Malformed`. The
+/// same bound holds for a whole COSE structure, its tag counted as one (the deepest the format
+/// defines, a COSE_Sign's per-signer unprotected header, is at 5), for each protected header
+/// and for an inclusion proof.
 pub const MAX_DEPTH: usize = 16;
 
 pub fn encode(value: &Value) -> Vec<u8> {
@@ -579,13 +587,19 @@ pub fn decode(bytes: &[u8], cap: usize, known: &[u64]) -> Result<Map, Refusal> {
     if bytes.len() > cap {
         return Err(Refusal::TooLarge);
     }
-    let value: Value = coset::cbor::de::from_reader_with_recursion_limit(bytes, MAX_DEPTH)
-        .map_err(|_| Refusal::Malformed)?;
+    let value = read(&mut &bytes[..])?;
     if encode(&value) != bytes {
         return Err(Refusal::NonCanonical);
     }
     deterministic(&value)?;
     Map::from_value(value, known)
+}
+
+/// Read one CBOR item from the front of `bytes`, nested at most [`MAX_DEPTH`] deep, and leave
+/// the rest in `bytes`: deeper is `Malformed`, refused before anything recurses over it.
+pub(crate) fn read(bytes: &mut &[u8]) -> Result<Value, Refusal> {
+    coset::cbor::de::from_reader_with_recursion_limit(bytes, MAX_DEPTH)
+        .map_err(|_| Refusal::Malformed)
 }
 
 /// Re-encoding reproduces lengths and integer forms, but not map key order: a `Value::Map`
@@ -932,7 +946,7 @@ git commit -m "sl-proto: hybrid release keys, Ed25519 + SLH-DSA-SHA2-128s"
 
 **Interfaces:**
 - Consumes: `alg`, `release::{ReleaseKey, ReleaseSecret, Roles}`, `refusal::Refusal`, `crate::auth::Signer` (`sign(&self, &[u8]) -> [u8; 64]`, `public_key(&self) -> [u8; 32]`).
-- Produces: `signed::{FORMAT, FORMAT_LABEL, Kind, seal_multi, payload_unverified, open_multi, seal_one, open_one}`, and crate-internal `body_header(Kind) -> HeaderBuilder`, `check_body(&Header, Kind, extra_crit: &[i64], extra: &[i64]) -> Result<(), Refusal>`, `canonical(&T, &[u8])` and `canonical_protected(&ProtectedHeader)` (a protected header must re-encode to its bytes as received, its keys in deterministic order) for Task 12:
+- Produces: `signed::{FORMAT, FORMAT_LABEL, Kind, seal_multi, payload_unverified, open_multi, seal_one, open_one}`, and crate-internal `body_header(Kind) -> HeaderBuilder`, `check_body(&Header, Kind, extra_crit: &[i64], extra: &[i64]) -> Result<(), Refusal>`, `canonical(&T, &[u8])`, `canonical_protected(&ProtectedHeader)` (a protected header must re-encode to its bytes as received, its keys in deterministic order) and `from_tagged<T: TaggedCborSerializable>(&[u8]) -> Result<T, Refusal>` (the only way an object is parsed) for Task 12:
   - `seal_multi(Kind, Vec<u8>, &[&ReleaseSecret]) -> Vec<u8>`
   - `payload_unverified(&[u8], Kind, usize) -> Result<Vec<u8>, Refusal>`
   - `open_multi(&[u8], Kind, usize, &[ReleaseKey], Roles, usize) -> Result<Vec<u8>, Refusal>`
@@ -942,6 +956,8 @@ git commit -m "sl-proto: hybrid release keys, Ed25519 + SLH-DSA-SHA2-128s"
 > **Amended 2026-12-15 (#61, owner's decision on #15 Q4 and #36 answers 1–2).** A body's protected header holds only the labels spec 1.2 lists for its kind, every kind alike. `check_body` takes `extra`, the kind's further non-critical labels (a receipt's `vds`), and refuses a `crit` list that repeats a label or is not in deterministic order (encoded labels strictly ascending) as `NonCanonical`, before checking the labels are known; then, after `format`, any other body label as `Malformed`: `alg` and `kid` only on a COSE_Sign1 body (device certificate, frame, receipt), nothing else on any. The code below includes it; the tests are `a_body_crit_repeated_or_out_of_order_is_refused` and `a_body_label_its_kind_does_not_list_is_refused` in `v2_signed.rs` in the repository.
 
 > **Amended 2026-12-15 (#36, the owner's decisions on #6, landed in PR #35).** Each object has one encoding (spec 1.2). `canonical_protected` also runs Task 2's `cbor::deterministic` (now `pub(crate)`) over a protected header's bytes as received, since coset writes the labels it does not know (`rest`) in the order it read them. Every signer's header, a key the verifier does not know included, holds exactly a known `alg` and a 16-byte `kid`: `crit` is `UnknownCritical`, a missing or unknown `alg` `UnknownAlgorithm`, anything else `Malformed`. A COSE_Sign's signatures are strictly ascending by `kid` (bytewise), then by `alg` in the bytewise order of its CBOR label (Ed25519 before SLH-DSA), so another order or a repeat is `NonCanonical`; `seal_multi` sorts its signers by `kid` and drops repeats. The code below includes it; the tests are `a_protected_header_with_extra_labels_out_of_order_is_refused`, `a_signer_header_carries_only_alg_and_kid`, `an_unknown_signer_is_checked_before_it_is_ignored`, `signatures_must_be_in_kid_then_alg_order` and `a_repeated_signature_is_refused` in `v2_signed.rs` in the repository.
+
+> **Amended 2026-12-15 (#71).** coset parses with ciborium's default limit of 256 levels, then decodes each protected header on its own, and a counter signature's (label 7) in turn, one fresh decode per level: a chain of counter signatures nested in one another's header bytes overflows the stack. Every object is parsed with `from_tagged` instead of `from_tagged_slice`: it reads the object with `cbor::read` (bound `MAX_DEPTH`, the tag counted as one), then each protected header in it the same way, refuses a counter signature in any header as `Malformed` (no object of this format carries one, spec 1.2), and only then hands the value to coset. `canonical_protected` reads with `cbor::read` too. The code below includes it; the tests are `a_cose_object_nested_beyond_the_bound_is_malformed`, `a_protected_header_nested_beyond_the_bound_is_malformed` and `a_counter_signature_is_refused_before_coset_recurses_into_it` in `v2_signed.rs` in the repository, with their helpers in `tests/common/mod.rs`.
 
 - [ ] **Step 1: Write the failing test**
 
@@ -1280,6 +1296,63 @@ pub(crate) fn check_body(
     Ok(())
 }
 
+/// A counter signature (RFC 9052 §3.1): coset parses one as a `COSE_Signature`, protected
+/// header and all, wherever a header holds it.
+const COUNTER_SIGNATURE: i64 = coset::iana::HeaderParameter::CounterSignature as i64;
+
+/// Parse a tagged COSE object without letting coset recurse past [`cbor::MAX_DEPTH`]. coset
+/// reads with ciborium's default limit of 256, then decodes each protected header on its own,
+/// and a counter signature's in turn: one fresh decode per level, with nothing bounding how
+/// many headers nest inside one another's bytes. So the object is read here first with the
+/// bound, and each protected header in it too, and a counter signature, which no object of this
+/// format carries (spec 1.2), is refused before coset reaches it.
+pub(crate) fn from_tagged<T: TaggedCborSerializable>(bytes: &[u8]) -> Result<T, Refusal> {
+    let mut rest = bytes;
+    let value = cbor::read(&mut rest)?;
+    if !rest.is_empty() {
+        return Err(Refusal::Malformed);
+    }
+    let Value::Tag(tag, inner) = value else {
+        return Err(Refusal::Malformed);
+    };
+    if tag != T::TAG {
+        return Err(Refusal::Malformed);
+    }
+    if let Value::Array(items) = inner.as_ref() {
+        headers(items)?;
+        // A COSE_Sign's signatures, each `[protected, unprotected, signature]`.
+        if T::TAG == CoseSign::TAG
+            && let Some(Value::Array(signatures)) = items.get(3)
+        {
+            for sig in signatures {
+                if let Value::Array(sig) = sig {
+                    headers(sig)?;
+                }
+            }
+        }
+    }
+    T::from_cbor_value(*inner).map_err(|_| Refusal::Malformed)
+}
+
+/// The headers that `[protected, unprotected, …]` starts with: the protected one read with the
+/// bound, and neither holding a counter signature.
+fn headers(items: &[Value]) -> Result<(), Refusal> {
+    if let Some(Value::Bytes(protected)) = items.first()
+        && !protected.is_empty()
+    {
+        no_counter_signature(&cbor::read(&mut protected.as_slice())?)?;
+    }
+    items.get(1).map_or(Ok(()), no_counter_signature)
+}
+
+fn no_counter_signature(header: &Value) -> Result<(), Refusal> {
+    let label = Value::Integer(COUNTER_SIGNATURE.into());
+    match header {
+        Value::Map(entries) if entries.iter().any(|(k, _)| *k == label) => Err(Refusal::Malformed),
+        _ => Ok(()),
+    }
+}
+
 pub(crate) fn canonical<T: TaggedCborSerializable + Clone>(object: &T, bytes: &[u8]) -> Result<(), Refusal> {
     let again = object.clone().to_tagged_vec().map_err(|_| Refusal::Malformed)?;
     if again != bytes {
@@ -1352,7 +1425,7 @@ fn parse_multi(bytes: &[u8], kind: Kind, cap: usize) -> Result<CoseSign, Refusal
     if bytes.len() > cap {
         return Err(Refusal::TooLarge);
     }
-    let s = CoseSign::from_tagged_slice(bytes).map_err(|_| Refusal::Malformed)?;
+    let s: CoseSign = from_tagged(bytes)?;
     canonical(&s, bytes)?;
     canonical_protected(&s.protected)?;
     let mut prev: Option<([u8; 16], u8)> = None;
@@ -1434,7 +1507,7 @@ pub fn open_one(bytes: &[u8], kind: Kind, cap: usize, public: &[u8; 32]) -> Resu
     if bytes.len() > cap {
         return Err(Refusal::TooLarge);
     }
-    let s = CoseSign1::from_tagged_slice(bytes).map_err(|_| Refusal::Malformed)?;
+    let s: CoseSign1 = from_tagged(bytes)?;
     canonical(&s, bytes)?;
     canonical_protected(&s.protected)?;
     if !s.unprotected.is_empty() {
@@ -4568,7 +4641,7 @@ git commit -m "sl-proto: RFC 9162 Merkle tree with inclusion and consistency pro
 - Test: `crates/sl-proto/tests/v2_evidence.rs`
 
 **Interfaces:**
-- Consumes: `merkle::{Hash, MAX_PROOF_HASHES, leaf_hash, root_from_inclusion, verify_consistency}`, `signed::{FORMAT, FORMAT_LABEL, Kind, check_body, canonical, canonical_protected}`, `frame::{verify_chain_at, Frame, FrameHeader, MAX_FRAME_BYTES}`, `device_cert::DeviceCert`, `trust::TrustStore::log_keys`, `release::{ReleaseKey::valid_at, ReleaseSecret}`, `alg::Alg`, `cbor`.
+- Consumes: `merkle::{Hash, MAX_PROOF_HASHES, leaf_hash, root_from_inclusion, verify_consistency}`, `signed::{FORMAT, FORMAT_LABEL, Kind, check_body, canonical, canonical_protected, from_tagged}`, `frame::{verify_chain_at, Frame, FrameHeader, MAX_FRAME_BYTES}`, `device_cert::DeviceCert`, `trust::TrustStore::log_keys`, `release::{ReleaseKey::valid_at, ReleaseSecret}`, `alg::Alg`, `cbor`.
 - Produces: `receipt::{RECEIPTS_LABEL (394), VDS_LABEL (395), VDP_LABEL (396), INCLUSION_PROOFS (-1), RFC9162_SHA256 (1), TREE_SIZE_LABEL (-65_539), CHECKPOINT_MS_LABEL (-65_540), REGISTERED_MS_LABEL (-65_541), MAX_RECEIPT_BYTES, MAX_RECEIPTS, MAX_STATEMENT_BYTES, MAX_ANCHOR_BYTES, MIN_TSA_TOKENS, MAX_TSA_TOKENS, Subject, LogEntry, Checkpoint, AnchorReport, KeyProtection, Evidence, receipt, attach, anchor, verify_evidence}`:
   - `Subject { Genesis, Frame { device_id, epoch, class: u8, first_seq, end_seq }, DeviceCert { device_id, serial } }`
   - `LogEntry { object_hash: [u8; 32], registered_ms: u64, subject: Subject }`; `genesis(u64)`, `for_frame(&[u8], &FrameHeader, u64)`, `for_device_cert(&[u8], &DeviceCert, u64)`, `to_bytes(&self) -> Vec<u8>` (`[kind, hash, ms, subject…]`: 0 genesis, 1 frame, 2 device certificate), `leaf_hash(&self) -> Hash`. The subject lets a monitor find two frames for one sequence range or two certificates for one device; the gateway refuses such duplicates (plan 3)
@@ -4584,6 +4657,8 @@ git commit -m "sl-proto: RFC 9162 Merkle tree with inclusion and consistency pro
 > **Amended 2026-12-15 (review of #56, owner's decision).** The code below was tightened as it landed; `receipt.rs` and `v2_evidence.rs` in the repository are the reference. Evidence carries exactly two receipts, the Ed25519 half then the SLH-DSA half of one log key (`MAX_RECEIPTS = 2`; one half alone is `ThresholdNotMet`, the other order `NonCanonical`); an anchor's two checkpoints follow the same rule; an anchor carries at least `MIN_TSA_TOKENS = 2` tokens; the device certificate's leaf index must be below the frame's; `lag_ms` is `None` when the difference does not fit an `i64`. A checkpoint's header holds only its labels, `crit` once each and in order (#61, Task 4's amendment); the test is `a_checkpoint_header_holds_only_its_labels_with_crit_in_order`.
 
 > **Amended 2026-12-15 (#36, note 3).** coset writes the labels added to a header's `rest` (by `body_header` or any `HeaderBuilder::value`) in call order, and `canonical_protected` refuses a header out of deterministic order, so a kind that adds its labels out of that order refuses its own output: add them in ascending deterministic-CBOR order (Global Constraints), as `Checkpoint::protected` does.
+
+> **Amended 2026-12-15 (#71).** Checkpoints, receipts and statements are parsed with `signed::from_tagged` (Task 4's amendment), and the inclusion proof is read with `cbor::read`, so each is bounded at `MAX_DEPTH` before anything recurses over it. The code below includes it; the tests are `a_receipt_proof_nested_beyond_the_bound_is_malformed` and `a_statement_nested_beyond_the_bound_is_malformed` in `v2_evidence.rs` in the repository.
 
 - [ ] **Step 1: Extend the test helpers**
 
@@ -5109,7 +5184,7 @@ fn parse(bytes_: &[u8]) -> Result<CoseSign1, Refusal> {
     if bytes_.len() > MAX_RECEIPT_BYTES {
         return Err(Refusal::TooLarge);
     }
-    let s = CoseSign1::from_tagged_slice(bytes_).map_err(|_| Refusal::Malformed)?;
+    let s: CoseSign1 = signed::from_tagged(bytes_)?;
     signed::canonical(&s, bytes_)?;
     signed::canonical_protected(&s.protected)?;
     Ok(s)
@@ -5194,7 +5269,7 @@ fn open_receipt(bytes_: &[u8], entry: &LogEntry, store: &TrustStore) -> Result<(
         },
         _ => return Err(Refusal::Malformed),
     };
-    let proof: Value = coset::cbor::de::from_reader(proof_bytes).map_err(|_| Refusal::Malformed)?;
+    let proof = cbor::read(&mut &proof_bytes[..])?;
     if cbor::encode(&proof) != proof_bytes {
         return Err(Refusal::NonCanonical);
     }
@@ -5242,7 +5317,7 @@ fn open_receipts(receipts: &[Value], entry: &LogEntry, store: &TrustStore) -> Re
 
 /// A signed object as evidence: its receipts and registration time in the unprotected header.
 pub fn attach(signed_object: &[u8], registered_ms: u64, receipts: &[Vec<u8>]) -> Result<Vec<u8>, Refusal> {
-    let mut s = CoseSign1::from_tagged_slice(signed_object).map_err(|_| Refusal::Malformed)?;
+    let mut s: CoseSign1 = signed::from_tagged(signed_object)?;
     if !s.unprotected.is_empty() || receipts.is_empty() || receipts.len() > MAX_RECEIPTS {
         return Err(Refusal::Malformed);
     }
@@ -5258,7 +5333,7 @@ fn detach(statement: &[u8]) -> Result<(Vec<u8>, Vec<Value>, u64), Refusal> {
     if statement.len() > MAX_STATEMENT_BYTES {
         return Err(Refusal::TooLarge);
     }
-    let mut s = CoseSign1::from_tagged_slice(statement).map_err(|_| Refusal::Malformed)?;
+    let mut s: CoseSign1 = signed::from_tagged(statement)?;
     signed::canonical(&s, statement)?;
     let mut u = core::mem::take(&mut s.unprotected);
     let rest = core::mem::take(&mut u.rest);
