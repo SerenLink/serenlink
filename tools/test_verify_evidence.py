@@ -323,5 +323,71 @@ class Store(unittest.TestCase):
         self.refuses(store([key(1), k]), "window")
 
 
+def nested(levels, open_=b"\x81", leaf=b"\x00"):
+    """`{1000: x}`, x being `levels - 1` containers opened by `open_` (a one-element array, a
+    one-entry map `{0: …}` or tag 6) around `leaf`: `levels` deep in all, the outer map counted,
+    when the leaf is not itself a level."""
+    return b"\xa1\x19\x03\xe8" + open_ * (levels - 1) + leaf
+
+
+def bignum(tag, size):
+    """Tag 2 or 3 over a byte string of `size` bytes, its first byte 1 (no leading zero)."""
+    return bytes([0xc0 | tag, 0x40 | size]) + b"\x01" + bytes(size - 1)
+
+
+class Nesting(unittest.TestCase):
+    """Spec 1.2: a payload nests at most 16 levels of arrays, maps and tags, its own map
+    counted, map keys included; a bignum of at most 16 bytes is an integer, not a level."""
+
+    OPENERS = (b"\x81", b"\xa1\x00", b"\xc6")
+
+    def refuses(self, payload):
+        raises(self, "nested more than 16 levels", ve.payload_map, payload, "x", ())
+
+    def test_at_the_bound(self):
+        for open_ in self.OPENERS:
+            with self.subTest(open_=open_):
+                self.assertIn(1000, ve.payload_map(nested(16, open_), "x", ()))
+
+    def test_beyond_the_bound(self):
+        for open_ in self.OPENERS:
+            with self.subTest(open_=open_):
+                self.refuses(nested(17, open_))
+
+    def test_empty_containers_count(self):
+        ve.payload_map(nested(15, leaf=b"\x80"), "x", ())
+        self.refuses(nested(16, leaf=b"\x80"))
+        self.refuses(nested(16, leaf=b"\xa0"))
+
+    def test_map_keys_count(self):
+        def keyed(arrays):  # {1000: {[[…[0]…]]: 0}}: 2 + arrays deep
+            return b"\xa1\x19\x03\xe8\xa1" + b"\x81" * arrays + b"\x00\x00"
+        ve.payload_map(keyed(14), "x", ())
+        self.refuses(keyed(15))
+
+    def test_a_bignum_is_an_integer_not_a_level(self):
+        for tag in (2, 3):
+            with self.subTest(tag=tag):
+                for size in (9, 16):
+                    ve.payload_map(nested(16, leaf=bignum(tag, size)), "x", ())
+                # Over 16 bytes the tag is a level, as any other tag is.
+                ve.payload_map(nested(15, leaf=bignum(tag, 17)), "x", ())
+                self.refuses(nested(16, leaf=bignum(tag, 17)))
+                # So it is over anything but a byte string.
+                self.refuses(nested(16, leaf=bytes([0xc0 | tag, 0x00])))
+
+    def test_hostile_depth_is_refused_for_its_depth(self):
+        self.refuses(nested(100_000))
+
+    def test_a_trust_store_extension_counts_from_the_store_map(self):
+        # The store's own map is level 1, so an extension holds 15 levels at most.
+        def deep(n):
+            return [deep(n - 1)] if n else 0
+        ve.parse_store(store([key(1)], extra={1000: deep(15)}))
+        with self.assertRaises(ve.Refused) as e:
+            ve.parse_store(store([key(1)], extra={1000: deep(16)}))
+        self.assertIn("nested more than 16 levels", str(e.exception))
+
+
 if __name__ == "__main__":
     unittest.main()
