@@ -820,6 +820,7 @@ version = "0.1.0"
 dependencies = [
  "coset",
  "ed25519-dalek",
+ "proptest",
  "prost",
  "sha2 0.10.9",
  "slh-dsa",
