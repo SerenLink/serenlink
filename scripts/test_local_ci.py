@@ -108,15 +108,40 @@ class VerifyLocalCi(unittest.TestCase):
     def test_pr_that_changes_cargo_lint_or_toolchain_config(self):
         # cargo reads .cargo/ (aliases, runners); clippy and rustfmt read their config from the
         # crate's directory and its parents, so any depth counts.
-        for path in ('.cargo/config.toml', '.cargo/config', 'clippy.toml', '.clippy.toml',
-                     'crates/x/clippy.toml', 'rustfmt.toml', 'crates/x/.rustfmt.toml',
-                     'rust-toolchain', 'rust-toolchain.toml'):
+        for path in ('.cargo/config.toml', '.cargo/config', 'crates/x/.cargo/config.toml',
+                     'clippy.toml', '.clippy.toml', 'crates/x/clippy.toml', 'rustfmt.toml',
+                     'crates/x/.rustfmt.toml', 'rust-toolchain', 'crates/x/rust-toolchain.toml'):
             with self.subTest(path=path):
                 self.setUp()
                 files = {'b.txt': '2', path: 'weakened'}
                 self.assertEqual(self.verify(*self.pr(self.ci_key, head_files=files),
                                              why='changes cargo, lint or toolchain config'),
                                  'attested=false')
+
+    def test_pr_that_links_a_config_directory_in(self):
+        # A symlink named .cargo or .config to a tracked directory: cargo and nextest follow it.
+        for link, why in (('.cargo', 'changes cargo, lint or toolchain config'),
+                          ('.config', 'changes how the checks run')):
+            with self.subTest(link=link):
+                self.setUp()
+                base = self.commit({'a.txt': '1', SIGNERS: self.signers_line(self.ci_key)})
+                self.git('checkout', '-q', '-b', 'pr')
+                self.commit({'cfg/config.toml': 'weakened', 'cfg/nextest.toml': 'weakened'})
+                (self.repo / link).symlink_to('cfg')
+                self.git('add', link)
+                head = self.commit({}, key=self.ci_key)
+                self.git('checkout', '-q', 'main')
+                self.assertEqual(self.verify(base, head, self.merge(base, head), why=why),
+                                 'attested=false')
+
+    def test_names_like_config_files_are_not_config(self):
+        for path in ('notclippy.toml', 'clippy.toml.bak', '.cargofoo/config.toml',
+                     'crates/x/rustfmt.toml.orig'):
+            with self.subTest(path=path):
+                self.setUp()
+                files = {'b.txt': '2', path: 'x'}
+                self.assertEqual(self.verify(*self.pr(self.ci_key, head_files=files)),
+                                 'attested=true')
 
     def test_unknown_revisions(self):
         base, head, merge = self.pr(self.ci_key)
