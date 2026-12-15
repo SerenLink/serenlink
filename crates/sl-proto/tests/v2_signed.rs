@@ -524,6 +524,17 @@ fn a_body_label_its_kind_does_not_list_is_refused() {
             Err(Refusal::Malformed)
         );
     }
+    // Under another format the label may be one it lists: that format is what is refused.
+    let later = reheader(&multi, |h| {
+        h.rest = vec![
+            (Label::Int(FORMAT_LABEL), Value::Integer(3.into())),
+            (Label::Int(-65_600), Value::Null),
+        ]
+    });
+    assert_eq!(
+        open_multi(&later, Kind::TrustStore, CAP, &keys, Roles::TRUST, 1),
+        Err(Refusal::UnsupportedFormat)
+    );
 
     let device = KeySigner::from_seed([5; 32]);
     let one = seal_one(Kind::Frame, b"f".to_vec(), &device);
