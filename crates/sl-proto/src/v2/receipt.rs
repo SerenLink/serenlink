@@ -44,10 +44,13 @@ pub const CHECKPOINT_MS_LABEL: i64 = -65_540;
 pub const REGISTERED_MS_LABEL: i64 = -65_541;
 /// An SLH-DSA receipt with a full-length proof is about 10 KB.
 pub const MAX_RECEIPT_BYTES: usize = 16 * 1024;
-pub const MAX_RECEIPTS: usize = 4;
+/// Exactly two receipts: the Ed25519 half of one log key, then its SLH-DSA half (spec 3.5).
+pub const MAX_RECEIPTS: usize = 2;
 pub const MAX_STATEMENT_BYTES: usize =
     frame::MAX_FRAME_BYTES + MAX_RECEIPTS * (MAX_RECEIPT_BYTES + 8) + 64;
 pub const MAX_ANCHOR_BYTES: usize = 64 * 1024;
+/// Two independent time-stamping authorities sign each daily checkpoint (spec 3.5).
+pub const MIN_TSA_TOKENS: usize = 2;
 pub const MAX_TSA_TOKENS: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -364,34 +367,41 @@ fn open_receipt(
     Ok((cp, index, kid, alg))
 }
 
-/// Receipts for one entry: both halves of one log key, all from one checkpoint taken no
-/// earlier than the registration.
+/// Two signatures as one hybrid pair: the Ed25519 half of a log key, then the SLH-DSA half
+/// of the same key. The other order is a second encoding of the same object.
+fn hybrid_pair(first: ([u8; 16], Alg), second: ([u8; 16], Alg)) -> Result<(), Refusal> {
+    if first.0 != second.0 || first.1 == second.1 {
+        return Err(Refusal::ThresholdNotMet);
+    }
+    if first.1 != Alg::Ed25519 {
+        return Err(Refusal::NonCanonical);
+    }
+    Ok(())
+}
+
+/// Receipts for one entry: exactly both halves of one log key, Ed25519 first, from one
+/// checkpoint taken no earlier than the registration.
 fn open_receipts(
     receipts: &[Value],
     entry: &LogEntry,
     store: &TrustStore,
 ) -> Result<(Checkpoint, u64), Refusal> {
-    let mut seen: Option<(Checkpoint, u64)> = None;
-    let mut halves: Vec<([u8; 16], Alg)> = Vec::new();
-    for r in receipts {
-        let (cp, index, kid, alg) = open_receipt(cbor::as_bytes(r)?, entry, store)?;
-        if seen.is_some_and(|prev| prev != (cp, index)) {
-            return Err(Refusal::Malformed);
-        }
-        seen = Some((cp, index));
-        halves.push((kid, alg));
-    }
-    let both = halves
+    let opened = receipts
         .iter()
-        .any(|(k, a)| *a == Alg::Ed25519 && halves.contains(&(*k, Alg::SlhDsaSha2_128s)));
-    if !both {
+        .map(|r| open_receipt(cbor::as_bytes(r)?, entry, store))
+        .collect::<Result<Vec<_>, _>>()?;
+    let [(cp, index, kid, alg), (cp2, index2, kid2, alg2)] = opened.as_slice() else {
+        // `detach` admits one or two: one is a single half.
         return Err(Refusal::ThresholdNotMet);
+    };
+    if (cp, index) != (cp2, index2) {
+        return Err(Refusal::Malformed);
     }
-    let (cp, index) = seen.ok_or(Refusal::Malformed)?;
+    hybrid_pair((*kid, *alg), (*kid2, *alg2))?;
     if entry.registered_ms > cp.checkpoint_ms {
         return Err(Refusal::Malformed);
     }
-    Ok((cp, index))
+    Ok((*cp, *index))
 }
 
 /// A signed object as evidence: its receipts and registration time in the unprotected header.
@@ -490,9 +500,10 @@ fn open_anchor(
     }
     let a = Checkpoint::open_half(cbor::as_bytes(&signed[0])?, store)?;
     let b = Checkpoint::open_half(cbor::as_bytes(&signed[1])?, store)?;
-    if a.0 != b.0 || a.1 != b.1 || a.2 == b.2 {
+    if a.0 != b.0 {
         return Err(Refusal::ThresholdNotMet);
     }
+    hybrid_pair((a.1, a.2), (b.1, b.2))?;
     let checkpoint = a.0;
     let path = hashes(m.req(2)?)?;
     if checkpoint.checkpoint_ms < from.checkpoint_ms
@@ -507,7 +518,7 @@ fn open_anchor(
         return Err(Refusal::BrokenChain);
     }
     let tokens = m.array(3)?;
-    if tokens.is_empty() || tokens.len() > MAX_TSA_TOKENS {
+    if tokens.len() < MIN_TSA_TOKENS || tokens.len() > MAX_TSA_TOKENS {
         return Err(Refusal::Malformed);
     }
     Ok(AnchorReport {
@@ -541,10 +552,11 @@ pub struct Evidence {
 
 impl Evidence {
     /// Registration time minus the last sample's UTC time: how long after the data the log
-    /// saw it. `None` if the frame has no anchored samples.
+    /// saw it. `None` if the frame has no anchored samples, or if the difference does not fit
+    /// an `i64`: sample times come from device-signed anchors and can be any `u64`.
     pub fn lag_ms(&self) -> Option<i64> {
         let (_, last) = self.frame.summary.data_utc_ms?;
-        Some(self.registered_ms as i64 - last as i64)
+        i64::try_from(i128::from(self.registered_ms) - i128::from(last)).ok()
     }
 }
 
@@ -568,10 +580,11 @@ pub fn verify_evidence(
     )?;
     let entry = LogEntry::for_frame(&signed_frame, &frame.header, registered_ms);
     let (checkpoint, leaf_index) = open_receipts(&frame_receipts, &entry, store)?;
-    // The device's certificate was in the log before the frame, under the same checkpoint.
+    // The device's certificate was in the log before the frame, under the same checkpoint:
+    // earlier in the log's order, not only by the time it claims, which the log sets.
     let cert_entry = LogEntry::for_device_cert(&signed_cert, &device, cert_ms);
-    let (cert_checkpoint, _) = open_receipts(&cert_receipts, &cert_entry, store)?;
-    if cert_checkpoint != checkpoint || cert_ms > registered_ms {
+    let (cert_checkpoint, cert_index) = open_receipts(&cert_receipts, &cert_entry, store)?;
+    if cert_checkpoint != checkpoint || cert_ms > registered_ms || cert_index >= leaf_index {
         return Err(Refusal::Malformed);
     }
     let anchor = match anchor {

@@ -58,6 +58,11 @@ fn receipts(
         .collect()
 }
 
+/// Two placeholder time-stamp tokens: spec 3.5 asks for two independent authorities.
+fn tokens() -> Vec<Vec<u8>> {
+    vec![b"token a".to_vec(), b"token b".to_vec()]
+}
+
 fn checkpoint(tree: &MemTree) -> Checkpoint {
     Checkpoint {
         tree_size: tree.size(),
@@ -219,7 +224,7 @@ fn an_anchor_must_be_a_later_consistent_checkpoint() {
     let proof = tree
         .consistency_proof(from.tree_size, daily.tree_size)
         .unwrap();
-    let a = anchor(&signed, &proof, &[b"token".to_vec()]);
+    let a = anchor(&signed, &proof, &tokens());
     let v = verify_evidence(&f, &c, &w.identity_cert, Some(&a), &w.store).unwrap();
     let report = v.anchor.unwrap();
     assert_eq!(report.checkpoint, daily);
@@ -236,11 +241,7 @@ fn an_anchor_must_be_a_later_consistent_checkpoint() {
         root: other.root(),
     };
     let signed: Vec<Vec<u8>> = BOTH.iter().map(|a| forged.sign(&w.log, *a)).collect();
-    let a = anchor(
-        &signed,
-        &other.consistency_proof(7, 8).unwrap(),
-        &[b"token".to_vec()],
-    );
+    let a = anchor(&signed, &other.consistency_proof(7, 8).unwrap(), &tokens());
     assert_eq!(
         verify_evidence(&f, &c, &w.identity_cert, Some(&a), &w.store).err(),
         Some(Refusal::BrokenChain)
@@ -306,4 +307,162 @@ fn a_device_keeps_a_checkpoint_and_checks_the_next_is_consistent() {
         &new.root,
         &proof
     ));
+}
+
+#[test]
+fn lag_is_none_when_it_does_not_fit() {
+    let w = world();
+    let (frames, tree) = log_of_frames(&w, registered);
+    let (f, c) = bundle(&w, &w.log, &frames, &tree, 2, registered(2), &BOTH);
+    let mut v = verify_evidence(&f, &c, &w.identity_cert, None, &w.store).unwrap();
+    v.frame.summary.data_utc_ms = Some((T0, registered(2) - 2_500));
+    assert_eq!(v.lag_ms(), Some(2_500));
+    v.frame.summary.data_utc_ms = Some((T0, registered(2) + 10));
+    assert_eq!(v.lag_ms(), Some(-10));
+    // A device-signed time anchor can carry any u64: the lag must not overflow.
+    v.frame.summary.data_utc_ms = Some((0, u64::MAX));
+    assert_eq!(v.lag_ms(), None);
+    // 2^63 cast to i64 is i64::MIN, so the cast-and-subtract lag overflowed here; it fits.
+    v.frame.summary.data_utc_ms = Some((0, 1 << 63));
+    assert_eq!(
+        v.lag_ms(),
+        Some((i128::from(registered(2)) - (1 << 63)) as i64)
+    );
+}
+
+#[test]
+fn a_device_certificate_logged_after_the_frame_is_refused() {
+    let w = world();
+    // The gateway appends the certificate after the frame and backdates its registration.
+    let mut tree = MemTree::new();
+    tree.push(&LogEntry::genesis(T0).to_bytes());
+    let f = signed_frame(&w, 100, 2);
+    tree.push(&frame_entry(&w, &f, registered(0)).to_bytes());
+    tree.push(&cert_entry(&w).to_bytes());
+    let cp = checkpoint(&tree);
+    let frame_ev = attach(&f, registered(0), &receipts(&w.log, &cp, &tree, 1, &BOTH)).unwrap();
+    let cert_ev = attach(
+        &w.device_cert,
+        CERT_MS,
+        &receipts(&w.log, &cp, &tree, 2, &BOTH),
+    )
+    .unwrap();
+    assert_eq!(
+        verify_evidence(&frame_ev, &cert_ev, &w.identity_cert, None, &w.store).err(),
+        Some(Refusal::Malformed)
+    );
+}
+
+#[test]
+fn a_device_certificate_registered_after_the_frame_is_refused() {
+    let w = world();
+    // The certificate is logged first (index 1) but its entry claims a later time than frame 2's.
+    let late_ms = registered(2) + 1;
+    let identity = IdentityCert::open(&w.identity_cert, &w.store, None, None).unwrap();
+    let cert = DeviceCert::open(&w.device_cert, &identity.public_key).unwrap();
+    let mut tree = MemTree::new();
+    tree.push(&LogEntry::genesis(T0).to_bytes());
+    tree.push(&LogEntry::for_device_cert(&w.device_cert, &cert, late_ms).to_bytes());
+    let frames: Vec<Vec<u8>> = (0..5).map(|i| signed_frame(&w, 100 + i * 100, 2)).collect();
+    for (i, f) in frames.iter().enumerate() {
+        tree.push(&frame_entry(&w, f, registered(i)).to_bytes());
+    }
+    let cp = checkpoint(&tree);
+    let f = attach(
+        &frames[2],
+        registered(2),
+        &receipts(&w.log, &cp, &tree, 4, &BOTH),
+    )
+    .unwrap();
+    let c = attach(
+        &w.device_cert,
+        late_ms,
+        &receipts(&w.log, &cp, &tree, 1, &BOTH),
+    )
+    .unwrap();
+    assert_eq!(
+        verify_evidence(&f, &c, &w.identity_cert, None, &w.store).err(),
+        Some(Refusal::Malformed)
+    );
+}
+
+#[test]
+fn receipts_are_exactly_ed25519_then_slh_dsa() {
+    let w = world();
+    let (frames, tree) = log_of_frames(&w, registered);
+    let (_, c) = bundle(&w, &w.log, &frames, &tree, 2, registered(2), &BOTH);
+    let cp = checkpoint(&tree);
+    let at = |algs: &[Alg]| {
+        attach(
+            &frames[2],
+            registered(2),
+            &receipts(&w.log, &cp, &tree, 4, algs),
+        )
+    };
+    // The other order is a second encoding of the same evidence.
+    let swapped = at(&[Alg::SlhDsaSha2_128s, Alg::Ed25519]).unwrap();
+    assert_eq!(
+        verify_evidence(&swapped, &c, &w.identity_cert, None, &w.store).err(),
+        Some(Refusal::NonCanonical)
+    );
+    // One half twice is not both halves.
+    let twice = at(&[Alg::Ed25519, Alg::Ed25519]).unwrap();
+    assert_eq!(
+        verify_evidence(&twice, &c, &w.identity_cert, None, &w.store).err(),
+        Some(Refusal::ThresholdNotMet)
+    );
+    // Halves of two different log keys are not one key's pair.
+    let path = tree.inclusion_proof(4, cp.tree_size).unwrap();
+    let mixed = vec![
+        receipt(&cp.sign(&w.log, Alg::Ed25519), 4, &path).unwrap(),
+        receipt(&cp.sign(&secret(8), Alg::SlhDsaSha2_128s), 4, &path).unwrap(),
+    ];
+    let mut store = w.store.clone();
+    store.release_keys.push(secret(8).public(Roles::LOG));
+    let mixed = attach(&frames[2], registered(2), &mixed).unwrap();
+    assert_eq!(
+        verify_evidence(&mixed, &c, &w.identity_cert, None, &store).err(),
+        Some(Refusal::ThresholdNotMet)
+    );
+    // More than the two halves is refused.
+    assert_eq!(
+        at(&[Alg::Ed25519, Alg::SlhDsaSha2_128s, Alg::Ed25519]).err(),
+        Some(Refusal::Malformed)
+    );
+}
+
+#[test]
+fn an_anchor_is_both_halves_in_order_with_two_tokens() {
+    let w = world();
+    let (frames, mut tree) = log_of_frames(&w, registered);
+    let (f, c) = bundle(&w, &w.log, &frames, &tree, 2, registered(2), &BOTH);
+    let from = checkpoint(&tree);
+    tree.push(&LogEntry::genesis(T0 + 70_000).to_bytes());
+    let daily = Checkpoint {
+        tree_size: tree.size(),
+        checkpoint_ms: T0 + 86_400_000,
+        root: tree.root(),
+    };
+    let proof = tree
+        .consistency_proof(from.tree_size, daily.tree_size)
+        .unwrap();
+    let signed = |algs: &[Alg]| {
+        algs.iter()
+            .map(|a| daily.sign(&w.log, *a))
+            .collect::<Vec<_>>()
+    };
+    let check = |a: &[u8]| verify_evidence(&f, &c, &w.identity_cert, Some(a), &w.store).err();
+    let swapped = anchor(
+        &signed(&[Alg::SlhDsaSha2_128s, Alg::Ed25519]),
+        &proof,
+        &tokens(),
+    );
+    assert_eq!(check(&swapped), Some(Refusal::NonCanonical));
+    let twice = anchor(&signed(&[Alg::Ed25519, Alg::Ed25519]), &proof, &tokens());
+    assert_eq!(check(&twice), Some(Refusal::ThresholdNotMet));
+    let one_token = anchor(&signed(&BOTH), &proof, &tokens()[..1]);
+    assert_eq!(check(&one_token), Some(Refusal::Malformed));
+    let no_token = anchor(&signed(&BOTH), &proof, &[]);
+    assert_eq!(check(&no_token), Some(Refusal::Malformed));
+    assert_eq!(check(&anchor(&signed(&BOTH), &proof, &tokens())), None);
 }
