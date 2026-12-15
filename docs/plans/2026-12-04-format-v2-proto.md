@@ -324,7 +324,9 @@ git commit -m "sl-proto: v2 module with refusal codes, COSE algorithm ids and ke
 
 **Interfaces:**
 - Consumes: `refusal::Refusal`.
-- Produces: `cbor::{OPTIONAL_KEYS_FROM, encode, map, uint, bytes, text, decode, Map, as_u64, as_bytes, as_text, as_array, fixed}`; `Map::{from_value, get, req, u64, bytes, text, array}`. `Value` is `coset::cbor::value::Value`.
+- Produces: `cbor::{OPTIONAL_KEYS_FROM, MAX_DEPTH, encode, map, uint, bytes, text, decode, Map, as_u64, as_bytes, as_text, as_array, fixed}`; `Map::{from_value, get, req, u64, bytes, text, array}`. `Value` is `coset::cbor::value::Value`.
+
+> **Amended 2026-12-15 (#27).** `decode` bounds nesting at `MAX_DEPTH` (16 levels of arrays, maps and tags, the outer map included) with ciborium's `from_reader_with_recursion_limit`, instead of its default of 256, so re-encoding, the order check and `Drop`, which recurse over the decoded value, stay within a small device stack. The deepest payload the format defines is the trust store at 3. The code and tests below include it.
 
 - [ ] **Step 1: Write the failing test**
 
@@ -455,6 +457,46 @@ fn a_map_under_an_ignored_key_is_still_checked() {
         Some(Refusal::NonCanonical)
     );
 }
+
+/// `{1000: x}` with `x` built from `depth - 1` nested containers of the given header byte
+/// (one-element array `0x81`, one-entry map `{0: …}` `0xa1 0x00`, or tag 6 `0xc6`) around 0:
+/// `depth` levels of nesting in all, the outer map included.
+fn nested(depth: usize, open: &[u8]) -> Vec<u8> {
+    let mut b = vec![0xa1, 0x19, 0x03, 0xe8];
+    for _ in 1..depth {
+        b.extend_from_slice(open);
+    }
+    b.push(0x00);
+    b
+}
+
+#[test]
+fn nesting_up_to_the_limit_is_accepted() {
+    for open in [&[0x81][..], &[0xa1, 0x00], &[0xc6]] {
+        assert!(
+            decode(&nested(cbor::MAX_DEPTH, open), 1000, &[]).is_ok(),
+            "{open:02x?}"
+        );
+    }
+}
+
+#[test]
+fn nesting_beyond_the_limit_is_malformed() {
+    for open in [&[0x81][..], &[0xa1, 0x00], &[0xc6]] {
+        assert_eq!(
+            decode(&nested(cbor::MAX_DEPTH + 1, open), 1000, &[]).err(),
+            Some(Refusal::Malformed),
+            "{open:02x?}"
+        );
+    }
+}
+
+#[test]
+fn hostile_nesting_is_refused_without_recursing_through_it() {
+    // 100,000 levels: far past any stack, refused at the limit.
+    let b = nested(100_000, &[0x81]);
+    assert_eq!(decode(&b, b.len(), &[]).err(), Some(Refusal::Malformed));
+}
 ```
 
 - [ ] **Step 2: Run it to see it fail**
@@ -475,6 +517,10 @@ Create `crates/sl-proto/src/v2/cbor.rs`:
 //! re-encoding it reproduces its bytes. Keys below `OPTIONAL_KEYS_FROM` must be understood;
 //! unknown keys from it on are ignored, so an optional field can be added without a format
 //! bump.
+//!
+//! Nesting is bounded by [`MAX_DEPTH`] while decoding, before anything else recurses over the
+//! value (re-encoding, the order check, `Drop`), so a hostile payload cannot exhaust a small
+//! device stack.
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -484,6 +530,11 @@ use coset::cbor::value::Value;
 use super::refusal::Refusal;
 
 pub const OPTIONAL_KEYS_FROM: u64 = 1000;
+
+/// The deepest nesting of arrays, maps and tags a payload may have, its outer map counted as
+/// one. The deepest payload the format defines (the trust store: map, array, map) has 3; the
+/// rest is room for optional fields from [`OPTIONAL_KEYS_FROM`]. Deeper is `Malformed`.
+pub const MAX_DEPTH: usize = 16;
 
 pub fn encode(value: &Value) -> Vec<u8> {
     let mut out = Vec::new();
@@ -526,7 +577,8 @@ pub fn decode(bytes: &[u8], cap: usize, known: &[u64]) -> Result<Map, Refusal> {
     if bytes.len() > cap {
         return Err(Refusal::TooLarge);
     }
-    let value: Value = coset::cbor::de::from_reader(bytes).map_err(|_| Refusal::Malformed)?;
+    let value: Value = coset::cbor::de::from_reader_with_recursion_limit(bytes, MAX_DEPTH)
+        .map_err(|_| Refusal::Malformed)?;
     if encode(&value) != bytes {
         return Err(Refusal::NonCanonical);
     }
