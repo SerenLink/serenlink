@@ -7,7 +7,10 @@
 //!
 //! Nesting is bounded by [`MAX_DEPTH`] while decoding, before anything else recurses over the
 //! value (re-encoding, the order check, `Drop`), so a hostile payload cannot exhaust a small
-//! device stack.
+//! device stack. Every decode of received bytes goes through [`read`], which sets the bound:
+//! payloads here, COSE structures and protected headers in `signed`, inclusion proofs in
+//! `receipt`. ciborium's own default is 256 levels, and each of its `from_reader*` calls also
+//! puts a fixed 4 KiB scratch buffer on the stack.
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -20,7 +23,10 @@ pub const OPTIONAL_KEYS_FROM: u64 = 1000;
 
 /// The deepest nesting of arrays, maps and tags a payload may have, its outer map counted as
 /// one. The deepest payload the format defines (the trust store: map, array, map) has 3; the
-/// rest is room for optional fields from [`OPTIONAL_KEYS_FROM`]. Deeper is `Malformed`.
+/// rest is room for optional fields from [`OPTIONAL_KEYS_FROM`]. Deeper is `Malformed`. The
+/// same bound holds for a whole COSE structure, its tag counted as one (the deepest the format
+/// defines, a COSE_Sign's per-signer unprotected header, is at 5), for each protected header
+/// and for an inclusion proof.
 pub const MAX_DEPTH: usize = 16;
 
 pub fn encode(value: &Value) -> Vec<u8> {
@@ -64,13 +70,19 @@ pub fn decode(bytes: &[u8], cap: usize, known: &[u64]) -> Result<Map, Refusal> {
     if bytes.len() > cap {
         return Err(Refusal::TooLarge);
     }
-    let value: Value = coset::cbor::de::from_reader_with_recursion_limit(bytes, MAX_DEPTH)
-        .map_err(|_| Refusal::Malformed)?;
+    let value = read(&mut &bytes[..])?;
     if encode(&value) != bytes {
         return Err(Refusal::NonCanonical);
     }
     deterministic(&value)?;
     Map::from_value(value, known)
+}
+
+/// Read one CBOR item from the front of `bytes`, nested at most [`MAX_DEPTH`] deep, and leave
+/// the rest in `bytes`: deeper is `Malformed`, refused before anything recurses over it.
+pub(crate) fn read(bytes: &mut &[u8]) -> Result<Value, Refusal> {
+    coset::cbor::de::from_reader_with_recursion_limit(bytes, MAX_DEPTH)
+        .map_err(|_| Refusal::Malformed)
 }
 
 /// Re-encoding reproduces lengths and integer forms, but not map key order: a `Value::Map`

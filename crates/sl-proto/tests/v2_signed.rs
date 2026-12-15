@@ -1,8 +1,9 @@
 mod common;
 
-use common::secret;
+use common::{countersigned, deep, secret, under_1000, with_unprotected};
 use sl_proto::auth::{KeySigner, Signer as _};
 use sl_proto::v2::alg::{self, Alg};
+use sl_proto::v2::cbor::MAX_DEPTH;
 use sl_proto::v2::coset::cbor::value::Value;
 use sl_proto::v2::coset::{
     CoseSign, CoseSign1, CoseSign1Builder, CoseSignBuilder, CoseSignatureBuilder, Header,
@@ -10,7 +11,9 @@ use sl_proto::v2::coset::{
 };
 use sl_proto::v2::refusal::Refusal;
 use sl_proto::v2::release::{ReleaseSecret, Roles};
-use sl_proto::v2::signed::{FORMAT_LABEL, Kind, open_multi, open_one, seal_multi, seal_one};
+use sl_proto::v2::signed::{
+    FORMAT_LABEL, Kind, open_multi, open_one, payload_unverified, seal_multi, seal_one,
+};
 
 const CAP: usize = 64 * 1024;
 
@@ -549,4 +552,89 @@ fn a_body_label_its_kind_does_not_list_is_refused() {
             Err(Refusal::Malformed)
         );
     }
+}
+
+/// Every way of opening a signed object: COSE_Sign1 for `one`, COSE_Sign for `multi`.
+fn open_all(one: &[u8], multi: &[u8]) -> [Option<Refusal>; 3] {
+    let s = secret(1);
+    let keys = [s.public(Roles::ALL)];
+    let device = KeySigner::from_seed([5; 32]);
+    [
+        open_one(one, Kind::Frame, one.len(), &device.public_key()).err(),
+        open_multi(multi, Kind::TrustStore, multi.len(), &keys, Roles::TRUST, 1).err(),
+        payload_unverified(multi, Kind::TrustStore, multi.len()).err(),
+    ]
+}
+
+fn sealed() -> (Vec<u8>, Vec<u8>) {
+    let device = KeySigner::from_seed([5; 32]);
+    (
+        seal_one(Kind::Frame, b"f".to_vec(), &device),
+        seal_multi(Kind::TrustStore, b"p".to_vec(), &[&secret(1)]),
+    )
+}
+
+#[test]
+fn a_cose_object_nested_beyond_the_bound_is_malformed() {
+    let (one, multi) = sealed();
+    // The tag, the COSE array and the unprotected map are the first three levels. At the
+    // bound the object is read, and its re-encoding differs; past it, it is not read at all,
+    // nor 100,000 levels, far past any stack.
+    for (depth, refusal) in [
+        (MAX_DEPTH - 3, Refusal::NonCanonical),
+        (MAX_DEPTH - 2, Refusal::Malformed),
+        (100_000, Refusal::Malformed),
+    ] {
+        let header = under_1000(&deep(depth));
+        let opened = open_all(
+            &with_unprotected(&one, &header),
+            &with_unprotected(&multi, &header),
+        );
+        assert_eq!(opened, [Some(refusal); 3], "{depth}");
+    }
+}
+
+#[test]
+fn a_protected_header_nested_beyond_the_bound_is_malformed() {
+    let (one, multi) = sealed();
+    // The header's map is the first level.
+    for (depth, refusal) in [
+        (MAX_DEPTH - 1, Refusal::NonCanonical),
+        (MAX_DEPTH, Refusal::Malformed),
+    ] {
+        let header = under_1000(&deep(depth));
+        let mut s1 = CoseSign1::from_tagged_slice(&one).unwrap();
+        s1.protected.original_data = Some(header.clone());
+        let mut body = CoseSign::from_tagged_slice(&multi).unwrap();
+        body.protected.original_data = Some(header.clone());
+        let mut signer = CoseSign::from_tagged_slice(&multi).unwrap();
+        signer.signatures[0].protected.original_data = Some(header);
+        let opened = open_all(&s1.to_tagged_vec().unwrap(), &body.to_tagged_vec().unwrap());
+        assert_eq!(opened, [Some(refusal); 3], "{depth}");
+        let [_, by_signer, _] = open_all(&one, &signer.to_tagged_vec().unwrap());
+        assert_eq!(by_signer, Some(refusal), "signer, {depth}");
+    }
+}
+
+#[test]
+fn a_counter_signature_is_refused_before_coset_recurses_into_it() {
+    let (one, multi) = sealed();
+    // Thousands of headers inside one another, each a fresh decode inside coset.
+    let chain = countersigned(2_000);
+    let mut s1 = CoseSign1::from_tagged_slice(&one).unwrap();
+    s1.protected.original_data = Some(chain.clone());
+    let mut body = CoseSign::from_tagged_slice(&multi).unwrap();
+    body.protected.original_data = Some(chain.clone());
+    let opened = open_all(&s1.to_tagged_vec().unwrap(), &body.to_tagged_vec().unwrap());
+    assert_eq!(opened, [Some(Refusal::Malformed); 3], "protected");
+
+    // The same in the unprotected header: `{7: [chain, {}, h'']}`.
+    let mut header = vec![0xa1, 0x07, 0x83];
+    sl_proto::v2::coset::cbor::ser::into_writer(&Value::Bytes(chain), &mut header).unwrap();
+    header.extend([0xa0, 0x40]);
+    let opened = open_all(
+        &with_unprotected(&one, &header),
+        &with_unprotected(&multi, &header),
+    );
+    assert_eq!(opened, [Some(Refusal::Malformed); 3], "unprotected");
 }
