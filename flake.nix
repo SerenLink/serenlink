@@ -10,10 +10,13 @@
     in {
       devShells = forAll (pkgs: {
         default = pkgs.mkShell {
-          nativeBuildInputs = with pkgs; [ rustc cargo clippy rustfmt rust-analyzer python3 ];
+          # uv and python312 run the independent verifier's checks as CI does (scripts/ci-checks.sh);
+          # uv must use this Python, since the builds it downloads do not run on NixOS.
+          nativeBuildInputs = with pkgs; [ rustc cargo clippy rustfmt rust-analyzer python3 python312 uv ];
           env = {
             RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
             RUST_BACKTRACE = "1";
+            UV_PYTHON_DOWNLOADS = "never";
           };
         };
       });

@@ -1,0 +1,114 @@
+"""Tests for verify-local-ci.sh, the check that lets CI skip the slow jobs for a commit whose
+checks already passed locally. Run: python3 -m unittest discover -s scripts
+
+Each test builds a scratch repository standing in for a PR: `base` (main), `head` (the PR's last
+commit) and `merge` (GitHub's merge of the two), with throwaway SSH keys. The check must say
+`attested=true` only for a head signed by a key listed on the base, whose tree is what CI merges.
+"""
+import os, pathlib, shutil, subprocess, tempfile, unittest
+
+VERIFY = pathlib.Path(__file__).resolve().parent / 'verify-local-ci.sh'
+SIGNERS = '.github/local-ci/allowed_signers'
+
+
+@unittest.skipUnless(shutil.which('ssh-keygen'), 'needs ssh-keygen')
+class VerifyLocalCi(unittest.TestCase):
+    def setUp(self):
+        self.tmp = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.repo = self.tmp / 'repo'
+        self.repo.mkdir()
+        self.env = {
+            'PATH': os.environ['PATH'], 'HOME': str(self.tmp), 'GIT_CONFIG_NOSYSTEM': '1',
+            'GIT_AUTHOR_NAME': 'a', 'GIT_AUTHOR_EMAIL': 'a@example.invalid',
+            'GIT_COMMITTER_NAME': 'a', 'GIT_COMMITTER_EMAIL': 'a@example.invalid',
+        }
+        self.git('init', '-q', '-b', 'main')
+        self.ci_key = self.keygen('ci')
+        self.other_key = self.keygen('other')
+
+    def git(self, *args):
+        return subprocess.run(['git', '-C', str(self.repo), *args], env=self.env, check=True,
+                              capture_output=True, text=True).stdout.strip()
+
+    def keygen(self, name):
+        key = self.tmp / name
+        subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-C', name, '-f', str(key)],
+                       check=True)
+        return key
+
+    def signers_line(self, key):
+        kind, blob = key.with_suffix('.pub').read_text().split()[:2]
+        return f'local-ci namespaces="git" {kind} {blob}\n'
+
+    def commit(self, files, key=None, msg='c'):
+        for path, text in files.items():
+            p = self.repo / path
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(text)
+            self.git('add', path)
+        sign = ['-c', 'gpg.format=ssh', '-c', f'user.signingkey={key}'] if key else []
+        self.git(*sign, 'commit', '-q', *(['-S'] if key else []), '-m', msg)
+        return self.git('rev-parse', 'HEAD')
+
+    def merge(self, base, head):
+        """GitHub's refs/pull/N/merge: a merge commit of head into base."""
+        self.git('checkout', '-q', '--detach', base)
+        self.git('merge', '-q', '--no-ff', '--no-edit', head)
+        return self.git('rev-parse', 'HEAD')
+
+    def pr(self, head_key, base_signers=True, head_files=None, behind=False):
+        base = self.commit({'a.txt': '1', **({SIGNERS: self.signers_line(self.ci_key)} if base_signers else {})})
+        self.git('checkout', '-q', '-b', 'pr')
+        head = self.commit(head_files or {'b.txt': '2'}, key=head_key)
+        self.git('checkout', '-q', 'main')
+        if behind:
+            base = self.commit({'c.txt': '3'})
+        return base, head, self.merge(base, head)
+
+    def verify(self, base, head, merge, why=''):
+        """The check's verdict; for `false`, `why` must be in the reason it gives."""
+        r = subprocess.run([str(VERIFY), base, head, merge], cwd=self.repo, env=self.env,
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(why, r.stderr)
+        return r.stdout.strip()
+
+    def test_signed_by_ci_key_up_to_date(self):
+        self.assertEqual(self.verify(*self.pr(self.ci_key)), 'attested=true')
+
+    def test_unsigned(self):
+        self.assertEqual(self.verify(*self.pr(None), why="status 'N'"), 'attested=false')
+
+    def test_signed_by_another_key(self):
+        self.assertEqual(self.verify(*self.pr(self.other_key), why='no good signature'), 'attested=false')
+
+    def test_key_added_only_by_the_pr(self):
+        files = {'b.txt': '2', SIGNERS: self.signers_line(self.ci_key) + self.signers_line(self.other_key)}
+        self.assertEqual(self.verify(*self.pr(self.other_key, head_files=files), why='no good signature'), 'attested=false')
+
+    def test_no_signers_on_base(self):
+        files = {'b.txt': '2', SIGNERS: self.signers_line(self.ci_key)}
+        self.assertEqual(self.verify(*self.pr(self.ci_key, base_signers=False, head_files=files),
+                                     why='no .github/local-ci/allowed_signers'),
+                         'attested=false')
+
+    def test_branch_behind_base(self):
+        self.assertEqual(self.verify(*self.pr(self.ci_key, behind=True), why='the merge differs'), 'attested=false')
+
+    def test_pr_that_changes_how_the_checks_run(self):
+        for path in ('scripts/ci-checks.sh', 'flake.lock', '.github/workflows/ci.yml'):
+            with self.subTest(path=path):
+                self.setUp()
+                files = {'b.txt': '2', path: 'weakened'}
+                self.assertEqual(self.verify(*self.pr(self.ci_key, head_files=files),
+                                             why='changes how the checks run'), 'attested=false')
+
+    def test_unknown_revisions(self):
+        base, head, merge = self.pr(self.ci_key)
+        self.assertEqual(self.verify(base, head, '0' * 40, why='not found'), 'attested=false')
+        self.assertEqual(self.verify('', head, merge, why='not found'), 'attested=false')
+
+
+if __name__ == '__main__':
+    unittest.main()

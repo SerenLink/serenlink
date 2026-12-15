@@ -1,0 +1,3 @@
+# Keys whose signature on a PR's last commit tells CI the slow checks passed locally
+# (scripts/local-ci.sh signs; scripts/verify-local-ci.sh checks, reading this file from the PR's base).
+local-ci namespaces="git" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGz/G9PM2HUU498Y159IFChEecPrc+aCHg9Qi/PD/sqC
