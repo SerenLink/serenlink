@@ -40,6 +40,7 @@ ROLE_TRUST, ROLE_IDENTITY, ROLE_LOG = 1, 16, 32
 MAX_PATH, MAX_KEYS = 64, 6
 MAX_TRUST_STORE, MAX_IDENTITY_CERT, MAX_DEVICE_CERT = 32 * 1024, 10 * 1024, 1024
 MAX_BLOCKS = 256 * 1024
+MAX_DEPTH = 16  # levels of nesting in a payload (spec 1.2)
 U32, U64 = 1 << 32, 1 << 64
 CONTENT = {
     k: f"application/x.serenlink.{k}+cbor"
@@ -171,7 +172,43 @@ def header(protected, kind, extra_crit=(), extra=()):
     return h
 
 
+def argument(data, pos):
+    """A CBOR head at `pos`: (major type, argument, position after it). Lengths are definite,
+    as deterministic CBOR requires; anything else is refused."""
+    need(pos < len(data), "truncated CBOR")
+    major, ai = data[pos] >> 5, data[pos] & 31
+    need(ai < 28, "indefinite length or reserved CBOR head")
+    size = 1 << (ai - 24) if ai >= 24 else 0
+    need(pos + 1 + size <= len(data), "truncated CBOR")
+    n = int.from_bytes(data[pos + 1:pos + 1 + size], "big") if size else ai
+    return major, n, pos + 1 + size
+
+
+def nesting(data):
+    """Spec 1.2: an item nests at most MAX_DEPTH levels, a level being each array, map and tag
+    held one inside another, map keys included; a bignum (tag 2 or 3 over a byte string of at
+    most 16 bytes) is an integer, not a level. Read from the bytes, before cbor2 decodes them:
+    cbor2 turns some tags into other types (a bignum of any size into an int, a date into a
+    datetime), which would hide levels."""
+    todo, pos = [1], 0  # items left to read at each open level, the item itself at the bottom
+    while todo:
+        if not todo[-1]:
+            todo.pop()
+            continue
+        todo[-1] -= 1
+        major, n, pos = argument(data, pos)
+        if major in (2, 3):
+            need(pos + n <= len(data), "truncated CBOR")
+            pos += n
+        elif major == 6 and n in (2, 3) and pos < len(data) and data[pos] >> 5 == 2 and argument(data, pos)[1] <= 16:
+            todo[-1] += 1  # a bignum: the tag and its byte string are one integer
+        elif major in (4, 5, 6):
+            todo.append({4: n, 5: 2 * n, 6: 1}[major])
+            need(len(todo) - 1 <= MAX_DEPTH, f"nested more than {MAX_DEPTH} levels deep")
+
+
 def payload_map(raw, what, required, optional=()):
+    nesting(bstr(raw, what))
     return fields(canonical(raw), what, required, optional)
 
 
