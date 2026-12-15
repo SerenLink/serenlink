@@ -638,3 +638,13 @@ fn a_counter_signature_is_refused_before_coset_recurses_into_it() {
     );
     assert_eq!(opened, [Some(Refusal::Malformed); 3], "unprotected");
 }
+
+#[test]
+fn a_counter_signature_in_a_signer_header_is_refused() {
+    let (one, multi) = sealed();
+    let mut s = CoseSign::from_tagged_slice(&multi).unwrap();
+    s.signatures[0].protected.original_data = Some(countersigned(2_000));
+    let [_, opened, unverified] = open_all(&one, &s.to_tagged_vec().unwrap());
+    assert_eq!(opened, Some(Refusal::Malformed));
+    assert_eq!(unverified, Some(Refusal::Malformed));
+}
