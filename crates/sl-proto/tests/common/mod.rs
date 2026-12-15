@@ -112,3 +112,61 @@ pub fn signed_frame(w: &World, first_seq: u64, n: u64) -> Vec<u8> {
     };
     frame::seal(&header, &sealed_blocks(n, first_seq), &w.device).unwrap()
 }
+
+fn cbor(v: &sl_proto::v2::coset::cbor::value::Value) -> Vec<u8> {
+    let mut out = Vec::new();
+    sl_proto::v2::coset::cbor::ser::into_writer(v, &mut out).unwrap();
+    out
+}
+
+/// `depth` one-element arrays around 5 written as `0x18 0x05`: nested `depth` deep and not
+/// deterministic, so a decoder that reads it all refuses it as `NonCanonical`, and one that
+/// stops at the nesting bound as `Malformed`.
+pub fn deep(depth: usize) -> Vec<u8> {
+    let mut b = vec![0x81; depth];
+    b.extend([0x18, 0x05]);
+    b
+}
+
+/// `{1000: value}`, `value` given as raw CBOR.
+pub fn under_1000(value: &[u8]) -> Vec<u8> {
+    let mut b = vec![0xa1, 0x19, 0x03, 0xe8];
+    b.extend_from_slice(value);
+    b
+}
+
+/// A protected header holding a counter signature (label 7) whose protected header holds
+/// another, `levels` deep. coset decodes each level's header on its own, with a fresh
+/// recursion limit, so the bstrs nest where no depth limit sees them.
+pub fn countersigned(levels: usize) -> Vec<u8> {
+    use sl_proto::v2::coset::cbor::value::Value;
+    let mut h = vec![0xa0];
+    for _ in 0..levels {
+        let mut next = vec![0xa1, 0x07, 0x83];
+        next.extend(cbor(&Value::Bytes(h)));
+        next.extend([0xa0, 0x40]);
+        h = next;
+    }
+    h
+}
+
+/// A tagged COSE_Sign1 or COSE_Sign with its body's unprotected header replaced by `header`,
+/// given as raw CBOR.
+pub fn with_unprotected(object: &[u8], header: &[u8]) -> Vec<u8> {
+    use sl_proto::v2::coset::cbor::value::Value;
+    let Value::Tag(tag, inner) = sl_proto::v2::coset::cbor::de::from_reader(object).unwrap() else {
+        panic!("not a tagged object")
+    };
+    let Value::Array(items) = *inner else {
+        panic!("not a COSE structure")
+    };
+    assert_eq!(items.len(), 4);
+    let mut out = cbor(&Value::Tag(tag, Box::new(Value::Array(vec![]))));
+    *out.last_mut().unwrap() = 0x84;
+    out.extend(cbor(&items[0]));
+    out.extend_from_slice(header);
+    for item in &items[2..] {
+        out.extend(cbor(item));
+    }
+    out
+}

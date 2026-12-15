@@ -13,6 +13,9 @@
 //! before SLH-DSA, −65 537). So nobody can reorder or repeat a signature without being refused.
 //! The body's header holds only the labels spec 1.2 lists for its kind, every kind alike, and
 //! its `crit` list is in deterministic order with no label twice.
+//!
+//! Every object is parsed through [`from_tagged`], which bounds its nesting, and each protected
+//! header's, at [`cbor::MAX_DEPTH`] before coset decodes anything with its default of 256.
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -135,6 +138,63 @@ pub(crate) fn check_body(
     Ok(())
 }
 
+/// A counter signature (RFC 9052 §3.1): coset parses one as a `COSE_Signature`, protected
+/// header and all, wherever a header holds it.
+const COUNTER_SIGNATURE: i64 = coset::iana::HeaderParameter::CounterSignature as i64;
+
+/// Parse a tagged COSE object without letting coset recurse past [`cbor::MAX_DEPTH`]. coset
+/// reads with ciborium's default limit of 256, then decodes each protected header on its own,
+/// and a counter signature's in turn: one fresh decode per level, with nothing bounding how
+/// many headers nest inside one another's bytes. So the object is read here first with the
+/// bound, and each protected header in it too, and a counter signature, which no object of this
+/// format carries (spec 1.2), is refused before coset reaches it.
+pub(crate) fn from_tagged<T: TaggedCborSerializable>(bytes: &[u8]) -> Result<T, Refusal> {
+    let mut rest = bytes;
+    let value = cbor::read(&mut rest)?;
+    if !rest.is_empty() {
+        return Err(Refusal::Malformed);
+    }
+    let Value::Tag(tag, inner) = value else {
+        return Err(Refusal::Malformed);
+    };
+    if tag != T::TAG {
+        return Err(Refusal::Malformed);
+    }
+    if let Value::Array(items) = inner.as_ref() {
+        headers(items)?;
+        // A COSE_Sign's signatures, each `[protected, unprotected, signature]`.
+        if T::TAG == CoseSign::TAG
+            && let Some(Value::Array(signatures)) = items.get(3)
+        {
+            for sig in signatures {
+                if let Value::Array(sig) = sig {
+                    headers(sig)?;
+                }
+            }
+        }
+    }
+    T::from_cbor_value(*inner).map_err(|_| Refusal::Malformed)
+}
+
+/// The headers that `[protected, unprotected, …]` starts with: the protected one read with the
+/// bound, and neither holding a counter signature.
+fn headers(items: &[Value]) -> Result<(), Refusal> {
+    if let Some(Value::Bytes(protected)) = items.first()
+        && !protected.is_empty()
+    {
+        no_counter_signature(&cbor::read(&mut protected.as_slice())?)?;
+    }
+    items.get(1).map_or(Ok(()), no_counter_signature)
+}
+
+fn no_counter_signature(header: &Value) -> Result<(), Refusal> {
+    let label = Value::Integer(COUNTER_SIGNATURE.into());
+    match header {
+        Value::Map(entries) if entries.iter().any(|(k, _)| *k == label) => Err(Refusal::Malformed),
+        _ => Ok(()),
+    }
+}
+
 pub(crate) fn canonical<T: TaggedCborSerializable + Clone>(
     object: &T,
     bytes: &[u8],
@@ -167,8 +227,7 @@ pub(crate) fn canonical_protected(p: &ProtectedHeader) -> Result<(), Refusal> {
         Ok(again) if again == *original => {}
         _ => return Err(Refusal::NonCanonical),
     }
-    let value: Value =
-        coset::cbor::de::from_reader(original.as_slice()).map_err(|_| Refusal::Malformed)?;
+    let value = cbor::read(&mut original.as_slice())?;
     cbor::deterministic(&value)
 }
 
@@ -231,7 +290,7 @@ fn parse_multi(bytes: &[u8], kind: Kind, cap: usize) -> Result<CoseSign, Refusal
     if bytes.len() > cap {
         return Err(Refusal::TooLarge);
     }
-    let s = CoseSign::from_tagged_slice(bytes).map_err(|_| Refusal::Malformed)?;
+    let s: CoseSign = from_tagged(bytes)?;
     canonical(&s, bytes)?;
     canonical_protected(&s.protected)?;
     let mut prev: Option<([u8; 16], u8)> = None;
@@ -320,7 +379,7 @@ pub fn open_one(
     if bytes.len() > cap {
         return Err(Refusal::TooLarge);
     }
-    let s = CoseSign1::from_tagged_slice(bytes).map_err(|_| Refusal::Malformed)?;
+    let s: CoseSign1 = from_tagged(bytes)?;
     canonical(&s, bytes)?;
     canonical_protected(&s.protected)?;
     if !s.unprotected.is_empty() {

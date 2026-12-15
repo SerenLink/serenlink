@@ -1,7 +1,8 @@
 mod common;
 
-use common::{World, secret, signed_frame, world};
+use common::{World, deep, secret, signed_frame, under_1000, with_unprotected, world};
 use sl_proto::v2::alg::Alg;
+use sl_proto::v2::cbor::MAX_DEPTH;
 use sl_proto::v2::coset::cbor::value::Value;
 use sl_proto::v2::coset::{
     CoseSign1, Header, Label, RegisteredLabelWithPrivate, TaggedCborSerializable,
@@ -523,4 +524,61 @@ fn a_checkpoint_header_holds_only_its_labels_with_crit_in_order() {
         honest.protected.header.crit,
         [FORMAT_LABEL, TREE_SIZE_LABEL, CHECKPOINT_MS_LABEL].map(private)
     );
+}
+
+/// A receipt with its inclusion proof replaced by `proof`, given as raw CBOR (the header is
+/// checked before the signature, so it need not be signed again).
+fn with_proof(receipt: &[u8], proof: Vec<u8>) -> Vec<u8> {
+    let mut s = CoseSign1::from_tagged_slice(receipt).unwrap();
+    s.unprotected.rest = vec![(
+        Label::Int(396),
+        Value::Map(vec![(
+            Value::Integer((-1).into()),
+            Value::Array(vec![Value::Bytes(proof)]),
+        )]),
+    )];
+    s.to_tagged_vec().unwrap()
+}
+
+#[test]
+fn a_receipt_proof_nested_beyond_the_bound_is_malformed() {
+    let w = world();
+    let (frames, tree) = log_of_frames(&w, registered);
+    let (_, c) = bundle(&w, &w.log, &frames, &tree, 2, registered(2), &BOTH);
+    let cp = checkpoint(&tree);
+    // At the bound the proof is read, and its re-encoding differs; past it, it is not read.
+    // 10,000 levels: far past any stack, within a receipt's size cap.
+    for (depth, refusal) in [
+        (MAX_DEPTH, Refusal::NonCanonical),
+        (MAX_DEPTH + 1, Refusal::Malformed),
+        (10_000, Refusal::Malformed),
+    ] {
+        let mut r = receipts(&w.log, &cp, &tree, 4, &BOTH);
+        r[0] = with_proof(&r[0], deep(depth));
+        let f = attach(&frames[2], registered(2), &r).unwrap();
+        assert_eq!(
+            verify_evidence(&f, &c, &w.identity_cert, None, &w.store).err(),
+            Some(refusal),
+            "{depth}"
+        );
+    }
+}
+
+#[test]
+fn a_statement_nested_beyond_the_bound_is_malformed() {
+    let w = world();
+    let (frames, tree) = log_of_frames(&w, registered);
+    let (f, c) = bundle(&w, &w.log, &frames, &tree, 2, registered(2), &BOTH);
+    // The tag, the COSE array and the unprotected map are the first three levels.
+    for (depth, refusal) in [
+        (MAX_DEPTH - 3, Refusal::NonCanonical),
+        (MAX_DEPTH - 2, Refusal::Malformed),
+    ] {
+        let nested = with_unprotected(&f, &under_1000(&deep(depth)));
+        assert_eq!(
+            verify_evidence(&nested, &c, &w.identity_cert, None, &w.store).err(),
+            Some(refusal),
+            "{depth}"
+        );
+    }
 }

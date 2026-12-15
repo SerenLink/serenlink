@@ -237,7 +237,7 @@ fn parse(bytes_: &[u8]) -> Result<CoseSign1, Refusal> {
     if bytes_.len() > MAX_RECEIPT_BYTES {
         return Err(Refusal::TooLarge);
     }
-    let s = CoseSign1::from_tagged_slice(bytes_).map_err(|_| Refusal::Malformed)?;
+    let s: CoseSign1 = signed::from_tagged(bytes_)?;
     signed::canonical(&s, bytes_)?;
     signed::canonical_protected(&s.protected)?;
     Ok(s)
@@ -351,7 +351,7 @@ fn open_receipt(
         },
         _ => return Err(Refusal::Malformed),
     };
-    let proof: Value = coset::cbor::de::from_reader(proof_bytes).map_err(|_| Refusal::Malformed)?;
+    let proof = cbor::read(&mut &proof_bytes[..])?;
     if cbor::encode(&proof) != proof_bytes {
         return Err(Refusal::NonCanonical);
     }
@@ -415,7 +415,7 @@ pub fn attach(
     registered_ms: u64,
     receipts: &[Vec<u8>],
 ) -> Result<Vec<u8>, Refusal> {
-    let mut s = CoseSign1::from_tagged_slice(signed_object).map_err(|_| Refusal::Malformed)?;
+    let mut s: CoseSign1 = signed::from_tagged(signed_object)?;
     if !s.unprotected.is_empty() || receipts.is_empty() || receipts.len() > MAX_RECEIPTS {
         return Err(Refusal::Malformed);
     }
@@ -434,7 +434,7 @@ fn detach(statement: &[u8]) -> Result<(Vec<u8>, Vec<Value>, u64), Refusal> {
     if statement.len() > MAX_STATEMENT_BYTES {
         return Err(Refusal::TooLarge);
     }
-    let mut s = CoseSign1::from_tagged_slice(statement).map_err(|_| Refusal::Malformed)?;
+    let mut s: CoseSign1 = signed::from_tagged(statement)?;
     signed::canonical(&s, statement)?;
     let mut u = core::mem::take(&mut s.unprotected);
     let rest = core::mem::take(&mut u.rest);
