@@ -36,6 +36,7 @@ nix develop -c cargo nextest run --workspace --features sl-core/zstd
 nix develop -c cargo test --doc --workspace --features sl-core/zstd   # nextest skips doctests
 nix develop -c cargo check --no-default-features -p sl-proto -p sl-core   # must stay no_std
 nix develop -c scripts/ci-checks.sh verifier   # the independent verifier on the vectors
+nix shell --inputs-from . nixpkgs#cddl -c crates/sl-proto/cddl/check.sh   # the vectors against the CDDL
 scripts/local-ci.sh   # before each push: all the slow checks on HEAD, then signs it so CI skips them
 scripts/check-public.sh            # set PUBLIC_GUARD_PATTERNS for the private patterns
 python3 scripts/check-agent-docs.py
