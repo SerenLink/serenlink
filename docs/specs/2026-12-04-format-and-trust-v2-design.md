@@ -250,6 +250,11 @@ width, zero-padded to a whole byte. The width must be the smallest that holds th
 (0 when every value is 0, and so for an empty run), so a run has exactly one encoding; a wider
 width is refused.
 
+A **column** holds samples of one signal (its `local_id`) of one value type, written at one scale
+or raw. Two adjacent columns with the same `local_id`, value type and scale, as written, are
+refused: the encoder always merges them into one column, so the samples have one encoding.
+Adjacent columns of one signal that differ in value type or scale stay apart.
+
 The codec study (`8-codec-study.md`) measured decimal scaling at −12 % on P1; delta-of-delta was
 not worth it and is not used.
 
