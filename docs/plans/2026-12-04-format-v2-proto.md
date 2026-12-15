@@ -4405,7 +4405,7 @@ git commit -m "sl-proto: RFC 9162 Merkle tree with inclusion and consistency pro
 
 **Interfaces:**
 - Consumes: `merkle::{Hash, MAX_PROOF_HASHES, leaf_hash, root_from_inclusion, verify_consistency}`, `signed::{FORMAT, FORMAT_LABEL, Kind, check_body, canonical, canonical_protected}`, `frame::{verify_chain_at, Frame, FrameHeader, MAX_FRAME_BYTES}`, `device_cert::DeviceCert`, `trust::TrustStore::log_keys`, `release::{ReleaseKey::valid_at, ReleaseSecret}`, `alg::Alg`, `cbor`.
-- Produces: `receipt::{RECEIPTS_LABEL (394), VDS_LABEL (395), VDP_LABEL (396), INCLUSION_PROOFS (-1), RFC9162_SHA256 (1), TREE_SIZE_LABEL (-65_539), CHECKPOINT_MS_LABEL (-65_540), REGISTERED_MS_LABEL (-65_541), MAX_RECEIPT_BYTES, MAX_RECEIPTS, MAX_STATEMENT_BYTES, MAX_ANCHOR_BYTES, MAX_TSA_TOKENS, Subject, LogEntry, Checkpoint, AnchorReport, KeyProtection, Evidence, receipt, attach, anchor, verify_evidence}`:
+- Produces: `receipt::{RECEIPTS_LABEL (394), VDS_LABEL (395), VDP_LABEL (396), INCLUSION_PROOFS (-1), RFC9162_SHA256 (1), TREE_SIZE_LABEL (-65_539), CHECKPOINT_MS_LABEL (-65_540), REGISTERED_MS_LABEL (-65_541), MAX_RECEIPT_BYTES, MAX_RECEIPTS, MAX_STATEMENT_BYTES, MAX_ANCHOR_BYTES, MIN_TSA_TOKENS, MAX_TSA_TOKENS, Subject, LogEntry, Checkpoint, AnchorReport, KeyProtection, Evidence, receipt, attach, anchor, verify_evidence}`:
   - `Subject { Genesis, Frame { device_id, epoch, class: u8, first_seq, end_seq }, DeviceCert { device_id, serial } }`
   - `LogEntry { object_hash: [u8; 32], registered_ms: u64, subject: Subject }`; `genesis(u64)`, `for_frame(&[u8], &FrameHeader, u64)`, `for_device_cert(&[u8], &DeviceCert, u64)`, `to_bytes(&self) -> Vec<u8>` (`[kind, hash, ms, subject…]`: 0 genesis, 1 frame, 2 device certificate), `leaf_hash(&self) -> Hash`. The subject lets a monitor find two frames for one sequence range or two certificates for one device; the gateway refuses such duplicates (plan 3)
   - `Checkpoint { tree_size: u64, checkpoint_ms: u64, root: Hash }`; `sign(&self, &ReleaseSecret, Alg) -> Vec<u8>`, `open(&[u8], &TrustStore) -> Result<Checkpoint, Refusal>`, `imprint(&self) -> [u8; 32]` (what RFC 3161 authorities sign). A checkpoint outside its log key's window is `Stale`
@@ -6306,7 +6306,7 @@ def main(d, pin):
             need(u == {}, "anchor checkpoint header not empty")
             sigs.append(open_checkpoint_sig(p, sig, root, log_keys))
         need(sigs[0][0] == sigs[1][0] and sigs[0][2] == sigs[1][2] and [sigs[0][1], sigs[1][1]] == [ED25519, SLH_DSA], "anchor halves disagree")
-        need(2 <= len(a[3]) <= 4, "anchor needs two to four time-stamp tokens")
+        need(2 <= len(a[3]) <= 4 and all(isinstance(t, bytes) for t in a[3]), "anchor needs two to four time-stamp tokens")
         size, ms, root = sigs[0][2]
         need(ms >= cp[1] and consistent(cp[0], cp[2], size, root, a[2]), "anchor not consistent with the evidence")
         anchored = f"checkpoint {size} at {ms} ms; {len(a[3])} RFC 3161 token(s), not verified here"
