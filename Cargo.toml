@@ -17,8 +17,9 @@ sl-proto = { path = "crates/sl-proto", default-features = false }
 panic = "abort"
 
 # The tests sign a lot (SLH-DSA, Ed25519); at opt-level 0 that is most of their run time.
-# Optimising these four halves the test run and costs well under a second of cold compile.
-# Every dependency (`"*"`) is only a little faster to test and nearly triples a cold build (#78).
+# On top of slh-dsa and sha2, optimising hybrid-array and curve25519-dalek more than halves the
+# test run for under half a second of cold compile. Every dependency (`"*"`) is only a little
+# faster to test and nearly triples a cold build (#78).
 [profile.dev.package.slh-dsa]
 opt-level = 3
 
