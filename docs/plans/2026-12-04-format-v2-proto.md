@@ -930,12 +930,14 @@ git commit -m "sl-proto: hybrid release keys, Ed25519 + SLH-DSA-SHA2-128s"
 
 **Interfaces:**
 - Consumes: `alg`, `release::{ReleaseKey, ReleaseSecret, Roles}`, `refusal::Refusal`, `crate::auth::Signer` (`sign(&self, &[u8]) -> [u8; 64]`, `public_key(&self) -> [u8; 32]`).
-- Produces: `signed::{FORMAT, FORMAT_LABEL, Kind, seal_multi, payload_unverified, open_multi, seal_one, open_one}`, and crate-internal `body_header(Kind) -> HeaderBuilder`, `check_body(&Header, Kind, extra_crit: &[i64]) -> Result<(), Refusal>`, `canonical(&T, &[u8])` and `canonical_protected(&ProtectedHeader)` (a protected header must re-encode to its bytes as received) for Task 12:
+- Produces: `signed::{FORMAT, FORMAT_LABEL, Kind, seal_multi, payload_unverified, open_multi, seal_one, open_one}`, and crate-internal `body_header(Kind) -> HeaderBuilder`, `check_body(&Header, Kind, extra_crit: &[i64], extra: &[i64]) -> Result<(), Refusal>`, `canonical(&T, &[u8])` and `canonical_protected(&ProtectedHeader)` (a protected header must re-encode to its bytes as received) for Task 12:
   - `seal_multi(Kind, Vec<u8>, &[&ReleaseSecret]) -> Vec<u8>`
   - `payload_unverified(&[u8], Kind, usize) -> Result<Vec<u8>, Refusal>`
   - `open_multi(&[u8], Kind, usize, &[ReleaseKey], Roles, usize) -> Result<Vec<u8>, Refusal>`
   - `seal_one(Kind, Vec<u8>, &dyn Signer) -> Vec<u8>`
   - `open_one(&[u8], Kind, usize, &[u8; 32]) -> Result<Vec<u8>, Refusal>`
+
+> **Amended 2026-12-15 (#61, owner's decision on #15 Q4 and #36 answers 1–2).** A body's protected header holds only the labels spec 1.2 lists for its kind, every kind alike. `check_body` takes `extra`, the kind's further non-critical labels (a receipt's `vds`), and refuses a `crit` list that repeats a label or is not in deterministic order (encoded labels strictly ascending) as `NonCanonical`, before checking the labels are known; then, after `format`, any other body label as `Malformed`: `alg` and `kid` only on a COSE_Sign1 body (device certificate, frame, receipt), nothing else on any. The code below includes it; the tests are `a_body_crit_repeated_or_out_of_order_is_refused` and `a_body_label_its_kind_does_not_list_is_refused` in `v2_signed.rs` in the repository.
 
 - [ ] **Step 1: Write the failing test**
 
@@ -1151,7 +1153,7 @@ use alloc::vec::Vec;
 
 use coset::cbor::value::Value;
 use coset::{
-    CborSerializable, CoseSign, CoseSign1, CoseSign1Builder, CoseSignBuilder, CoseSignatureBuilder, Header,
+    AsCborValue, CborSerializable, CoseSign, CoseSign1, CoseSign1Builder, CoseSignBuilder, CoseSignatureBuilder, Header,
     HeaderBuilder, Label, ProtectedHeader, RegisteredLabel, RegisteredLabelWithPrivate, TaggedCborSerializable,
 };
 
@@ -1193,13 +1195,28 @@ pub(crate) fn body_header(kind: Kind) -> HeaderBuilder {
         .value(FORMAT_LABEL, Value::Integer(FORMAT.into()))
 }
 
-/// Check the body's content type, `crit` list and `format`. `extra_crit` are the further
-/// private labels this kind lists as critical (receipts: tree size and time); each must be
-/// listed, and nothing else may be.
-pub(crate) fn check_body(h: &Header, kind: Kind, extra_crit: &[i64]) -> Result<(), Refusal> {
+/// Check the body's protected header: the content type, `crit`, `format`, and nothing the
+/// kind does not list (spec 1.2). `crit` is `format` and `extra_crit`, the further private
+/// labels this kind marks critical (receipts: tree size and time), each once and in
+/// deterministic order. `extra` are the kind's further non-critical labels (receipts: `vds`).
+/// A COSE_Sign1 body also holds its one signer's `alg` and `kid`; a COSE_Sign body does not.
+pub(crate) fn check_body(
+    h: &Header,
+    kind: Kind,
+    extra_crit: &[i64],
+    extra: &[i64],
+) -> Result<(), Refusal> {
     match &h.content_type {
         Some(RegisteredLabel::Text(t)) if t == kind.content_type() => {}
         _ => return Err(Refusal::WrongContentType),
+    }
+    let mut prev: Option<Vec<u8>> = None;
+    for c in &h.crit {
+        let label = cbor::encode(&c.clone().to_cbor_value().map_err(|_| Refusal::Malformed)?);
+        if prev.as_ref().is_some_and(|p| label <= *p) {
+            return Err(Refusal::NonCanonical);
+        }
+        prev = Some(label);
     }
     let known = |c: &RegisteredLabelWithPrivate<coset::iana::HeaderParameter>| match c {
         RegisteredLabelWithPrivate::PrivateUse(l) => *l == FORMAT_LABEL || extra_crit.contains(l),
@@ -1210,15 +1227,44 @@ pub(crate) fn check_body(h: &Header, kind: Kind, extra_crit: &[i64]) -> Result<(
     }
     let format_label = RegisteredLabelWithPrivate::PrivateUse(FORMAT_LABEL);
     if !h.crit.contains(&format_label)
-        || extra_crit.iter().any(|l| !h.crit.contains(&RegisteredLabelWithPrivate::PrivateUse(*l)))
+        || extra_crit
+            .iter()
+            .any(|l| !h.crit.contains(&RegisteredLabelWithPrivate::PrivateUse(*l)))
     {
         return Err(Refusal::Malformed);
     }
-    match h.rest.iter().find(|(l, _)| *l == Label::Int(FORMAT_LABEL)).map(|(_, v)| v) {
-        Some(Value::Integer(i)) if u64::try_from(*i).ok() == Some(FORMAT) => Ok(()),
-        Some(Value::Integer(_)) => Err(Refusal::UnsupportedFormat),
-        _ => Err(Refusal::Malformed),
+    let listed = |l: &Label| match l {
+        Label::Int(i) => *i == FORMAT_LABEL || extra_crit.contains(i) || extra.contains(i),
+        Label::Text(_) => false,
+    };
+    let one_signer = matches!(kind, Kind::DeviceCert | Kind::Frame | Kind::Receipt);
+    let only = Header {
+        alg: if one_signer { h.alg.clone() } else { None },
+        crit: h.crit.clone(),
+        content_type: h.content_type.clone(),
+        key_id: if one_signer {
+            h.key_id.clone()
+        } else {
+            Vec::new()
+        },
+        rest: h.rest.iter().filter(|(l, _)| listed(l)).cloned().collect(),
+        ..Header::default()
+    };
+    // `format` before the other labels: another format may list labels this one does not.
+    match h
+        .rest
+        .iter()
+        .find(|(l, _)| *l == Label::Int(FORMAT_LABEL))
+        .map(|(_, v)| v)
+    {
+        Some(Value::Integer(i)) if u64::try_from(*i).ok() == Some(FORMAT) => {}
+        Some(Value::Integer(_)) => return Err(Refusal::UnsupportedFormat),
+        _ => return Err(Refusal::Malformed),
     }
+    if *h != only {
+        return Err(Refusal::Malformed);
+    }
+    Ok(())
 }
 
 pub(crate) fn canonical<T: TaggedCborSerializable + Clone>(object: &T, bytes: &[u8]) -> Result<(), Refusal> {
@@ -1271,7 +1317,7 @@ fn parse_multi(bytes: &[u8], kind: Kind, cap: usize) -> Result<CoseSign, Refusal
             return Err(Refusal::Malformed);
         }
     }
-    check_body(&s.protected.header, kind, &[])?;
+    check_body(&s.protected.header, kind, &[], &[])?;
     if !s.unprotected.is_empty() || s.payload.is_none() {
         return Err(Refusal::Malformed);
     }
@@ -1351,7 +1397,7 @@ pub fn open_one(bytes: &[u8], kind: Kind, cap: usize, public: &[u8; 32]) -> Resu
         return Err(Refusal::Malformed);
     }
     let h = &s.protected.header;
-    check_body(h, kind, &[])?;
+    check_body(h, kind, &[], &[])?;
     if h.alg.as_ref().and_then(Alg::from_cose) != Some(Alg::Ed25519) {
         return Err(Refusal::UnknownAlgorithm);
     }
@@ -4469,7 +4515,7 @@ git commit -m "sl-proto: RFC 9162 Merkle tree with inclusion and consistency pro
   - `verify_evidence(&[u8] /* frame statement */, &[u8] /* device certificate statement */, &[u8] /* identity cert */, Option<&[u8]> /* anchor */, &TrustStore /* from open_pinned */) -> Result<Evidence, Refusal>`. It checks: both halves of one log key, one checkpoint, for each statement; `registered_ms <= checkpoint_ms`; the device certificate logged under the same checkpoint no later than the frame; revocation at the frame's registration time; an anchor that is a later, consistent checkpoint signed by both halves
 - Test helpers in `tests/common/mod.rs` (identity seed `[11; 32]`, distinct from the log key's `[9; 32]`): `DEVICE_ID`, `World { release, log, store, identity, identity_cert, device, device_cert }`, `world() -> World`, `sealed_blocks(u64, u64) -> Vec<SealedBlock>`, `signed_frame(&World, u64, u64) -> Vec<u8>`.
 
-> **Amended 2026-12-15 (review of #56, owner's decision).** The code below was tightened as it landed; `receipt.rs` and `v2_evidence.rs` in the repository are the reference. Evidence carries exactly two receipts, the Ed25519 half then the SLH-DSA half of one log key (`MAX_RECEIPTS = 2`; one half alone is `ThresholdNotMet`, the other order `NonCanonical`); an anchor's two checkpoints follow the same rule; an anchor carries at least `MIN_TSA_TOKENS = 2` tokens; the device certificate's leaf index must be below the frame's; `lag_ms` is `None` when the difference does not fit an `i64`.
+> **Amended 2026-12-15 (review of #56, owner's decision).** The code below was tightened as it landed; `receipt.rs` and `v2_evidence.rs` in the repository are the reference. Evidence carries exactly two receipts, the Ed25519 half then the SLH-DSA half of one log key (`MAX_RECEIPTS = 2`; one half alone is `ThresholdNotMet`, the other order `NonCanonical`); an anchor's two checkpoints follow the same rule; an anchor carries at least `MIN_TSA_TOKENS = 2` tokens; the device certificate's leaf index must be below the frame's; `lag_ms` is `None` when the difference does not fit an `i64`. A checkpoint's header holds only its labels, `crit` once each and in order (#61, Task 4's amendment); the test is `a_checkpoint_header_holds_only_its_labels_with_crit_in_order`.
 
 - [ ] **Step 1: Extend the test helpers**
 
@@ -5005,7 +5051,7 @@ fn parse(bytes_: &[u8]) -> Result<CoseSign1, Refusal> {
 /// store lists, within that key's validity window.
 fn check(s: &CoseSign1, root: &Hash, store: &TrustStore) -> Result<(Checkpoint, [u8; 16], Alg), Refusal> {
     let h = &s.protected.header;
-    signed::check_body(h, Kind::Receipt, &[TREE_SIZE_LABEL, CHECKPOINT_MS_LABEL])?;
+    signed::check_body(h, Kind::Receipt, &[TREE_SIZE_LABEL, CHECKPOINT_MS_LABEL], &[VDS_LABEL])?;
     if rest_u64(h, VDS_LABEL)? != RFC9162_SHA256 {
         return Err(Refusal::Unsupported);
     }
