@@ -5705,7 +5705,7 @@ git commit -m "sl-proto: CDDL schema and committed v2 vectors"
 - Modify: `crates/sl-proto/Cargo.toml` (`proptest` dev-dependency)
 - Modify: `Cargo.toml` (exclude the fuzz crate)
 - Create: `crates/sl-proto/tests/v2_properties.rs`
-- Create: `crates/sl-proto/fuzz/Cargo.toml`, `crates/sl-proto/fuzz/.gitignore`, `crates/sl-proto/fuzz/fuzz_targets/{payloads,block,signed,evidence}.rs`
+- Create: `crates/sl-proto/fuzz/Cargo.toml`, `crates/sl-proto/fuzz/.gitignore`, `crates/sl-proto/fuzz/Cargo.lock` (committed: fuzz builds are reproducible), `crates/sl-proto/fuzz/fuzz_targets/{payloads,block,signed,frame_payload,evidence}.rs`
 
 **Interfaces:**
 - Consumes: every decoder in `v2`: `cbor::decode`, `TrustStore::from_payload`, `Manifest::from_payload`, `IdentityCert::from_payload`, `DeviceCert::from_payload`, `bitpack::unpack`, `block::Block::decode_bounded`, `signed::{open_multi, open_one}`, `frame::open`, `receipt::{Checkpoint::open, verify_evidence}`.
@@ -5726,6 +5726,7 @@ mod common;
 use std::sync::LazyLock;
 
 use proptest::prelude::*;
+use sl_proto::auth::Signer as _;
 use sl_proto::v2::bitpack::unpack;
 use sl_proto::v2::block::Block;
 use sl_proto::v2::device_cert::DeviceCert;
@@ -5733,12 +5734,21 @@ use sl_proto::v2::identity::IdentityCert;
 use sl_proto::v2::manifest::Manifest;
 use sl_proto::v2::receipt::{Checkpoint, verify_evidence};
 use sl_proto::v2::release::Roles;
-use sl_proto::v2::signed::{Kind, open_multi, open_one};
+use sl_proto::v2::signed::{Kind, open_multi, open_one, seal_one};
 use sl_proto::v2::trust::TrustStore;
 use sl_proto::value::Value;
 
 /// Built once: each world costs SLH-DSA key generation and signing.
 static WORLD: LazyLock<common::World> = LazyLock::new(common::world);
+
+// The committed vectors: a real evidence statement whose certificate and anchor the tests replace.
+const STORE: &[u8] = include_bytes!("../vectors/trust-store.cose");
+const DEVICE: &[u8] = include_bytes!("../vectors/device-cert.evidence.cose");
+const IDENTITY: &[u8] = include_bytes!("../vectors/identity-cert.cose");
+const FRAME: &[u8] = include_bytes!("../vectors/evidence.cose");
+const FRAME_PAYLOAD: &[u8] = include_bytes!("../vectors/frame.payload.cbor");
+static VECTOR_STORE: LazyLock<TrustStore> =
+    LazyLock::new(|| TrustStore::open_baseline(STORE).expect("vector store"));
 
 fn bytes() -> impl Strategy<Value = Vec<u8>> {
     proptest::collection::vec(any::<u8>(), 0..1024)
@@ -5764,12 +5774,30 @@ proptest! {
     #[test]
     fn signed_object_decoders_never_panic(b in bytes()) {
         let w = &*WORLD;
+        let device = w.device.public_key();
         let _ = open_multi(&b, Kind::TrustStore, 64 * 1024, &w.store.release_keys, Roles::TRUST, 1);
-        let _ = open_one(&b, Kind::Frame, 64 * 1024, &[5; 32]);
-        let _ = sl_proto::v2::frame::open(&b, &[5; 32]);
+        let _ = open_one(&b, Kind::DeviceCert, 1024, &device);
+        let _ = sl_proto::v2::frame::open(&b, &device);
         let _ = Checkpoint::open(&b, &w.store);
         let _ = verify_evidence(&b, &w.device_cert, &w.identity_cert, None, &w.store);
-        let _ = verify_evidence(&w.device_cert, &b, &w.identity_cert, Some(&b), &w.store);
+    }
+
+    // A device signs whatever payload it likes: the frame payload decoder must be total too.
+    #[test]
+    fn device_signed_frame_payloads_never_panic(b in bytes()) {
+        let w = &*WORLD;
+        let signed = seal_one(Kind::Frame, b, &w.device);
+        let _ = sl_proto::v2::frame::open(&signed, &w.device.public_key());
+    }
+
+    #[test]
+    fn a_mutated_device_signed_frame_payload_never_panics(i in any::<prop::sample::Index>(), x in 1u8..=255) {
+        let w = &*WORLD;
+        let mut payload = FRAME_PAYLOAD.to_vec();
+        let at = i.index(payload.len());
+        payload[at] ^= x;
+        let signed = seal_one(Kind::Frame, payload, &w.device);
+        let _ = sl_proto::v2::frame::open(&signed, &w.device.public_key());
     }
 
     #[test]
@@ -5821,12 +5849,36 @@ proptest! {
         }
     }
 }
+
+proptest! {
+    // Fewer cases: past the frame, every case verifies hybrid (SLH-DSA) signatures. The fuzz
+    // target `evidence` covers this ground at scale.
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    #[test]
+    fn evidence_parts_never_panic(b in bytes()) {
+        // A valid frame statement, so the device certificate and the anchor are reached.
+        let store = &*VECTOR_STORE;
+        let _ = verify_evidence(FRAME, &b, IDENTITY, None, store);
+        let _ = verify_evidence(FRAME, DEVICE, IDENTITY, Some(&b), store);
+    }
+}
+
+/// The inputs the properties mutate are valid, so the decoders behind them are reached.
+#[test]
+fn the_mutated_inputs_start_valid() {
+    let w = &*WORLD;
+    let signed = seal_one(Kind::Frame, FRAME_PAYLOAD.to_vec(), &w.device);
+    sl_proto::v2::frame::open(&signed, &w.device.public_key()).expect("vector payload opens");
+    verify_evidence(FRAME, DEVICE, IDENTITY, None, &VECTOR_STORE)
+        .expect("vector evidence verifies");
+}
 ```
 
 - [ ] **Step 3: Run them**
 
 Run: `nix develop -c bash -c 'cargo test -p sl-proto --test v2_properties'`
-Expected: 6 tests pass in seconds (the signed world is built once, in a `LazyLock`). A failure prints a minimal failing input: that is a real decoder bug; fix the decoder in its module (with a regression test in that module's test file), never the property.
+Expected: 10 tests pass in under half a minute (the signed world and the vector store are built once, in a `LazyLock`; the evidence property runs 256 cases, since each verifies SLH-DSA signatures). A failure prints a minimal failing input: that is a real decoder bug; fix the decoder in its module (with a regression test in that module's test file), never the property.
 
 - [ ] **Step 4: Write the fuzz crate**
 
@@ -5872,6 +5924,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "frame_payload"
+path = "fuzz_targets/frame_payload.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "evidence"
 path = "fuzz_targets/evidence.rs"
 test = false
@@ -5912,7 +5971,8 @@ use sl_proto::v2::block::Block;
 
 fuzz_target!(|data: &[u8]| {
     if let Ok(b) = Block::decode_bounded(data, 100_000) {
-        // Whatever decodes must re-encode to something that decodes to the same block.
+        // Whatever decodes must re-encode to a block that decodes, with the same record count
+        // (not full equality: a raw NaN sample is not equal to itself).
         let mut again = Vec::new();
         b.encode(&mut again);
         let back = Block::decode_bounded(&again, u32::MAX).expect("re-encoded block decodes");
@@ -5926,14 +5986,36 @@ Create `crates/sl-proto/fuzz/fuzz_targets/signed.rs`:
 ```rust
 #![no_main]
 use libfuzzer_sys::fuzz_target;
+use sl_proto::auth::{KeySigner, Signer as _};
 use sl_proto::v2::release::{ReleaseKey, Roles};
 use sl_proto::v2::signed::{Kind, open_multi, open_one};
 
 fuzz_target!(|data: &[u8]| {
     let key = ReleaseKey { ed25519: [1; 32], slh_dsa: [2; 32], roles: Roles::ALL, valid_from_ms: 0, valid_until_ms: None };
     let _ = open_multi(data, Kind::TrustStore, 64 * 1024, core::slice::from_ref(&key), Roles::TRUST, 1);
-    let _ = open_one(data, Kind::DeviceCert, 1024, &[5; 32]);
-    let _ = sl_proto::v2::frame::open(data, &[5; 32]);
+    let device = KeySigner::from_seed([5; 32]).public_key();
+    let _ = open_one(data, Kind::DeviceCert, 1024, &device);
+    let _ = sl_proto::v2::frame::open(data, &device);
+});
+```
+
+Create `crates/sl-proto/fuzz/fuzz_targets/frame_payload.rs`:
+
+```rust
+#![no_main]
+use std::sync::LazyLock;
+
+use libfuzzer_sys::fuzz_target;
+use sl_proto::auth::{KeySigner, Signer as _};
+use sl_proto::v2::signed::{Kind, seal_one};
+
+// A device signs whatever payload it likes, so the fuzzer signs its input as the device would:
+// that reaches the frame payload decoder behind the signature check.
+static DEVICE: LazyLock<KeySigner> = LazyLock::new(|| KeySigner::from_seed([5; 32]));
+
+fuzz_target!(|data: &[u8]| {
+    let signed = seal_one(Kind::Frame, data.to_vec(), &*DEVICE);
+    let _ = sl_proto::v2::frame::open(&signed, &DEVICE.public_key());
 });
 ```
 
@@ -5941,6 +6023,8 @@ Create `crates/sl-proto/fuzz/fuzz_targets/evidence.rs`:
 
 ```rust
 #![no_main]
+use std::sync::LazyLock;
+
 use libfuzzer_sys::fuzz_target;
 use sl_proto::v2::receipt::{Checkpoint, verify_evidence};
 use sl_proto::v2::trust::TrustStore;
@@ -5950,27 +6034,30 @@ const STORE: &[u8] = include_bytes!("../../vectors/trust-store.cose");
 const DEVICE: &[u8] = include_bytes!("../../vectors/device-cert.evidence.cose");
 const IDENTITY: &[u8] = include_bytes!("../../vectors/identity-cert.cose");
 const FRAME: &[u8] = include_bytes!("../../vectors/evidence.cose");
+// Opened once: it verifies a hybrid signature, which would dominate every run.
+static STORE_OPEN: LazyLock<TrustStore> =
+    LazyLock::new(|| TrustStore::open_baseline(STORE).expect("vector store"));
 
 fuzz_target!(|data: &[u8]| {
-    let store = TrustStore::open_baseline(STORE).expect("vector store");
-    let _ = Checkpoint::open(data, &store);
-    let _ = verify_evidence(data, DEVICE, IDENTITY, None, &store);
-    let _ = verify_evidence(FRAME, data, IDENTITY, None, &store);
-    let _ = verify_evidence(FRAME, DEVICE, IDENTITY, Some(data), &store);
+    let store = &*STORE_OPEN;
+    let _ = Checkpoint::open(data, store);
+    let _ = verify_evidence(data, DEVICE, IDENTITY, None, store);
+    let _ = verify_evidence(FRAME, data, IDENTITY, None, store);
+    let _ = verify_evidence(FRAME, DEVICE, IDENTITY, Some(data), store);
 });
 ```
 
 - [ ] **Step 5: Run each fuzz target for a minute**
 
-Seed the evidence corpus with the real vectors first: `mkdir -p crates/sl-proto/fuzz/corpus/evidence && cp crates/sl-proto/vectors/evidence.cose crates/sl-proto/vectors/device-cert.evidence.cose crates/sl-proto/vectors/checkpoint.cose crates/sl-proto/vectors/anchor.cbor crates/sl-proto/fuzz/corpus/evidence/`.
+Seed the evidence and frame payload corpora with the real vectors first: `mkdir -p crates/sl-proto/fuzz/corpus/evidence crates/sl-proto/fuzz/corpus/frame_payload && cp crates/sl-proto/vectors/evidence.cose crates/sl-proto/vectors/device-cert.evidence.cose crates/sl-proto/vectors/checkpoint.cose crates/sl-proto/vectors/anchor.cbor crates/sl-proto/fuzz/corpus/evidence/ && cp crates/sl-proto/vectors/frame.payload.cbor crates/sl-proto/fuzz/corpus/frame_payload/`.
 
-Run: `cd crates/sl-proto/fuzz && for t in payloads block signed evidence; do nix-shell -p cargo-fuzz cargo rustc --run "RUSTC_BOOTSTRAP=1 cc-progress -l fuzz-$t -- cargo fuzz run $t -- -max_total_time=60" || break; done`
-Expected: each target ends with `Done N runs in 60 second(s)` and no crash. A crash writes `artifacts/<target>/crash-*`: reproduce it as a regression test in the decoder's test file, fix the decoder, re-run. If cargo-fuzz refuses the toolchain even with `RUSTC_BOOTSTRAP=1`, add `--sanitizer none` to `cargo fuzz run` and note it in the commit message.
+Run: `cd crates/sl-proto/fuzz && for t in payloads block signed frame_payload evidence; do nix-shell -p cargo-fuzz cargo rustc --run "RUSTC_BOOTSTRAP=1 cc-progress -l fuzz-$t -- cargo fuzz run $t -- -max_total_time=60" || break; done`
+Expected: each target ends with `Done N runs in 60 second(s)` and no crash. A crash writes `artifacts/<target>/crash-*`: reproduce it as a regression test in the decoder's test file, fix the decoder, re-run. If cargo-fuzz refuses the toolchain even with `RUSTC_BOOTSTRAP=1`, or the sanitized build fails to link (the nixpkgs rustc ships no ASan runtime, `librustc-stable_rt.asan.a`), add `--sanitizer none` to `cargo fuzz run` and note it in the commit message.
 
 - [ ] **Step 6: Commit**
 
 ```bash
-git add Cargo.toml Cargo.lock crates/sl-proto/Cargo.toml crates/sl-proto/tests/v2_properties.rs crates/sl-proto/fuzz/Cargo.toml crates/sl-proto/fuzz/.gitignore crates/sl-proto/fuzz/fuzz_targets
+git add Cargo.toml Cargo.lock crates/sl-proto/Cargo.toml crates/sl-proto/tests/v2_properties.rs crates/sl-proto/fuzz/Cargo.toml crates/sl-proto/fuzz/Cargo.lock crates/sl-proto/fuzz/.gitignore crates/sl-proto/fuzz/fuzz_targets
 git commit -m "sl-proto: no-panic property tests and fuzz targets for every v2 decoder"
 ```
 
