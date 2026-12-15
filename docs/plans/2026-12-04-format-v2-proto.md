@@ -4417,6 +4417,8 @@ git commit -m "sl-proto: RFC 9162 Merkle tree with inclusion and consistency pro
   - `verify_evidence(&[u8] /* frame statement */, &[u8] /* device certificate statement */, &[u8] /* identity cert */, Option<&[u8]> /* anchor */, &TrustStore /* from open_pinned */) -> Result<Evidence, Refusal>`. It checks: both halves of one log key, one checkpoint, for each statement; `registered_ms <= checkpoint_ms`; the device certificate logged under the same checkpoint no later than the frame; revocation at the frame's registration time; an anchor that is a later, consistent checkpoint signed by both halves
 - Test helpers in `tests/common/mod.rs` (identity seed `[11; 32]`, distinct from the log key's `[9; 32]`): `DEVICE_ID`, `World { release, log, store, identity, identity_cert, device, device_cert }`, `world() -> World`, `sealed_blocks(u64, u64) -> Vec<SealedBlock>`, `signed_frame(&World, u64, u64) -> Vec<u8>`.
 
+> **Amended 2026-12-15 (review of #56, owner's decision).** The code below was tightened as it landed; `receipt.rs` and `v2_evidence.rs` in the repository are the reference. Evidence carries exactly two receipts, the Ed25519 half then the SLH-DSA half of one log key (`MAX_RECEIPTS = 2`; one half alone is `ThresholdNotMet`, the other order `NonCanonical`); an anchor's two checkpoints follow the same rule; an anchor carries at least `MIN_TSA_TOKENS = 2` tokens; the device certificate's leaf index must be below the frame's; `lag_ms` is `None` when the difference does not fit an `i64`.
+
 - [ ] **Step 1: Extend the test helpers**
 
 Replace `crates/sl-proto/tests/common/mod.rs` with:
@@ -5379,9 +5381,9 @@ checkpoint-protected = {
 ; a consistency proof from an evidence checkpoint to it, and RFC 3161 tokens over
 ; SHA-256 of [tree-size, checkpoint-ms, root].
 anchor = {
-  1 => [2*2 bstr],                  ; COSE_Sign1 checkpoints, root attached
+  1 => [2*2 bstr],                  ; COSE_Sign1 checkpoints, root attached: Ed25519, then SLH-DSA
   2 => [0*64 bstr .size 32],        ; consistency path
-  3 => [1*4 bstr],                  ; RFC 3161 time-stamp tokens, DER
+  3 => [2*4 bstr],                  ; RFC 3161 time-stamp tokens, DER: two authorities at least
   extensions
 }
 ```
@@ -5503,14 +5505,14 @@ fn vectors() -> Vec<(&'static str, Vec<u8>)> {
     let frame_receipts = receipts_for(2);
     let cert_receipts = receipts_for(1);
     // The daily anchor: one more entry, the anchored checkpoint and a consistency proof.
-    // The token is a placeholder, not a real RFC 3161 token.
+    // The tokens are placeholders, not real RFC 3161 tokens; spec 3.5 asks for two.
     let mut later = tree.clone();
     later.push(&LogEntry::genesis(T0 + 70_000).to_bytes());
     let daily = Checkpoint { tree_size: 4, checkpoint_ms: T0 + 86_400_000, root: later.root() };
     let anchor_bytes = anchor(
         &both.iter().map(|a| daily.sign(&w.log, *a)).collect::<Vec<_>>(),
         &later.consistency_proof(3, 4).unwrap(),
-        &[b"placeholder, not an RFC 3161 token".to_vec()],
+        &[b"placeholder a, not an RFC 3161 token".to_vec(), b"placeholder b, not an RFC 3161 token".to_vec()],
     );
     let trust_store = w.store.sign(&[&w.release]);
     let pin = Sha256::digest(&trust_store).iter().map(|b| format!("{b:02x}")).collect::<String>() + "\n";
@@ -5622,10 +5624,10 @@ A verifier takes the pin from SerenLink's published root (spec 3.5), never from 
 | `checkpoint.protected.cbor` | that checkpoint's protected header alone, for CDDL validation |
 | `inclusion-proof.cbor` | RFC 9942 inclusion proof of the frame `[3, 2, [hash]]` |
 | `evidence.cose` | the frame with Ed25519 and SLH-DSA receipts and its registration time |
-| `anchor.cbor` | daily anchor: a four-entry checkpoint (both halves), consistency proof, placeholder token |
+| `anchor.cbor` | daily anchor: a four-entry checkpoint (Ed25519 then SLH-DSA), consistency proof, two placeholder tokens |
 | `*.payload.cbor` | each signed object's payload alone, for CDDL validation |
 
-The anchor's token is a placeholder, not an RFC 3161 token: verifiers list tokens and do not
+The anchor's tokens are placeholders, not RFC 3161 tokens: verifiers list tokens and do not
 check them yet (spec 9).
 
 Regenerate only for an intended format change: `SL_REGEN_VECTORS=1 cargo test -p sl-proto --test v2_vectors`.
@@ -6241,11 +6243,12 @@ def open_checkpoint_sig(protected, sig, root, log_keys):
 
 
 def receipts_for(statement, entry, log_keys):
-    """Receipts in a transparent statement: both halves of one log key, one checkpoint."""
+    """Receipts in a transparent statement: exactly both halves of one log key, Ed25519 first, one checkpoint."""
     protected, unprotected, payload, sig = untag(statement, 18)
     need(set(unprotected) == {RECEIPTS, REGISTERED_MS}, "statement header incomplete")
     signed = cbor2.dumps(cbor2.CBORTag(18, [protected, {}, payload, sig]))
-    halves, seen = {}, set()
+    need(len(unprotected[RECEIPTS]) == 2, "evidence needs exactly two receipts")
+    halves, seen = [], set()
     for receipt in unprotected[RECEIPTS]:
         rp, ru, rpayload, rsig = untag(receipt, 18)
         need(rpayload is None, "receipt payload not detached")
@@ -6256,10 +6259,10 @@ def receipts_for(statement, entry, log_keys):
         root = inclusion_root(leaf, index, size, path)
         k, alg, cp = open_checkpoint_sig(rp, rsig, root, log_keys)
         need(cp[0] == size, "proof size differs from the checkpoint")
-        halves.setdefault(k, set()).add(alg)
+        halves.append((k, alg))
         seen.add((cp, index))
     need(len(seen) == 1, "receipts disagree")
-    need(any(a == {ED25519, SLH_DSA} for a in halves.values()), "receipts lack both halves of a log key")
+    need(halves[0][0] == halves[1][0] and [a for _, a in halves] == [ED25519, SLH_DSA], "receipts are not Ed25519 then SLH-DSA of one log key")
     (cp, index), registered = seen.pop(), unprotected[REGISTERED_MS]
     need(registered <= cp[1], "registered after its checkpoint")
     return signed, registered, cp, index
@@ -6277,7 +6280,7 @@ def main(d, pin):
         c = payload_map(open_sign1(signed, "device-cert", identity[1]), range(1, 5))
         return [2, hashlib.sha256(signed).digest(), ms, c[2], c[4]]
 
-    signed_cert, cert_ms, cert_cp, _ = receipts_for(read("device-cert.evidence.cose"), cert_entry, log_keys)
+    signed_cert, cert_ms, cert_cp, cert_index = receipts_for(read("device-cert.evidence.cose"), cert_entry, log_keys)
     device = payload_map(untag(signed_cert, 18)[2], range(1, 5))
     need(not identity[4] or device[3] in identity[4], "device hardware outside the identity's scope")
 
@@ -6289,7 +6292,7 @@ def main(d, pin):
     frame = payload_map(untag(signed_frame, 18)[2], range(1, 11))
     need(frame[1] == device[2], "frame from another device")
     check_chain(frame)
-    need(cert_cp == cp and cert_ms <= registered, "device certificate not logged before the frame")
+    need(cert_cp == cp and cert_ms <= registered and cert_index < index, "device certificate not logged before the frame")
     for serial, from_ms in store[9]:
         need(serial != device[4] or registered < from_ms, "device certificate revoked")
 
@@ -6302,7 +6305,8 @@ def main(d, pin):
             p, u, root, sig = untag(signed, 18)
             need(u == {}, "anchor checkpoint header not empty")
             sigs.append(open_checkpoint_sig(p, sig, root, log_keys))
-        need(sigs[0][0] == sigs[1][0] and sigs[0][2] == sigs[1][2] and {sigs[0][1], sigs[1][1]} == {ED25519, SLH_DSA}, "anchor halves disagree")
+        need(sigs[0][0] == sigs[1][0] and sigs[0][2] == sigs[1][2] and [sigs[0][1], sigs[1][1]] == [ED25519, SLH_DSA], "anchor halves disagree")
+        need(2 <= len(a[3]) <= 4, "anchor needs two to four time-stamp tokens")
         size, ms, root = sigs[0][2]
         need(ms >= cp[1] and consistent(cp[0], cp[2], size, root, a[2]), "anchor not consistent with the evidence")
         anchored = f"checkpoint {size} at {ms} ms; {len(a[3])} RFC 3161 token(s), not verified here"
