@@ -85,6 +85,17 @@ jobs:
         if: steps.attest.outputs.attested != 'true'
         run: nix develop -c scripts/ci-checks.sh verifier
 
+  # Each committed payload vector against its rule in the CDDL, with the reference `cddl` tool
+  # (ADR 0014) from the flake's pinned nixpkgs. It takes seconds, so it always runs here and is
+  # not part of the local CI attestation.
+  cddl:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: cachix/install-nix-action@v32
+      - name: The committed vectors match the CDDL
+        run: nix shell --inputs-from . nixpkgs#cddl -c crates/sl-proto/cddl/check.sh
+
   agent-docs:
     runs-on: ubuntu-latest
     steps:
