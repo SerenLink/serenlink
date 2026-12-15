@@ -226,13 +226,61 @@ fn header_claims_are_checked_against_the_blocks() {
         open(&signed, &device.public_key()).err(),
         Some(Refusal::Malformed)
     );
-    // A block from a boot the header does not list.
-    let mut h = header(Compression::None);
-    h.boot_ids = vec![2];
-    let signed = seal(&h, &blocks(1, 100), &device).unwrap();
+    // A block from a boot the header does not list (`seal` refuses to make one).
+    let signed = hand_sealed(&[block_of_boot(2, 100)], &device);
     assert_eq!(
         open(&signed, &device.public_key()).err(),
         Some(Refusal::Malformed)
+    );
+    // No boot listed at all.
+    let signed = hand_sealed_with(&blocks(1, 100), &[], &device);
+    assert_eq!(
+        open(&signed, &device.public_key()).err(),
+        Some(Refusal::Malformed)
+    );
+}
+
+/// One block of three samples from boot `boot`.
+fn block_of_boot(boot: u32, first_seq: u64) -> SealedBlock {
+    let mut b = Block::new(boot, 1, 0);
+    for t in 0..3u64 {
+        b.push_sample(1, None, t * 1_000, Value::I64(1));
+    }
+    let mut encoded = Vec::new();
+    b.encode(&mut encoded).unwrap();
+    SealedBlock {
+        first_seq,
+        count: b.record_count(),
+        encoded,
+    }
+}
+
+#[test]
+fn seal_refuses_boot_ids_open_would_refuse() {
+    let device = KeySigner::from_seed([5; 32]);
+    let seal_with = |boot_ids: Vec<u32>, bs: &[SealedBlock]| {
+        let mut h = header(Compression::None);
+        h.boot_ids = boot_ids;
+        seal(&h, bs, &device)
+    };
+    // No boot listed.
+    assert_eq!(seal_with(vec![], &blocks(1, 100)), Err(Refusal::Malformed));
+    // A block whose boot the header does not list, first or later in the frame.
+    assert_eq!(seal_with(vec![2], &blocks(1, 100)), Err(Refusal::Malformed));
+    let two_boots = [block_of_boot(1, 100), block_of_boot(3, 103)];
+    assert_eq!(seal_with(vec![1], &two_boots), Err(Refusal::Malformed));
+    // A block too short to name its boot.
+    let unreadable = [SealedBlock {
+        first_seq: 100,
+        count: 1,
+        encoded: vec![2],
+    }];
+    assert_eq!(seal_with(vec![1], &unreadable), Err(Refusal::Malformed));
+    // Every boot listed, in any order: sealed, and `open` agrees.
+    let signed = seal_with(vec![3, 1], &two_boots).unwrap();
+    assert_eq!(
+        open(&signed, &device.public_key()).unwrap().blocks,
+        two_boots
     );
 }
 
@@ -280,6 +328,11 @@ fn the_summary_maps_samples_to_utc_by_the_anchors() {
 
 /// A frame signed as given, its chain computed from the blocks: `seal`'s own checks bypassed.
 fn hand_sealed(bs: &[SealedBlock], device: &KeySigner) -> Vec<u8> {
+    hand_sealed_with(bs, &[1], device)
+}
+
+/// As `hand_sealed`, with the header listing `boot_ids`.
+fn hand_sealed_with(bs: &[SealedBlock], boot_ids: &[u32], device: &KeySigner) -> Vec<u8> {
     let mut body = Vec::new();
     let mut chain = [0; 32];
     for b in bs {
@@ -300,7 +353,9 @@ fn hand_sealed(bs: &[SealedBlock], device: &KeySigner) -> Vec<u8> {
         (8, uint(0)),
         (
             9,
-            sl_proto::v2::coset::cbor::value::Value::Array(vec![uint(1)]),
+            sl_proto::v2::coset::cbor::value::Value::Array(
+                boot_ids.iter().map(|b| uint(u64::from(*b))).collect(),
+            ),
         ),
         (10, bytes(&body)),
     ]));

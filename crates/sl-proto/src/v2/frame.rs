@@ -13,7 +13,7 @@ use alloc::vec::Vec;
 use coset::cbor::value::Value;
 use sha2::{Digest, Sha256};
 
-use super::block::{Block, Entry, get_varint};
+use super::block::{BLOCK_VERSION, Block, Entry, get_varint};
 use super::cbor::{self, bytes, map, uint};
 use super::device_cert::DeviceCert;
 use super::identity::IdentityCert;
@@ -99,13 +99,14 @@ pub struct Frame {
 }
 
 /// Sign `blocks` as one frame. `header.end_seq` and `header.chain_after` are computed from
-/// the blocks; the values passed in are ignored.
+/// the blocks; the values passed in are ignored. It refuses what `open` would refuse of the
+/// boot ids: none listed, more than 16, or a block whose boot is not listed.
 pub fn seal(
     header: &FrameHeader,
     blocks: &[SealedBlock],
     device: &dyn Signer,
 ) -> Result<Vec<u8>, Refusal> {
-    if blocks.is_empty() || header.boot_ids.len() > MAX_BOOT_IDS {
+    if blocks.is_empty() || header.boot_ids.is_empty() || header.boot_ids.len() > MAX_BOOT_IDS {
         return Err(Refusal::Malformed);
     }
     let mut seq = header.first_seq;
@@ -130,6 +131,11 @@ pub fn seal(
     }
     if body.len() > MAX_FRAME_BLOCKS_BYTES {
         return Err(Refusal::TooLarge);
+    }
+    for b in blocks {
+        if !header.boot_ids.contains(&boot_of(&b.encoded)?) {
+            return Err(Refusal::Malformed);
+        }
     }
     let packed = compress(header.compression, &body).map_err(|_| Refusal::Unsupported)?;
     let payload = cbor::encode(&map(vec![
@@ -161,6 +167,16 @@ pub fn seal(
 
 fn varint(buf: &[u8], pos: &mut usize) -> Result<u64, Refusal> {
     get_varint(buf, pos).map_err(|_| Refusal::Malformed)
+}
+
+/// The boot a block belongs to, read from its first two fields (version, boot id) as
+/// `Block::decode_bounded` reads them, without decoding the rest of the block.
+fn boot_of(encoded: &[u8]) -> Result<u32, Refusal> {
+    if encoded.first() != Some(&BLOCK_VERSION) {
+        return Err(Refusal::Malformed);
+    }
+    let mut pos = 1;
+    u32::try_from(varint(encoded, &mut pos)?).map_err(|_| Refusal::Malformed)
 }
 
 /// Map `mono` to UTC by the latest valid anchor of `boot` at or before it, else the earliest.
