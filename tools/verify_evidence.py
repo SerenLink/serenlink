@@ -9,12 +9,17 @@ identity-cert.cose, device-cert.evidence.cose, evidence.cose and, if anchored, a
 PIN is the SHA-256 (hex) of trust-store.cose, obtained from SerenLink out of band: never
 from the evidence itself.
 
-Written from the spec, not the Rust. Known difference: Ed25519 here is `cryptography`'s
-verify, which is not the strict verification the Rust side uses, so it can accept a few
-signatures Rust refuses, never the reverse. RFC 3161 tokens are listed, not verified.
+Written from the spec, not the Rust. Known differences:
+- Ed25519 here is `cryptography`'s verify, which is not the strict verification the Rust side
+  uses, so it can accept a few signatures Rust refuses.
+- A zstd payload must be a single zstd frame; SerenLink writes one, a longer stream is refused.
+- Blocks are hashed into the chain but not decoded: record counts, boots and the record cap of
+  spec 3.3 are not checked here yet, nor the data facts of "What a verifier reports".
+- RFC 3161 tokens are listed, not verified.
 """
 import hashlib
 import sys
+from collections.abc import Mapping
 from pathlib import Path
 
 import cbor2
@@ -27,7 +32,10 @@ ED25519, SLH_DSA = -19, -65537
 FORMAT, TREE_SIZE, CHECKPOINT_MS, REGISTERED_MS = -65538, -65539, -65540, -65541
 RECEIPTS, VDS, VDP = 394, 395, 396
 ROLE_TRUST, ROLE_IDENTITY, ROLE_LOG = 1, 16, 32
-MAX_PATH = 64
+MAX_PATH, MAX_KEYS = 64, 6
+MAX_TRUST_STORE, MAX_IDENTITY_CERT, MAX_DEVICE_CERT = 32 * 1024, 10 * 1024, 1024
+MAX_BLOCKS = 256 * 1024
+U32, U64 = 1 << 32, 1 << 64
 CONTENT = {
     k: f"application/x.serenlink.{k}+cbor"
     for k in ("trust-store", "identity-cert", "device-cert", "frame", "receipt")
@@ -43,11 +51,42 @@ def need(ok, why):
         raise Refused(why)
 
 
+def uint(x, what, below=U64):
+    need(type(x) is int and 0 <= x < below, f"{what} is not an unsigned integer in range")
+    return x
+
+
+def bstr(x, what, size=None):
+    need(type(x) is bytes and (size is None or len(x) == size), f"{what} is not a {size or ''} byte string")
+    return x
+
+
+def tstr(x, what, most):
+    need(type(x) is str and 1 <= len(x.encode()) <= most, f"{what} is not a text string of 1 to {most} bytes")
+    return x
+
+
+def array(x, what, least, most):
+    need(type(x) in (list, tuple) and least <= len(x) <= most, f"{what} is not an array of {least} to {most}")
+    return x
+
+
+def fields(m, what, required, optional=()):
+    """A payload map: unsigned keys, the required ones present, others below 1000 refused."""
+    need(isinstance(m, Mapping), f"{what} is not a map")
+    for k in m:
+        uint(k, f"{what} key")
+        need(k in required or k in optional or k >= 1000, f"{what}: unknown critical key {k}")
+    need(all(k in m for k in required), f"{what}: a required key is missing")
+    return m
+
+
 def kid(*parts):
     return hashlib.sha256(b"".join(parts)).digest()[:16]
 
 
 def verify(alg, ed, slh, msg, sig):
+    bstr(sig, "signature")
     if alg == ED25519:
         try:
             Ed25519PublicKey.from_public_bytes(ed).verify(sig, msg)
@@ -69,8 +108,10 @@ def head(major, n):
 
 def deterministic(item):
     """The RFC 8949 §4.2.1 encoding of a decoded item. cbor2's canonical mode sorts map keys
-    length-first (RFC 7049), so maps are written in the order read, their keys checked bytewise."""
-    if isinstance(item, dict):
+    length-first (RFC 7049), so maps are written in the order read, their keys checked bytewise.
+    Format 2 has no floats, booleans or simple values: they are refused, so that neither
+    `true` nor `1.0` can pass for 1. Maps inside tags decode as cbor2's frozendict, hence Mapping."""
+    if isinstance(item, Mapping):
         keys = [deterministic(k) for k in item]
         need(all(a < b for a, b in zip(keys, keys[1:])), "map keys not in deterministic order")
         return head(5, len(item)) + b"".join(k + deterministic(v) for k, v in zip(keys, item.values()))
@@ -78,11 +119,14 @@ def deterministic(item):
         return head(4, len(item)) + b"".join(deterministic(i) for i in item)
     if isinstance(item, cbor2.CBORTag):
         return head(6, item.tag) + deterministic(item.value)
+    need(item is None or type(item) in (int, bytes, str), f"CBOR {type(item).__name__} not allowed")
+    need(type(item) is not int or -U64 <= item < U64, "integer out of range")
     return cbor2.dumps(item, canonical=True)
 
 
 def canonical(data):
     """Decode, refusing anything that is not deterministic CBOR (sorted keys included)."""
+    bstr(data, "encoded item")
     item = cbor2.loads(data)
     need(deterministic(item) == data, "not deterministic CBOR")
     return item
@@ -91,22 +135,21 @@ def canonical(data):
 def untag(data, tag):
     item = canonical(data)
     need(isinstance(item, cbor2.CBORTag) and item.tag == tag, f"not COSE tag {tag}")
-    return item.value
+    return array(item.value, f"COSE tag {tag}", 4, 4)
 
 
 def header(protected, kind, extra_crit=()):
     h = canonical(protected)
+    need(isinstance(h, Mapping), "protected header is not a map")
     need(h.get(3) == CONTENT[kind], f"content type is not {kind}")
-    need(set(h.get(2, [])) == {FORMAT, *extra_crit}, "unexpected critical labels")
+    crit = array(h.get(2), "crit", 1, 8)
+    need(len(set(crit)) == len(crit) and set(crit) == {FORMAT, *extra_crit}, "unexpected critical labels")
     need(h.get(FORMAT) == 2, "format is not 2")
     return h
 
 
-def payload_map(raw, known):
-    m = canonical(raw)
-    need(isinstance(m, dict), "payload is not a map")
-    need(all(k in known or k >= 1000 for k in m), "unknown critical payload key")
-    return m
+def payload_map(raw, what, required, optional=()):
+    return fields(canonical(raw), what, required, optional)
 
 
 def open_sign(data, kind, keys, role, threshold):
@@ -114,11 +157,13 @@ def open_sign(data, kind, keys, role, threshold):
     need(unprotected == {}, "unprotected header not empty")
     header(protected, kind)
     halves = {}
-    for sp, su, sig in signatures:
+    for signer in array(signatures, "signatures", 1, 2 * MAX_KEYS):
+        sp, su, sig = array(signer, "signer", 3, 3)
         need(su == {}, "signer's unprotected header not empty")
         h = canonical(sp)
-        need(2 not in h, "critical label in a signer's header")
-        key = next((k for k in keys if kid(k["ed"], k["slh"]) == h.get(4)), None)
+        need(isinstance(h, Mapping) and set(h) == {1, 4}, "a signer's header holds other than alg and kid")
+        bstr(h[4], "kid", 16)
+        key = next((k for k in keys if kid(k["ed"], k["slh"]) == h[4]), None)
         if key is None:
             continue
         tbs = cbor2.dumps(["Signature", protected, sp, b"", payload])
@@ -141,11 +186,41 @@ def open_sign1(data, kind, public):
 
 
 def parse_store(signed):
-    s = payload_map(untag(signed, 98)[2], range(1, 10))
-    keys = [
-        {"ed": k[1], "slh": k[2], "roles": k[3], "from": k.get(4, 0), "until": k.get(5)}
-        for k in s[3]
-    ]
+    """Spec 1.5: up to six keys, a log key holds no other role, no two keys share a half,
+    each threshold between 1 and the number of keys holding its role."""
+    need(len(signed) <= MAX_TRUST_STORE, "trust store over 32 KiB")
+    s = payload_map(untag(signed, 98)[2], "trust store", (1, 2, 3, 4, 5, 6, 7, 9), (8,))
+    uint(s[1], "version")
+    uint(s[2], "fresh_until")
+    keys = []
+    for k in array(s[3], "release keys", 1, MAX_KEYS):
+        fields(k, "release key", (1, 2, 3), (4, 5))
+        roles = uint(k[3], "roles")
+        need(1 <= roles <= 31 or roles == ROLE_LOG, "roles: a log key holds no other role")
+        key = {
+            "ed": bstr(k[1], "Ed25519 key", 32),
+            "slh": bstr(k[2], "SLH-DSA key", 32),
+            "roles": roles,
+            "from": uint(k.get(4, 0), "valid from"),
+            "until": None if 5 not in k else uint(k[5], "valid until"),
+        }
+        need(key["until"] is None or key["until"] >= key["from"], "key window ends before it starts")
+        need(all(o["ed"] != key["ed"] and o["slh"] != key["slh"] for o in keys), "two keys share a half")
+        keys.append(key)
+    fields(s[4], "thresholds", (1, 2, 3, 4, 5))
+    for i in range(1, 6):
+        holders = sum(1 for k in keys if k["roles"] & (1 << (i - 1)))
+        need(1 <= uint(s[4][i], "threshold") <= holders, "threshold not between 1 and its role's keys")
+    uint(s[5], "min_identity_serial")
+    for serial in array(s[6], "revoked identities", 0, 64):
+        uint(serial, "revoked identity serial")
+    uint(s[7], "min_full_version", U32)
+    if 8 in s:
+        need(1 <= len(bstr(s[8], "appliance TLS root")) <= 2048, "appliance TLS root size")
+    for revoked in array(s[9], "revoked devices", 0, 256):
+        serial, from_ms = array(revoked, "device revocation", 2, 2)
+        uint(serial, "revoked device serial")
+        uint(from_ms, "revoked from")
     return s, keys
 
 
@@ -175,10 +250,18 @@ def node(a, b):
     return hashlib.sha256(b"\x01" + a + b).digest()
 
 
+def proof_path(path, least):
+    for p in array(path, "proof path", least, MAX_PATH):
+        bstr(p, "proof hash", 32)
+    return path
+
+
 def inclusion_root(leaf, index, size, path):
     """RFC 9162 2.1.3.2, steps 1 to 5."""
+    uint(size, "tree size")
+    uint(index, "leaf index")
     need(index < size, "leaf index not below tree size")
-    need(1 <= len(path) <= MAX_PATH, "inclusion path length")
+    proof_path(path, 1)
     fn, sn, r = index, size - 1, leaf
     for p in path:
         need(sn != 0, "inclusion path too long")
@@ -222,12 +305,14 @@ def varint(buf, pos):
     value = shift = 0
     start = pos
     while True:
+        need(pos < len(buf) and shift < 64, "truncated or overlong varint")
         b = buf[pos]
         pos += 1
         value |= (b & 0x7F) << shift
         if not b & 0x80:
             break
         shift += 7
+    need(value < U64, "varint over 64 bits")
     need(pos - start == max(1, (value.bit_length() + 6) // 7), "overlong varint")
     return value, pos
 
@@ -237,15 +322,19 @@ def sha(prefix, *parts):
 
 
 def check_chain(frame):
-    need(frame[8] in (0, 1), "unknown compression")
-    blocks = frame[10] if frame[8] == 0 else zstandard.ZstdDecompressor().decompress(frame[10], max_output_size=256 * 1024)
+    if frame[8] == 0:
+        blocks = frame[10]
+    else:
+        blocks = zstandard.ZstdDecompressor().decompress(frame[10], max_output_size=MAX_BLOCKS, allow_extra_data=False)
+    need(0 < len(blocks) <= MAX_BLOCKS, "frame blocks empty or over 256 KiB")
     pos, seq, chain = 0, frame[4], frame[6]
     while pos < len(blocks):
         count, pos = varint(blocks, pos)
         length, pos = varint(blocks, pos)
-        need(count > 0 and pos + length <= len(blocks), "bad block framing")
+        need(0 < count < U32 and pos + length <= len(blocks), "bad block framing")
         block = sha(b"serenlink/v2/block\0", blocks[pos:pos + length])
         pos += length
+        need(seq < U64, "sequence number over 64 bits")
         chain = sha(b"serenlink/v2/chain\0", chain, seq.to_bytes(8, "little"), count.to_bytes(4, "little"), block)
         seq += count
     need(seq == frame[5], "end sequence does not match the blocks")
@@ -253,11 +342,14 @@ def check_chain(frame):
 
 
 def open_checkpoint_sig(protected, sig, root, log_keys):
+    bstr(root, "checkpoint root", 32)
     h = header(protected, "receipt", (TREE_SIZE, CHECKPOINT_MS))
     need(h.get(VDS) == 1, "not RFC9162_SHA256")
-    key = next((k for k in log_keys if kid(k["ed"], k["slh"]) == h[4]), None)
+    uint(h.get(TREE_SIZE), "checkpoint tree size")
+    uint(h.get(CHECKPOINT_MS), "checkpoint time")
+    key = next((k for k in log_keys if kid(k["ed"], k["slh"]) == h.get(4)), None)
     need(key is not None, "not signed by a listed log key")
-    need(verify(h[1], key["ed"], key["slh"], cbor2.dumps(["Signature1", protected, b"", root]), sig), "bad checkpoint signature")
+    need(verify(h.get(1), key["ed"], key["slh"], cbor2.dumps(["Signature1", protected, b"", root]), sig), "bad checkpoint signature")
     need(key["from"] <= h[CHECKPOINT_MS] and (key["until"] is None or h[CHECKPOINT_MS] <= key["until"]), "log key outside its window")
     return h[4], h[1], (h[TREE_SIZE], h[CHECKPOINT_MS], root)
 
@@ -265,17 +357,17 @@ def open_checkpoint_sig(protected, sig, root, log_keys):
 def receipts_for(statement, entry, log_keys):
     """Receipts in a transparent statement: exactly both halves of one log key, Ed25519 first, one checkpoint."""
     protected, unprotected, payload, sig = untag(statement, 18)
-    need(set(unprotected) == {RECEIPTS, REGISTERED_MS}, "statement header incomplete")
+    need(isinstance(unprotected, Mapping) and set(unprotected) == {RECEIPTS, REGISTERED_MS}, "statement header incomplete")
+    registered = uint(unprotected[REGISTERED_MS], "registration time")
     signed = cbor2.dumps(cbor2.CBORTag(18, [protected, {}, payload, sig]))
-    need(len(unprotected[RECEIPTS]) == 2, "evidence needs exactly two receipts")
     halves, seen = [], set()
-    for receipt in unprotected[RECEIPTS]:
+    for receipt in array(unprotected[RECEIPTS], "receipts", 2, 2):
         rp, ru, rpayload, rsig = untag(receipt, 18)
         need(rpayload is None, "receipt payload not detached")
-        need(set(ru) == {VDP} and set(ru[VDP]) == {-1} and len(ru[VDP][-1]) == 1, "receipt proofs")
-        proof = ru[VDP][-1][0]
-        size, index, path = canonical(proof)
-        leaf = hashlib.sha256(b"\x00" + cbor2.dumps(entry(signed, unprotected[REGISTERED_MS]))).digest()
+        need(isinstance(ru, Mapping) and set(ru) == {VDP}, "receipt header")
+        need(isinstance(ru[VDP], Mapping) and set(ru[VDP]) == {-1}, "receipt proofs")
+        size, index, path = array(canonical(array(ru[VDP][-1], "inclusion proofs", 1, 1)[0]), "inclusion proof", 3, 3)
+        leaf = hashlib.sha256(b"\x00" + cbor2.dumps(entry(signed, registered))).digest()
         root = inclusion_root(leaf, index, size, path)
         k, alg, cp = open_checkpoint_sig(rp, rsig, root, log_keys)
         need(cp[0] == size, "proof size differs from the checkpoint")
@@ -283,7 +375,7 @@ def receipts_for(statement, entry, log_keys):
         seen.add((cp, index))
     need(len(seen) == 1, "receipts disagree")
     need(halves[0][0] == halves[1][0] and [a for _, a in halves] == [ED25519, SLH_DSA], "receipts are not Ed25519 then SLH-DSA of one log key")
-    (cp, index), registered = seen.pop(), unprotected[REGISTERED_MS]
+    cp, index = seen.pop()
     need(registered <= cp[1], "registered after its checkpoint")
     return signed, registered, cp, index
 
@@ -293,23 +385,55 @@ def main(d, pin):
     store, keys = pinned_store(d, pin)
     log_keys = [k for k in keys if k["roles"] == ROLE_LOG]
 
-    identity = payload_map(open_sign(read("identity-cert.cose"), "identity-cert", keys, ROLE_IDENTITY, store[4][5]), range(1, 5))
+    signed_identity = read("identity-cert.cose")
+    need(len(signed_identity) <= MAX_IDENTITY_CERT, "identity certificate over 10 KiB")
+    identity = payload_map(open_sign(signed_identity, "identity-cert", keys, ROLE_IDENTITY, store[4][5]), "identity certificate", (1, 2, 3, 4))
+    bstr(identity[1], "identity key", 32)
+    for host in array(identity[2], "hostnames", 1, 8):
+        tstr(host, "hostname", 253)
+    uint(identity[3], "identity serial")
+    for hw in array(identity[4], "identity scope", 0, 16):
+        tstr(hw, "hardware id", 64)
     need(identity[3] >= store[5] and identity[3] not in store[6], "identity certificate revoked")
 
+    def device_cert(signed):
+        need(len(signed) <= MAX_DEVICE_CERT, "device certificate over 1 KiB")
+        c = payload_map(open_sign1(signed, "device-cert", identity[1]), "device certificate", (1, 2, 3, 4))
+        bstr(c[1], "device key", 32)
+        bstr(c[2], "device id", 16)
+        tstr(c[3], "hardware id", 64)
+        uint(c[4], "device serial")
+        return c
+
     def cert_entry(signed, ms):
-        c = payload_map(open_sign1(signed, "device-cert", identity[1]), range(1, 5))
+        c = device_cert(signed)
         return [2, hashlib.sha256(signed).digest(), ms, c[2], c[4]]
 
     signed_cert, cert_ms, cert_cp, cert_index = receipts_for(read("device-cert.evidence.cose"), cert_entry, log_keys)
-    device = payload_map(untag(signed_cert, 18)[2], range(1, 5))
+    device = device_cert(signed_cert)
     need(not identity[4] or device[3] in identity[4], "device hardware outside the identity's scope")
 
+    def frame_payload(signed):
+        f = payload_map(open_sign1(signed, "frame", device[1]), "frame", range(1, 11))
+        bstr(f[1], "frame device id", 16)
+        bstr(f[2], "epoch", 16)
+        uint(f[3], "class", 3)
+        uint(f[4], "first sequence")
+        uint(f[5], "end sequence")
+        bstr(f[6], "chain hash before", 32)
+        bstr(f[7], "chain hash after", 32)
+        uint(f[8], "compression id", 2)
+        for boot in array(f[9], "boot ids", 1, 16):
+            uint(boot, "boot id", U32)
+        need(len(bstr(f[10], "blocks")) > 0, "frame has no blocks")
+        return f
+
     def frame_entry(signed, ms):
-        f = payload_map(open_sign1(signed, "frame", device[1]), range(1, 11))
+        f = frame_payload(signed)
         return [1, hashlib.sha256(signed).digest(), ms, f[1], f[2], f[3], f[4], f[5]]
 
     signed_frame, registered, cp, index = receipts_for(read("evidence.cose"), frame_entry, log_keys)
-    frame = payload_map(untag(signed_frame, 18)[2], range(1, 11))
+    frame = frame_payload(signed_frame)
     need(frame[1] == device[2], "frame from another device")
     check_chain(frame)
     need(cert_cp == cp and cert_ms <= registered and cert_index < index, "device certificate not logged before the frame")
@@ -318,18 +442,19 @@ def main(d, pin):
 
     anchored = "none: times are SerenLink's claim"
     if (d / "anchor.cbor").exists():
-        a = payload_map(read("anchor.cbor"), range(1, 4))
-        need(len(a[1]) == 2, "anchor needs both halves")
+        a = payload_map(read("anchor.cbor"), "anchor", (1, 2, 3))
         sigs = []
-        for signed in a[1]:
+        for signed in array(a[1], "anchor checkpoints", 2, 2):
             p, u, root, sig = untag(signed, 18)
             need(u == {}, "anchor checkpoint header not empty")
             sigs.append(open_checkpoint_sig(p, sig, root, log_keys))
         need(sigs[0][0] == sigs[1][0] and sigs[0][2] == sigs[1][2] and [sigs[0][1], sigs[1][1]] == [ED25519, SLH_DSA], "anchor halves disagree")
-        need(2 <= len(a[3]) <= 4 and all(isinstance(t, bytes) for t in a[3]), "anchor needs two to four time-stamp tokens")
+        tokens = array(a[3], "time-stamp tokens", 2, 4)
+        for t in tokens:
+            bstr(t, "time-stamp token")
         size, ms, root = sigs[0][2]
-        need(ms >= cp[1] and consistent(cp[0], cp[2], size, root, a[2]), "anchor not consistent with the evidence")
-        anchored = f"checkpoint {size} at {ms} ms; {len(a[3])} RFC 3161 token(s), not verified here"
+        need(ms >= cp[1] and consistent(cp[0], cp[2], size, root, proof_path(a[2], 0)), "anchor not consistent with the evidence")
+        anchored = f"checkpoint {size} at {ms} ms; {len(tokens)} RFC 3161 token(s), not verified here"
 
     print(f"device       {device[2].hex()}  hardware {device[3]}  serial {device[4]}  key: software-held (no attestation)")
     print(f"frame        class {frame[3]}  sequence {frame[4]}..{frame[5]}")
@@ -339,8 +464,10 @@ def main(d, pin):
 
 
 if __name__ == "__main__":
+    if len(sys.argv) != 3:
+        sys.exit(__doc__)
     try:
         main(Path(sys.argv[1]), sys.argv[2])
-    except (Refused, cbor2.CBORError, KeyError, IndexError, TypeError, ValueError) as e:
+    except Exception as e:  # anything the evidence makes us trip on is a refusal, never a traceback
         print(f"REFUSED: {type(e).__name__}: {e}")
         sys.exit(1)
