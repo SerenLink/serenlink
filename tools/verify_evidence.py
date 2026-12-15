@@ -151,12 +151,23 @@ def untag(data, tag):
     return array(item.value, f"COSE tag {tag}", 4, 4)
 
 
-def header(protected, kind, extra_crit=()):
+SIGN1 = ("device-cert", "frame", "receipt")  # a COSE_Sign1 body carries its signer's alg and kid
+
+
+def header(protected, kind, extra_crit=(), extra=()):
+    """Spec 1.2: a body header holds the content type, `crit`, `format`, `extra_crit` (the
+    kind's further critical labels), `extra` (its further other labels) and, on a COSE_Sign1,
+    alg and kid: nothing else. `crit` lists each label once, in deterministic order."""
     h = labels(canonical(protected), "protected header")
     need(same(h.get(3), CONTENT[kind]), f"content type is not {kind}")
     crit = array(h.get(2), "crit", 1, U32)
-    need(all(type(c) is int for c in crit) and set(crit) == {FORMAT, *extra_crit}, "unexpected critical labels")
-    need(same(h.get(FORMAT), 2), "format is not 2")
+    need(all(type(c) is int for c in crit), "critical labels are not integers")
+    encoded = [cbor2.dumps(c) for c in crit]
+    need(all(a < b for a, b in zip(encoded, encoded[1:])), "critical labels repeated or not in deterministic order")
+    need(set(crit) == {FORMAT, *extra_crit}, "unexpected critical labels")
+    need(same(h.get(FORMAT), 2), "format is not 2")  # before the labels: another format may list others
+    listed = {2, 3, FORMAT, *extra_crit, *extra, *((1, 4) if kind in SIGN1 else ())}
+    need(all(type(k) is int and k in listed for k in h), f"{kind} header holds a label its kind does not list")
     return h
 
 
@@ -363,7 +374,7 @@ def check_chain(frame):
 
 def open_checkpoint_sig(protected, sig, root, log_keys):
     bstr(root, "checkpoint root", 32)
-    h = header(protected, "receipt", (TREE_SIZE, CHECKPOINT_MS))
+    h = header(protected, "receipt", (TREE_SIZE, CHECKPOINT_MS), (VDS,))
     need(same(h.get(VDS), 1), "not RFC9162_SHA256")
     need(type(h.get(1)) is int, "checkpoint algorithm")
     uint(h.get(TREE_SIZE), "checkpoint tree size")

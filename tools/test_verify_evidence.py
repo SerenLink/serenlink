@@ -140,9 +140,11 @@ def raises(test, why, f, *args):
 
 
 def protected(over=None, kind="frame"):
-    h = {1: ve.ED25519, 2: [ve.FORMAT], 3: ve.CONTENT[kind], ve.FORMAT: 2}
+    """A frame's body header by default, its labels in bytewise order (cbor2's canonical mode
+    sorts length-first, which puts a text label before -65538)."""
+    h = {1: ve.ED25519, 2: [ve.FORMAT], 3: ve.CONTENT[kind], 4: bytes(16), ve.FORMAT: 2}
     h.update(over or {})
-    return cbor2.dumps(h, canonical=True)
+    return ve.deterministic(dict(sorted(h.items(), key=lambda kv: ve.deterministic(kv[0]))))
 
 
 class Cbor(unittest.TestCase):
@@ -171,6 +173,45 @@ class Cbor(unittest.TestCase):
         raises(self, "critical labels", ve.header, protected({2: [ve.FORMAT, -70000]}), "frame")
 
 
+CHECKPOINT = {2: [ve.FORMAT, ve.TREE_SIZE, ve.CHECKPOINT_MS], ve.VDS: 1, ve.TREE_SIZE: 5, ve.CHECKPOINT_MS: 7}
+
+
+def checkpoint_header(over=None):
+    return ve.header(protected({**CHECKPOINT, **(over or {})}, "receipt"), "receipt", (ve.TREE_SIZE, ve.CHECKPOINT_MS), (ve.VDS,))
+
+
+class BodyHeader(unittest.TestCase):
+    """Spec 1.2: `crit` once each and in deterministic order; only the labels the kind lists."""
+
+    def test_well_formed(self):
+        ve.header(protected(), "frame")
+        checkpoint_header()
+
+    def test_crit_repeated(self):
+        raises(self, "repeated or not in deterministic order", ve.header, protected({2: [ve.FORMAT, ve.FORMAT]}), "frame")
+        raises(self, "repeated or not in deterministic order", checkpoint_header,
+               {2: [ve.FORMAT, ve.TREE_SIZE, ve.TREE_SIZE, ve.CHECKPOINT_MS]})
+
+    def test_crit_out_of_order(self):
+        # -65539 (0x3a 00010002) before -65540 (0x3a 00010003): ascending magnitude.
+        raises(self, "repeated or not in deterministic order", checkpoint_header,
+               {2: [ve.FORMAT, ve.CHECKPOINT_MS, ve.TREE_SIZE]})
+
+    def test_a_label_the_kind_does_not_list(self):
+        for label in (7, ve.VDS, -70000, "x"):
+            with self.subTest(label=label):
+                raises(self, "does not list", ve.header, protected({label: 1}), "frame")
+        raises(self, "does not list", checkpoint_header, {-70000: 1})
+        # A COSE_Sign body carries no alg or kid: they are its signers'.
+        raises(self, "does not list", ve.header, protected(kind="trust-store"), "trust-store")
+
+    def test_a_body_header_out_of_order(self):
+        # Every protected header is deterministic CBOR as received, whatever labels it holds.
+        e = cbor2.dumps
+        h = b"\xa4" + e(3) + e(ve.CONTENT["frame"]) + e(2) + e([ve.FORMAT]) + e(1) + e(ve.ED25519) + e(ve.FORMAT) + e(2)
+        raises(self, "deterministic order", ve.header, h, "frame")
+
+
 def signer(kid, alg, extra=None):
     h = {1: alg, 4: kid}
     h.update(extra or {})
@@ -197,7 +238,12 @@ class Signers(unittest.TestCase):
 
     def test_header_is_exactly_alg_and_kid(self):
         self.refuses([signer(bytes(16), ve.ED25519, {3: "x"})], "other than alg and kid")
+        self.refuses([signer(bytes(16), ve.ED25519, {-70000: 1})], "other than alg and kid")
         self.refuses([signer(bytes(15), ve.ED25519)], "kid")
+
+    def test_header_in_deterministic_order(self):
+        e = cbor2.dumps
+        self.refuses([[b"\xa2" + e(4) + e(bytes(16)) + e(1) + e(ve.ED25519), {}, b"s"]], "deterministic order")
 
     def test_unknown_keys_are_skipped(self):
         a, b = bytes(16), bytes([1]) * 16
