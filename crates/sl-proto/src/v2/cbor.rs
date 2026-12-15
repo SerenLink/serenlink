@@ -4,6 +4,10 @@
 //! re-encoding it reproduces its bytes. Keys below `OPTIONAL_KEYS_FROM` must be understood;
 //! unknown keys from it on are ignored, so an optional field can be added without a format
 //! bump.
+//!
+//! Nesting is bounded by [`MAX_DEPTH`] while decoding, before anything else recurses over the
+//! value (re-encoding, the order check, `Drop`), so a hostile payload cannot exhaust a small
+//! device stack.
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -13,6 +17,11 @@ use coset::cbor::value::Value;
 use super::refusal::Refusal;
 
 pub const OPTIONAL_KEYS_FROM: u64 = 1000;
+
+/// The deepest nesting of arrays, maps and tags a payload may have, its outer map counted as
+/// one. The deepest payload the format defines (the trust store: map, array, map) has 3; the
+/// rest is room for optional fields from [`OPTIONAL_KEYS_FROM`]. Deeper is `Malformed`.
+pub const MAX_DEPTH: usize = 16;
 
 pub fn encode(value: &Value) -> Vec<u8> {
     let mut out = Vec::new();
@@ -55,7 +64,8 @@ pub fn decode(bytes: &[u8], cap: usize, known: &[u64]) -> Result<Map, Refusal> {
     if bytes.len() > cap {
         return Err(Refusal::TooLarge);
     }
-    let value: Value = coset::cbor::de::from_reader(bytes).map_err(|_| Refusal::Malformed)?;
+    let value: Value = coset::cbor::de::from_reader_with_recursion_limit(bytes, MAX_DEPTH)
+        .map_err(|_| Refusal::Malformed)?;
     if encode(&value) != bytes {
         return Err(Refusal::NonCanonical);
     }
