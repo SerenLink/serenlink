@@ -70,8 +70,9 @@ Every signed object is a COSE structure (`SEC/D49_RFC-9052-COSE-Structures.md`):
 
 - **COSE_Sign** (one or more signers) for objects a release key signs: the trust store, release
   manifests, server identity certificates.
-- **COSE_Sign1** (one signer) for device certificates (signed by the server identity key) and
-  upload frames (signed by the device key, section 3.3).
+- **COSE_Sign1** (one signer) for device certificates (signed by the server identity key),
+  upload frames (signed by the device key, section 3.3) and the log's checkpoints, from which
+  receipts are built (each signed by one half of the log key, section 3.5).
 
 The payload is a CBOR map with small integer keys, encoded with CBOR's core deterministic encoding
 requirements of RFC 8949 §4.2.1, as RFC 9052 §9 applies them to its own signed structures (`SEC/D49_RFC-9052-COSE-Structures.md §34`). Signatures are computed and checked over the bytes as
@@ -92,9 +93,11 @@ Body-level protected header:
 A COSE_Sign1 body (device certificate, frame, receipt) also carries its one signer's `alg` (1)
 and `kid` (4), and a receipt's checkpoint carries `vds` (395), its tree size and its time
 (section 3.5). A body's protected header holds these labels and no other, for every kind: a
-verifier refuses any other label, critical or not. `crit` names each label once, in
-deterministic order (the labels' encodings strictly ascending, bytewise); a verifier refuses a
-`crit` that repeats a label or is in another order.
+verifier refuses any other label, critical or not. It checks `format` before the other labels,
+so an object of another format version is refused for its format, not for labels that version
+may list. `crit` lists no label twice, and its labels are in deterministic order (their encodings
+strictly ascending, bytewise); a verifier refuses a `crit` that repeats a label or is in another
+order.
 
 Per-signer protected header: `alg` (1) and `kid` (4). `kid` is the first 16 bytes of SHA-256
 over the key's public bytes; for a release key it is computed over the pair (Ed25519 public key,
@@ -105,11 +108,10 @@ included: its header holds exactly a known `alg` and a 16-byte `kid`, or the obj
 Only then is a signer whose key the verifier does not know ignored.
 
 **One encoding.** Every protected header, the body's and each signer's, is deterministic CBOR as
-received (section 1.1): its labels in the bytewise order of their encodings, labels the
-verifier's COSE library does not model included. A COSE_Sign's signatures are in strictly
-ascending order by `kid` (bytewise), then by `alg` in the bytewise order of its CBOR label
-(Ed25519, `-19`, before SLH-DSA, `-65_537`), so no signature appears twice; a verifier refuses any
-other order. Nobody can reorder a header or reorder or repeat a signature without the object
+received (section 1.1): its labels in the bytewise order of their encodings, every label
+included. A COSE_Sign's signatures are in strictly ascending order by `kid` (bytewise), then by
+`alg` in the bytewise order of its CBOR label (Ed25519, `-19`, before SLH-DSA, `-65_537`), so no
+signature appears twice; a verifier refuses any other order. Nobody can reorder a header or reorder or repeat a signature without the object
 being refused.
 
 **Must understand.** A verifier refuses a body whose protected header lists in `crit` any
