@@ -45,6 +45,25 @@ jobs:
       - name: no_std
         run: nix develop -c cargo check --no-default-features -p sl-proto -p sl-core
 
+  # The independent verifier (tools/) on the committed vectors, and its tests: a vector or
+  # format change that breaks it fails here. Pins as in the docstrings of
+  # tools/verify_evidence.py and tools/test_verify_evidence.py: change all three together.
+  verifier:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          version: "0.13.4"
+          python-version: "3.12"
+          enable-cache: false
+      - name: Verify the committed vectors, then run the verifier's tests
+        run: |
+          deps=(--with cbor2==6.3.0 --with cryptography==51.0.1 --with slh-dsa==0.2.5 --with zstandard==0.25.0)
+          v=crates/sl-proto/vectors
+          uv run -q "${deps[@]}" python -I tools/verify_evidence.py "$v" "$(cat "$v/trust-store.pin")"
+          uv run -q "${deps[@]}" python -I -m unittest discover -s tools
+
   agent-docs:
     runs-on: ubuntu-latest
     steps:
