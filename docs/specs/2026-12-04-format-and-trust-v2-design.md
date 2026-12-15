@@ -239,7 +239,7 @@ base time (monotonic ms). Encoding:
 | Bool | bitmap |
 | Enum | bit packed |
 | Position | lat and lon e7, each a series |
-| Blob | length-prefixed, capped |
+| Blob | length-prefixed, at most 16 KiB (the size of an artifact chunk, `MAX_CHUNK`); a longer one is refused, by the encoder and the decoder |
 
 A **series** is the first value as a zigzag varint, then the deltas between neighbours, zigzagged
 and bit packed; an empty one writes nothing. Writing the first value apart keeps a position far
