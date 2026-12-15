@@ -2758,7 +2758,7 @@ git commit -m "sl-proto: bit packing and zigzag for block codec v2"
   - `Block { boot_id: u32, table_version: u32, base_mono_ms: u64, defines, anchors, gaps: Vec<Gap>, entries: Vec<Entry>, columns }` with `new(u32, u32, u64)`, `record_count(&self) -> u32`, `push_sample(&mut self, u32, Option<i8>, u64, Value)`, `encode(&self, &mut Vec<u8>) -> Result<(), DecodeError>`, `decode_bounded(&[u8], u32) -> Result<Block, DecodeError>`; crate-internal `get_varint(&[u8], &mut usize) -> Result<u64, DecodeError>` (shortest form only) for Task 10.
 - Every integer sequence (sample times as offsets from `base_mono_ms`, integers, scaled floats, latitudes, longitudes) is a **series**: the first value as a zigzag varint, then the deltas between neighbours, zigzagged and bit packed; an empty sequence writes nothing. Writing the first value apart keeps a position far from zero from widening every delta.
 
-> **Amended 2026-12-15 (#49, owner's decision).** A blob value is at most `MAX_BLOB`, 16 KiB like `MAX_CHUNK` (spec 3.1). `decode_bounded` refuses a longer one with `BadLength`; `encode` now returns `Result<(), DecodeError>` and refuses it with the same error before writing anything, so `out` is left as it was. Its callers in this plan (Tasks 9, 10, 13 and 14, the fuzz target included) unwrap the result. The code below includes it; the tests are `a_blob_at_the_cap_round_trips`, `encode_refuses_a_blob_over_the_cap_and_writes_nothing` and `decode_refuses_a_blob_over_the_cap` in `v2_block.rs` in the repository.
+> **Amended 2026-12-15 (#49, owner's decision).** A blob value is at most `MAX_BLOB`, 16 KiB like `MAX_CHUNK` (spec 3.1). `decode_bounded` refuses a longer one with `BadLength`; `encode` now returns `Result<(), DecodeError>` and refuses it with the same error before writing anything, so `out` is left as it was. Its callers in this plan (Tasks 9, 10, 12, 13 and 14, the fuzz target included) unwrap the result. The code below includes it; the tests are `a_blob_at_the_cap_round_trips`, `encode_refuses_a_blob_over_the_cap_and_writes_nothing` and `decode_refuses_a_blob_over_the_cap` in `v2_block.rs` in the repository.
 
 - [ ] **Step 1: Write the failing test**
 
@@ -2944,9 +2944,11 @@ Create `crates/sl-proto/src/v2/block.rs`:
 //! packed. A float column whose signal declares a decimal resolution (`scale`) is written as
 //! integers in units of 10^scale; if any value is not finite or out of range the column is
 //! written raw (XOR with the previous value, as v1). Varints must be in their shortest form,
-//! so a block has exactly one encoding. Defines carry `scale` and `heartbeat_ms` (spec 3.2); anchors
-//! carry validity and leap flags. Section 5 holds logbook entries (ADR 0015): service, crew,
-//! laid-up periods, incidents and notes, signed and receipted like instrument data.
+//! so a block has exactly one encoding. A blob holds at most [`MAX_BLOB`] bytes; the encoder
+//! and the decoder both refuse a longer one. Defines carry `scale` and `heartbeat_ms` (spec
+//! 3.2); anchors carry validity and leap flags. Section 5 holds logbook entries (ADR 0015):
+//! service, crew, laid-up periods, incidents and notes, signed and receipted like instrument
+//! data.
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
