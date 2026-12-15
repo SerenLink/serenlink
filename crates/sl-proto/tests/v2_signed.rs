@@ -467,3 +467,75 @@ fn a_repeated_signature_is_refused() {
         Err(Refusal::NonCanonical)
     );
 }
+
+fn reheader_one(bytes: &[u8], edit: impl FnOnce(&mut Header)) -> Vec<u8> {
+    let mut s = CoseSign1::from_tagged_slice(bytes).unwrap();
+    edit(&mut s.protected.header);
+    s.protected.original_data = None;
+    s.to_tagged_vec().unwrap()
+}
+
+fn private(l: i64) -> RegisteredLabelWithPrivate<sl_proto::v2::coset::iana::HeaderParameter> {
+    RegisteredLabelWithPrivate::PrivateUse(l)
+}
+
+/// The tree size label of a checkpoint: critical on a receipt, a label no other kind lists.
+const TREE_SIZE: i64 = -65_539;
+
+#[test]
+fn a_body_crit_repeated_or_out_of_order_is_refused() {
+    let s = secret(1);
+    let keys = [s.public(Roles::ALL)];
+    let multi = seal_multi(Kind::TrustStore, b"p".to_vec(), &[&s]);
+    let repeated = reheader(&multi, |h| h.crit.push(private(FORMAT_LABEL)));
+    let reordered = reheader(&multi, |h| h.crit.insert(0, private(TREE_SIZE)));
+    for b in [repeated, reordered] {
+        assert_eq!(
+            open_multi(&b, Kind::TrustStore, CAP, &keys, Roles::TRUST, 1),
+            Err(Refusal::NonCanonical)
+        );
+    }
+
+    let device = KeySigner::from_seed([5; 32]);
+    let one = seal_one(Kind::Frame, b"f".to_vec(), &device);
+    let repeated = reheader_one(&one, |h| h.crit.push(private(FORMAT_LABEL)));
+    let reordered = reheader_one(&one, |h| h.crit.insert(0, private(TREE_SIZE)));
+    for b in [repeated, reordered] {
+        assert_eq!(
+            open_one(&b, Kind::Frame, CAP, &device.public_key()),
+            Err(Refusal::NonCanonical)
+        );
+    }
+}
+
+#[test]
+fn a_body_label_its_kind_does_not_list_is_refused() {
+    let s = secret(1);
+    let keys = [s.public(Roles::ALL)];
+    let multi = seal_multi(Kind::TrustStore, b"p".to_vec(), &[&s]);
+    // A label no kind lists, after `format` in deterministic order; then the signer labels,
+    // which a COSE_Sign body does not carry (they belong to each signature).
+    let extra = reheader(&multi, |h| h.rest.push((Label::Int(-65_600), Value::Null)));
+    let kid = reheader(&multi, |h| h.key_id = s.kid().to_vec());
+    let alg = reheader(&multi, |h| h.alg = Some(Alg::Ed25519.to_cose()));
+    for b in [extra, kid, alg] {
+        assert_eq!(
+            open_multi(&b, Kind::TrustStore, CAP, &keys, Roles::TRUST, 1),
+            Err(Refusal::Malformed)
+        );
+    }
+
+    let device = KeySigner::from_seed([5; 32]);
+    let one = seal_one(Kind::Frame, b"f".to_vec(), &device);
+    let extra = reheader_one(&one, |h| h.rest.push((Label::Int(-65_600), Value::Null)));
+    let tree_size = reheader_one(&one, |h| {
+        h.rest
+            .push((Label::Int(TREE_SIZE), Value::Integer(1.into())))
+    });
+    for b in [extra, tree_size] {
+        assert_eq!(
+            open_one(&b, Kind::Frame, CAP, &device.public_key()),
+            Err(Refusal::Malformed)
+        );
+    }
+}

@@ -2,15 +2,21 @@ mod common;
 
 use common::{World, secret, signed_frame, world};
 use sl_proto::v2::alg::Alg;
+use sl_proto::v2::coset::cbor::value::Value;
+use sl_proto::v2::coset::{
+    CoseSign1, Header, Label, RegisteredLabelWithPrivate, TaggedCborSerializable,
+};
 use sl_proto::v2::device_cert::DeviceCert;
 use sl_proto::v2::frame;
 use sl_proto::v2::identity::IdentityCert;
 use sl_proto::v2::merkle::{MemTree, verify_consistency};
 use sl_proto::v2::receipt::{
-    Checkpoint, KeyProtection, LogEntry, anchor, attach, receipt, verify_evidence,
+    CHECKPOINT_MS_LABEL, Checkpoint, KeyProtection, LogEntry, TREE_SIZE_LABEL, anchor, attach,
+    receipt, verify_evidence,
 };
 use sl_proto::v2::refusal::Refusal;
 use sl_proto::v2::release::{ReleaseSecret, Roles};
+use sl_proto::v2::signed::FORMAT_LABEL;
 
 const T0: u64 = 1_796_000_000_000;
 const CERT_MS: u64 = T0 + 500;
@@ -465,4 +471,56 @@ fn an_anchor_is_both_halves_in_order_with_two_tokens() {
     let no_token = anchor(&signed(&BOTH), &proof, &[]);
     assert_eq!(check(&no_token), Some(Refusal::Malformed));
     assert_eq!(check(&anchor(&signed(&BOTH), &proof, &tokens())), None);
+}
+
+/// An edit to a protected header.
+type Edit<'a> = &'a dyn Fn(&mut Header);
+
+/// A checkpoint signed by `alg`, its protected header passed through `edit` afterwards (the
+/// header is checked before the signature, so it need not be signed again).
+fn edited_checkpoint(log: &ReleaseSecret, cp: &Checkpoint, alg: Alg, edit: Edit) -> Vec<u8> {
+    let mut s = CoseSign1::from_tagged_slice(&cp.sign(log, alg)).unwrap();
+    edit(&mut s.protected.header);
+    s.protected.original_data = None;
+    s.to_tagged_vec().unwrap()
+}
+
+#[test]
+fn a_checkpoint_header_holds_only_its_labels_with_crit_in_order() {
+    let w = world();
+    let (frames, tree) = log_of_frames(&w, registered);
+    let (_, c) = bundle(&w, &w.log, &frames, &tree, 2, registered(2), &BOTH);
+    let cp = checkpoint(&tree);
+    let private = RegisteredLabelWithPrivate::PrivateUse;
+    let edits: [(Edit, Refusal); 3] = [
+        (
+            &|h| h.crit.insert(0, private(FORMAT_LABEL)),
+            Refusal::NonCanonical,
+        ),
+        (&|h| h.crit.swap(0, 1), Refusal::NonCanonical),
+        (
+            &|h| h.rest.push((Label::Int(-65_600), Value::Null)),
+            Refusal::Malformed,
+        ),
+    ];
+    for (edit, refusal) in edits {
+        let signed = edited_checkpoint(&w.log, &cp, Alg::Ed25519, edit);
+        assert_eq!(Checkpoint::open(&signed, &w.store), Err(refusal));
+        let path = tree.inclusion_proof(4, cp.tree_size).unwrap();
+        let r: Vec<Vec<u8>> = BOTH
+            .iter()
+            .map(|a| receipt(&edited_checkpoint(&w.log, &cp, *a, edit), 4, &path).unwrap())
+            .collect();
+        let f = attach(&frames[2], registered(2), &r).unwrap();
+        assert_eq!(
+            verify_evidence(&f, &c, &w.identity_cert, None, &w.store).err(),
+            Some(refusal)
+        );
+    }
+    // The untouched header lists exactly format, the tree size and the time, in that order.
+    let honest = CoseSign1::from_tagged_slice(&cp.sign(&w.log, Alg::Ed25519)).unwrap();
+    assert_eq!(
+        honest.protected.header.crit,
+        [FORMAT_LABEL, TREE_SIZE_LABEL, CHECKPOINT_MS_LABEL].map(private)
+    );
 }

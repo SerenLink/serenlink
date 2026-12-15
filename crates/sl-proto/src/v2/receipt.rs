@@ -251,7 +251,12 @@ fn check(
     store: &TrustStore,
 ) -> Result<(Checkpoint, [u8; 16], Alg), Refusal> {
     let h = &s.protected.header;
-    signed::check_body(h, Kind::Receipt, &[TREE_SIZE_LABEL, CHECKPOINT_MS_LABEL])?;
+    signed::check_body(
+        h,
+        Kind::Receipt,
+        &[TREE_SIZE_LABEL, CHECKPOINT_MS_LABEL],
+        &[VDS_LABEL],
+    )?;
     if rest_u64(h, VDS_LABEL)? != RFC9162_SHA256 {
         return Err(Refusal::Unsupported);
     }
