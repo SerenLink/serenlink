@@ -1,0 +1,44 @@
+[package]
+name = "sl-proto-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+sl-proto = { path = "..", features = ["zstd"] }
+
+# Its own workspace: never built with the main workspace.
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "payloads"
+path = "fuzz_targets/payloads.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "block"
+path = "fuzz_targets/block.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "signed"
+path = "fuzz_targets/signed.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "evidence"
+path = "fuzz_targets/evidence.rs"
+test = false
+doc = false
+bench = false
