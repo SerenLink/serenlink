@@ -224,6 +224,18 @@ fn varint_len(v: u64) -> usize {
     (64 - (v | 1).leading_zeros() as usize).div_ceil(7)
 }
 
+/// The boot a block belongs to, read from its first two fields (version, boot id) exactly as
+/// `Block::decode_bounded` reads them, without decoding the rest: a frame's sealer checks a
+/// block's boot against its header with this, so it cannot drift from the decoder.
+pub(crate) fn boot_id(buf: &[u8]) -> Result<u32, DecodeError> {
+    Reader {
+        buf,
+        pos: 0,
+        records_left: 0,
+    }
+    .boot()
+}
+
 /// A LEB128 varint in its shortest form only, so one block or frame has one encoding.
 pub(crate) fn get_varint(buf: &[u8], pos: &mut usize) -> Result<u64, DecodeError> {
     let start = *pos;
@@ -371,11 +383,7 @@ impl Block {
             pos: 0,
             records_left: u64::from(max_records),
         };
-        let version = r.u8()?;
-        if version != BLOCK_VERSION {
-            return Err(DecodeError::BadTag(version));
-        }
-        let mut block = Block::new(r.u32()?, r.u32()?, r.u64()?);
+        let mut block = Block::new(r.boot()?, r.u32()?, r.u64()?);
 
         for _ in 0..r.records()? {
             let local_id = r.u32()?;
@@ -671,6 +679,15 @@ struct Reader<'a> {
 impl<'a> Reader<'a> {
     fn remaining(&self) -> usize {
         self.buf.len() - self.pos
+    }
+
+    /// A block's version, which must be `BLOCK_VERSION`, then its boot id.
+    fn boot(&mut self) -> Result<u32, DecodeError> {
+        let version = self.u8()?;
+        if version != BLOCK_VERSION {
+            return Err(DecodeError::BadTag(version));
+        }
+        self.u32()
     }
 
     fn u8(&mut self) -> Result<u8, DecodeError> {
