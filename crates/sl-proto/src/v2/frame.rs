@@ -100,7 +100,9 @@ pub struct Frame {
 
 /// Sign `blocks` as one frame. `header.end_seq` and `header.chain_after` are computed from
 /// the blocks; the values passed in are ignored. It refuses what `open` would refuse of the
-/// boot ids: none listed, more than 16, or a block whose boot is not listed.
+/// boot ids, as `Malformed`: none listed, more than 16, a block whose boot is not listed, or a
+/// block that does not name its boot (a wrong version byte, truncated, an overlong varint or
+/// a boot id over `u32`).
 pub fn seal(
     header: &FrameHeader,
     blocks: &[SealedBlock],
