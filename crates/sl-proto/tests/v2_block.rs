@@ -1,6 +1,6 @@
 use sl_proto::error::DecodeError;
 use sl_proto::record::{AnchorSource, Gap, GapReason, Kind};
-use sl_proto::v2::block::{Block, Define, Entry, EntryKind, Leap, MAX_BLOB, TimeAnchor};
+use sl_proto::v2::block::{Block, Column, Define, Entry, EntryKind, Leap, MAX_BLOB, TimeAnchor};
 use sl_proto::value::{Value, ValueType};
 
 fn encoded(b: &Block) -> Vec<u8> {
@@ -389,4 +389,90 @@ fn decode_refuses_a_blob_over_the_cap() {
         Block::decode_bounded(&buf, u32::MAX),
         Err(DecodeError::BadLength)
     );
+}
+
+fn column(local_id: u32, scale: Option<i8>, samples: Vec<(u64, Value)>) -> Column {
+    Column {
+        local_id,
+        value_type: samples[0].1.value_type(),
+        scale,
+        samples,
+    }
+}
+
+fn block_of(columns: Vec<Column>) -> Block {
+    let mut b = Block::new(1, 1, 0);
+    b.columns = columns;
+    b
+}
+
+#[test]
+fn decode_refuses_adjacent_columns_of_one_signal_type_and_scale() {
+    // Two columns of signals 1 and 2, then signal 2's id rewritten as 1. The second column
+    // starts where a block of the first column alone ends (the column count stays one byte).
+    let first = column(1, None, vec![(0, Value::I64(5))]);
+    let second = column(2, None, vec![(1, Value::I64(6))]);
+    let at = encoded(&block_of(vec![first.clone()])).len();
+    let mut buf = encoded(&block_of(vec![first, second]));
+    assert_eq!(buf[at], 2);
+    buf[at] = 1;
+    assert_eq!(
+        Block::decode_bounded(&buf, u32::MAX),
+        Err(DecodeError::BadTag(ValueType::I64 as u8))
+    );
+}
+
+#[test]
+fn adjacent_columns_of_one_signal_differing_in_type_or_scale_round_trip() {
+    let mut b = Block::new(1, 1, 0);
+    b.push_sample(1, None, 0, Value::I64(5));
+    b.push_sample(1, None, 1, Value::Enum(5));
+    b.push_sample(1, Some(-2), 2, Value::F64(1.25));
+    b.push_sample(1, None, 3, Value::F64(1.25));
+    b.push_sample(1, Some(-1), 4, Value::F64(1.5));
+    assert_eq!(b.columns.len(), 5);
+    assert_eq!(round_trip(&b), b);
+}
+
+#[test]
+fn encode_merges_adjacent_columns_of_one_signal_type_and_scale() {
+    let mut pushed = Block::new(1, 1, 0);
+    for (t, x) in [(0, 1.25), (1, 2.5), (2, 2.75)] {
+        pushed.push_sample(1, Some(-2), t, Value::F64(x));
+        pushed.push_sample(2, None, t, Value::I64(t as i64));
+    }
+    let by_hand = block_of(vec![
+        column(1, Some(-2), vec![(0, Value::F64(1.25))]),
+        column(
+            1,
+            Some(-2),
+            vec![(1, Value::F64(2.5)), (2, Value::F64(2.75))],
+        ),
+        column(2, None, vec![(0, Value::I64(0)), (1, Value::I64(1))]),
+        column(2, None, vec![(2, Value::I64(2))]),
+    ]);
+    assert_eq!(encoded(&by_hand), encoded(&pushed));
+    assert_eq!(round_trip(&by_hand), pushed);
+}
+
+#[test]
+fn columns_written_raw_merge_with_a_raw_neighbour_of_their_signal() {
+    // push_sample keeps these apart (their scales differ), but each is written raw: a float
+    // that is not finite, and an integer, which is never scaled.
+    let mut b = Block::new(1, 1, 0);
+    b.push_sample(1, Some(-2), 0, Value::F64(f64::NAN));
+    b.push_sample(1, None, 1, Value::F64(1.5));
+    b.push_sample(2, Some(-2), 0, Value::I64(7));
+    b.push_sample(2, None, 1, Value::I64(8));
+    assert_eq!(b.columns.len(), 4);
+    let once = encoded(&b);
+    let back = Block::decode_bounded(&once, u32::MAX).unwrap();
+    assert_eq!(back.columns.len(), 2);
+    for (got, want) in back.columns.iter().zip([&b.columns[..2], &b.columns[2..]]) {
+        assert_eq!(got.scale, None);
+        let want: Vec<_> = want.iter().flat_map(|c| c.samples.clone()).collect();
+        assert_eq!(got.samples.len(), want.len());
+        assert_eq!(format!("{:?}", got.samples), format!("{want:?}"));
+    }
+    assert_eq!(encoded(&back), once);
 }

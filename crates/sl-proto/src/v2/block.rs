@@ -4,11 +4,12 @@
 //! packed. A float column whose signal declares a decimal resolution (`scale`) is written as
 //! integers in units of 10^scale; if any value is not finite or out of range the column is
 //! written raw (XOR with the previous value, as v1). Varints must be in their shortest form,
-//! so a block has exactly one encoding. A blob holds at most [`MAX_BLOB`] bytes; the encoder
-//! and the decoder both refuse a longer one. Defines carry `scale` and `heartbeat_ms` (spec
-//! 3.2); anchors carry validity and leap flags. Section 5 holds logbook entries (ADR 0015):
-//! service, crew, laid-up periods, incidents and notes, signed and receipted like instrument
-//! data.
+//! so a block has exactly one encoding. For the same reason two adjacent columns of one signal
+//! are never written with the same value type and scale: the encoder merges them into one, and
+//! the decoder refuses them. A blob holds at most [`MAX_BLOB`] bytes; the encoder and the
+//! decoder both refuse a longer one. Defines carry `scale` and `heartbeat_ms` (spec 3.2);
+//! anchors carry validity and leap flags. Section 5 holds logbook entries (ADR 0015): service,
+//! crew, laid-up periods, incidents and notes, signed and receipted like instrument data.
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -106,7 +107,8 @@ pub struct Column {
     pub value_type: ValueType,
     /// How the column is written, not the signal's resolution, which its define holds. A
     /// column asked to be scaled is written raw when a value is not finite or does not fit;
-    /// it then decodes with `scale: None`, its values exact.
+    /// it then decodes with `scale: None`, its values exact. A column written with the local
+    /// id, value type and scale of the column before it is written as part of that column.
     pub scale: Option<i8>,
     pub samples: Vec<(u64, Value)>,
 }
@@ -268,7 +270,7 @@ impl Block {
     }
 
     /// Append to the last column of this signal if it has the same type and scale, else
-    /// start a new one.
+    /// start a new one. Columns that are still written alike are merged by `encode`.
     pub fn push_sample(&mut self, local_id: u32, scale: Option<i8>, mono_ms: u64, value: Value) {
         let value_type = value.value_type();
         match self.columns.iter().rposition(|c| c.local_id == local_id) {
@@ -287,7 +289,10 @@ impl Block {
     }
 
     /// Append the block to `out`. A blob longer than [`MAX_BLOB`] is refused with
-    /// `BadLength`, the error the decoder gives for it, and `out` is left as it was.
+    /// `BadLength`, the error the decoder gives for it, and `out` is left as it was. Adjacent
+    /// columns of one signal written with the same value type and scale (built by hand, or
+    /// kept apart by `push_sample` but both written raw) are written as one column, which
+    /// decodes as their samples in order.
     pub fn encode(&self, out: &mut Vec<u8>) -> Result<(), DecodeError> {
         let blob_over_cap = self
             .columns
@@ -350,28 +355,28 @@ impl Block {
             }
         }
 
-        put_u64(out, self.columns.len() as u64);
-        for c in &self.columns {
-            put_u64(out, u64::from(c.local_id));
-            out.push(c.value_type as u8);
-            put_u64(out, c.samples.len() as u64);
-            let scaled = scaled(c);
-            match &scaled {
+        let runs = runs(&self.columns);
+        put_u64(out, runs.len() as u64);
+        for run in &runs {
+            let first = &run.columns[0];
+            let samples = || run.columns.iter().flat_map(|c| &c.samples);
+            put_u64(out, u64::from(first.local_id));
+            out.push(first.value_type as u8);
+            put_u64(out, samples().count() as u64);
+            match &run.scaled {
                 Some((scale, _)) => {
                     out.push(1);
                     out.push(*scale as u8);
                 }
                 None => out.push(0),
             }
-            let times: Vec<i64> = c
-                .samples
-                .iter()
+            let times: Vec<i64> = samples()
                 .map(|(t, _)| t.wrapping_sub(self.base_mono_ms) as i64)
                 .collect();
             put_series(out, &times);
-            match scaled {
-                Some((_, units)) => put_series(out, &units),
-                None => encode_raw(out, c),
+            match &run.scaled {
+                Some((_, units)) => put_series(out, units),
+                None => encode_raw(out, first.value_type, samples()),
             }
         }
         Ok(())
@@ -477,6 +482,7 @@ impl Block {
             });
         }
 
+        let mut prev = None;
         for _ in 0..r.count()? {
             let local_id = r.u32()?;
             let value_type = r.value_type()?;
@@ -494,6 +500,10 @@ impl Block {
                 }
                 other => return Err(DecodeError::BadTag(other)),
             };
+            // The encoder would have written this column as part of the one before it.
+            if prev.replace((local_id, value_type, scale)) == Some((local_id, value_type, scale)) {
+                return Err(DecodeError::BadTag(value_type as u8));
+            }
             let base = block.base_mono_ms;
             let times: Vec<u64> = r
                 .series(n)?
@@ -523,11 +533,54 @@ impl Block {
     }
 }
 
-fn encode_raw(out: &mut Vec<u8>, c: &Column) {
-    match c.value_type {
+/// Adjacent columns that are written alike: one local id, value type and scale as written
+/// (`scaled` gives it, with the units when the run is scaled). The encoder writes a run as one
+/// column.
+struct Run<'a> {
+    columns: &'a [Column],
+    scaled: Option<(i8, Vec<i64>)>,
+}
+
+fn runs(columns: &[Column]) -> Vec<Run<'_>> {
+    let mut runs: Vec<Run<'_>> = Vec::new();
+    let mut start = 0;
+    for (i, c) in columns.iter().enumerate() {
+        let scaled = scaled(c);
+        if let Some(run) = runs.last_mut() {
+            let last = &run.columns[0];
+            let same_signal = last.local_id == c.local_id && last.value_type == c.value_type;
+            let merged = match (&mut run.scaled, scaled.as_ref()) {
+                _ if !same_signal => false,
+                (None, None) => true,
+                (Some((a, units)), Some((b, more))) if a == b => {
+                    units.extend_from_slice(more);
+                    true
+                }
+                _ => false,
+            };
+            if merged {
+                run.columns = &columns[start..=i];
+                continue;
+            }
+        }
+        start = i;
+        runs.push(Run {
+            columns: &columns[i..=i],
+            scaled,
+        });
+    }
+    runs
+}
+
+fn encode_raw<'a>(
+    out: &mut Vec<u8>,
+    value_type: ValueType,
+    samples: impl Iterator<Item = &'a (u64, Value)>,
+) {
+    match value_type {
         ValueType::F64 => {
             let mut prev = 0u64;
-            for (_, v) in &c.samples {
+            for (_, v) in samples {
                 let bits = if let Value::F64(x) = v {
                     x.to_bits()
                 } else {
@@ -539,7 +592,7 @@ fn encode_raw(out: &mut Vec<u8>, c: &Column) {
         }
         ValueType::F32 => {
             let mut prev = 0u32;
-            for (_, v) in &c.samples {
+            for (_, v) in samples {
                 let bits = if let Value::F32(x) = v {
                     x.to_bits()
                 } else {
@@ -550,25 +603,19 @@ fn encode_raw(out: &mut Vec<u8>, c: &Column) {
             }
         }
         ValueType::I64 => {
-            let ints: Vec<i64> = c
-                .samples
-                .iter()
+            let ints: Vec<i64> = samples
                 .map(|(_, v)| if let Value::I64(x) = v { *x } else { 0 })
                 .collect();
             put_series(out, &ints);
         }
         ValueType::Bool => {
-            let bits: Vec<u64> = c
-                .samples
-                .iter()
+            let bits: Vec<u64> = samples
                 .map(|(_, v)| u64::from(matches!(v, Value::Bool(true))))
                 .collect();
             pack(out, &bits);
         }
         ValueType::Enum => {
-            let values: Vec<u64> = c
-                .samples
-                .iter()
+            let values: Vec<u64> = samples
                 .map(|(_, v)| {
                     if let Value::Enum(x) = v {
                         u64::from(*x)
@@ -580,9 +627,7 @@ fn encode_raw(out: &mut Vec<u8>, c: &Column) {
             pack(out, &values);
         }
         ValueType::Position => {
-            let (lats, lons): (Vec<i64>, Vec<i64>) = c
-                .samples
-                .iter()
+            let (lats, lons): (Vec<i64>, Vec<i64>) = samples
                 .map(|(_, v)| match v {
                     Value::Position { lat_e7, lon_e7 } => (i64::from(*lat_e7), i64::from(*lon_e7)),
                     _ => (0, 0),
@@ -592,7 +637,7 @@ fn encode_raw(out: &mut Vec<u8>, c: &Column) {
             put_series(out, &lons);
         }
         ValueType::Blob => {
-            for (_, v) in &c.samples {
+            for (_, v) in samples {
                 let bytes: &[u8] = if let Value::Blob(b) = v { b } else { &[] };
                 put_u64(out, bytes.len() as u64);
                 out.extend_from_slice(bytes);
