@@ -122,3 +122,43 @@ fn a_map_under_an_ignored_key_is_still_checked() {
         Some(Refusal::NonCanonical)
     );
 }
+
+/// `{1000: x}` with `x` built from `depth - 1` nested containers of the given header byte
+/// (one-element array `0x81`, one-entry map `{0: …}` `0xa1 0x00`, or tag 6 `0xc6`) around 0:
+/// `depth` levels of nesting in all, the outer map included.
+fn nested(depth: usize, open: &[u8]) -> Vec<u8> {
+    let mut b = vec![0xa1, 0x19, 0x03, 0xe8];
+    for _ in 1..depth {
+        b.extend_from_slice(open);
+    }
+    b.push(0x00);
+    b
+}
+
+#[test]
+fn nesting_up_to_the_limit_is_accepted() {
+    for open in [&[0x81][..], &[0xa1, 0x00], &[0xc6]] {
+        assert!(
+            decode(&nested(cbor::MAX_DEPTH, open), 1000, &[]).is_ok(),
+            "{open:02x?}"
+        );
+    }
+}
+
+#[test]
+fn nesting_beyond_the_limit_is_malformed() {
+    for open in [&[0x81][..], &[0xa1, 0x00], &[0xc6]] {
+        assert_eq!(
+            decode(&nested(cbor::MAX_DEPTH + 1, open), 1000, &[]).err(),
+            Some(Refusal::Malformed),
+            "{open:02x?}"
+        );
+    }
+}
+
+#[test]
+fn hostile_nesting_is_refused_without_recursing_through_it() {
+    // 100,000 levels: far past any stack, refused at the limit.
+    let b = nested(100_000, &[0x81]);
+    assert_eq!(decode(&b, b.len(), &[]).err(), Some(Refusal::Malformed));
+}
