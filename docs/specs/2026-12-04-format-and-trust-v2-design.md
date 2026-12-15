@@ -123,6 +123,15 @@ a rule that changes what a device must do (a threshold, `fresh_until`, a hardwar
 floor) can never be silently skipped by old firmware (the fix for A1), while an informational
 field can be added freely.
 
+**Nesting.** A payload nests at most 16 levels deep. Its depth is the largest number of arrays,
+maps and tags held one inside another, on any path down from the payload's own map, which counts,
+through map keys as well as values: `{1000: [[0]]}` is 3 deep. A bignum (tag 2 or 3 over a byte
+string of at most 16 bytes) is an integer, not a level. A verifier refuses a deeper payload as
+malformed, whether the depth is under a known key or an ignored one, so an optional field from
+key 1000 must fit within the bound; the deepest payload this format defines, the trust store, is
+3 deep. The daily anchor (section 3.5) is held to the same bound. The bound keeps decoding
+within a small device's stack.
+
 The unprotected header of every signed object is empty as signed. The one exception is a frame
 or device certificate presented as evidence, which carries its receipts and registration time
 there (section 3.5),
@@ -485,6 +494,7 @@ its current trust and artifacts:
 - wrong hardware id;
 - stale `fresh_until`;
 - over a size cap;
+- a payload nested more than 16 levels deep (section 1.2), refused as malformed;
 - version not newer;
 - non-empty unprotected header, the body's or a signer's (except an evidence statement's
   receipts and time);
