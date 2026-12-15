@@ -4,7 +4,8 @@ use sl_proto::v2::block::Block;
 
 fuzz_target!(|data: &[u8]| {
     if let Ok(b) = Block::decode_bounded(data, 100_000) {
-        // Whatever decodes must re-encode to something that decodes to the same block.
+        // Whatever decodes must re-encode to a block that decodes, with the same record count
+        // (not full equality: a raw NaN sample is not equal to itself).
         let mut again = Vec::new();
         b.encode(&mut again);
         let back = Block::decode_bounded(&again, u32::MAX).expect("re-encoded block decodes");
