@@ -118,19 +118,21 @@ pub(crate) fn check_body(
         rest: h.rest.iter().filter(|(l, _)| listed(l)).cloned().collect(),
         ..Header::default()
     };
-    if *h != only {
-        return Err(Refusal::Malformed);
-    }
+    // `format` before the other labels: another format may list labels this one does not.
     match h
         .rest
         .iter()
         .find(|(l, _)| *l == Label::Int(FORMAT_LABEL))
         .map(|(_, v)| v)
     {
-        Some(Value::Integer(i)) if u64::try_from(*i).ok() == Some(FORMAT) => Ok(()),
-        Some(Value::Integer(_)) => Err(Refusal::UnsupportedFormat),
-        _ => Err(Refusal::Malformed),
+        Some(Value::Integer(i)) if u64::try_from(*i).ok() == Some(FORMAT) => {}
+        Some(Value::Integer(_)) => return Err(Refusal::UnsupportedFormat),
+        _ => return Err(Refusal::Malformed),
     }
+    if *h != only {
+        return Err(Refusal::Malformed);
+    }
+    Ok(())
 }
 
 pub(crate) fn canonical<T: TaggedCborSerializable + Clone>(
