@@ -7,7 +7,7 @@
 # checks out). Prints exactly one line, `attested=true` or `attested=false`, and the reason on
 # stderr. It always exits 0: any doubt is `false`, and CI then runs the full checks.
 #
-# `true` needs both:
+# `true` needs all of:
 # - HEAD is signed (git's SSH signing) by a key in .github/local-ci/allowed_signers *as on BASE*.
 #   Only scripts/local-ci.sh signs with that key, after the checks pass on a clean export of HEAD.
 #   The file is read from BASE, never from the PR, so a PR cannot list its own key.
@@ -41,16 +41,18 @@ status=$(git -c gpg.format=ssh -c gpg.ssh.allowedSignersFile="$signers" \
 
 # The local run used the PR's own check commands, test runner config and dev shell: a PR that
 # changes them is checked here, so a weakened check cannot attest itself.
+# .config is nextest's config directory (whole, so a symlink in its place counts too).
 git diff --quiet "$base" "$head" -- scripts/ci-checks.sh scripts/local-ci.sh scripts/verify-local-ci.sh \
-  .config/nextest.toml flake.nix flake.lock .github/ 2>/dev/null \
+  .config flake.nix flake.lock .github/ 2>/dev/null \
   || no "the PR changes how the checks run"
 
 # Config that cargo, clippy and rustfmt read from the tree changes what the checks do: a .cargo/
 # alias or target runner can stand in for the test run, a clippy.toml or rustfmt.toml loosens
 # lints or formatting. clippy and rustfmt read theirs from crate directories too, so any depth.
-git diff --quiet "$base" "$head" -- ':(glob)**/.cargo/**' ':(glob)**/clippy.toml' \
-  ':(glob)**/.clippy.toml' ':(glob)**/rustfmt.toml' ':(glob)**/.rustfmt.toml' \
-  ':(glob)**/rust-toolchain' ':(glob)**/rust-toolchain.toml' 2>/dev/null \
+# `**/.cargo` is a symlink in .cargo's place, `**/.cargo/**` what is in the directory.
+git diff --quiet "$base" "$head" -- ':(glob)**/.cargo' ':(glob)**/.cargo/**' \
+  ':(glob)**/clippy.toml' ':(glob)**/.clippy.toml' ':(glob)**/rustfmt.toml' \
+  ':(glob)**/.rustfmt.toml' ':(glob)**/rust-toolchain' ':(glob)**/rust-toolchain.toml' 2>/dev/null \
   || no "the PR changes cargo, lint or toolchain config"
 
 echo "local CI: $(git rev-parse --short "$head") passed the checks locally; skipping them here" >&2

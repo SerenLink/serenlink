@@ -13,9 +13,9 @@
 /scripts/ci-checks.sh        @serenlink/owners
 /scripts/local-ci.sh         @serenlink/owners
 /scripts/verify-local-ci.sh  @serenlink/owners
-/.config/nextest.toml        @serenlink/owners
+/.config                     @serenlink/owners
 # Cargo, lint and toolchain config change what the checks do; unanchored, so at any depth.
-.cargo/                      @serenlink/owners
+.cargo                       @serenlink/owners
 clippy.toml                  @serenlink/owners
 .clippy.toml                 @serenlink/owners
 rustfmt.toml                 @serenlink/owners
