@@ -63,10 +63,10 @@ export CARGO_TARGET_DIR=$cache/target
 # Config from outside the export would change what the checks do: cargo reads .cargo/config.toml
 # (aliases, target runners) and clippy and rustfmt their .toml from every directory above the
 # workspace (the export is under $HOME, so ~/.cargo too), cargo also $CARGO_HOME's, and rustfmt
-# falls back to ~/.rustfmt.toml and ~/.config/rustfmt/. So a CARGO_HOME of our own, and none of
-# those files may exist. The walk takes the physical path, as the tools resolve it.
+# falls back to ~/.rustfmt.toml, ~/rustfmt.toml and ~/.config/rustfmt/. So a CARGO_HOME of our
+# own, and none of those files may exist. The walk takes the physical path, as the tools do.
 export CARGO_HOME=$cache/cargo-home
-outside=("$CARGO_HOME/config" "$CARGO_HOME/config.toml" "$HOME/.rustfmt.toml"
+outside=("$CARGO_HOME/config" "$CARGO_HOME/config.toml" "$HOME/.rustfmt.toml" "$HOME/rustfmt.toml"
          "$HOME/.config/rustfmt/rustfmt.toml" "$HOME/.config/rustfmt/.rustfmt.toml")
 d=$(cd "$src" && pwd -P)
 while [ "$d" != / ]; do
