@@ -15,7 +15,12 @@ Written from the spec, not the Rust. Known differences:
 - A zstd payload must be a single zstd frame; SerenLink writes one, a longer stream is refused.
 - Blocks are hashed into the chain but not decoded: record counts, boots and the record cap of
   spec 3.3 are not checked here yet, nor the data facts of "What a verifier reports".
+- An ignored extension value (key 1000 and up) under a tag cbor2 decodes itself (a date, say)
+  may not re-encode to its bytes and is then refused as not deterministic.
+- The Rust side's own size limits on receipts, statements and anchors are not applied.
 - RFC 3161 tokens are listed, not verified.
+- The trust store chain is the one DIR holds: a successor left out is not noticed, so the
+  version used is printed, to be checked against SerenLink's published stores.
 """
 import hashlib
 import sys
@@ -71,6 +76,16 @@ def array(x, what, least, most):
     return x
 
 
+def same(x, value):
+    """Equal and of the same type, so that neither `true` nor `1.0` passes for 1."""
+    return type(x) is type(value) and x == value
+
+
+def labels(m, what):
+    need(isinstance(m, Mapping) and all(type(k) in (int, str) for k in m), f"{what} is not a map of labels")
+    return m
+
+
 def fields(m, what, required, optional=()):
     """A payload map: unsigned keys, the required ones present, others below 1000 refused."""
     need(isinstance(m, Mapping), f"{what} is not a map")
@@ -109,8 +124,8 @@ def head(major, n):
 def deterministic(item):
     """The RFC 8949 §4.2.1 encoding of a decoded item. cbor2's canonical mode sorts map keys
     length-first (RFC 7049), so maps are written in the order read, their keys checked bytewise.
-    Format 2 has no floats, booleans or simple values: they are refused, so that neither
-    `true` nor `1.0` can pass for 1. Maps inside tags decode as cbor2's frozendict, hence Mapping."""
+    Maps inside tags decode as cbor2's frozendict, hence Mapping. Any value is allowed here, as
+    ignored extensions may hold anything; the fields read are type-checked where they are used."""
     if isinstance(item, Mapping):
         keys = [deterministic(k) for k in item]
         need(all(a < b for a, b in zip(keys, keys[1:])), "map keys not in deterministic order")
@@ -119,8 +134,6 @@ def deterministic(item):
         return head(4, len(item)) + b"".join(deterministic(i) for i in item)
     if isinstance(item, cbor2.CBORTag):
         return head(6, item.tag) + deterministic(item.value)
-    need(item is None or type(item) in (int, bytes, str), f"CBOR {type(item).__name__} not allowed")
-    need(type(item) is not int or -U64 <= item < U64, "integer out of range")
     return cbor2.dumps(item, canonical=True)
 
 
@@ -139,12 +152,11 @@ def untag(data, tag):
 
 
 def header(protected, kind, extra_crit=()):
-    h = canonical(protected)
-    need(isinstance(h, Mapping), "protected header is not a map")
-    need(h.get(3) == CONTENT[kind], f"content type is not {kind}")
-    crit = array(h.get(2), "crit", 1, 8)
-    need(len(set(crit)) == len(crit) and set(crit) == {FORMAT, *extra_crit}, "unexpected critical labels")
-    need(h.get(FORMAT) == 2, "format is not 2")
+    h = labels(canonical(protected), "protected header")
+    need(same(h.get(3), CONTENT[kind]), f"content type is not {kind}")
+    crit = array(h.get(2), "crit", 1, U32)
+    need(all(type(c) is int for c in crit) and set(crit) == {FORMAT, *extra_crit}, "unexpected critical labels")
+    need(same(h.get(FORMAT), 2), "format is not 2")
     return h
 
 
@@ -152,17 +164,25 @@ def payload_map(raw, what, required, optional=()):
     return fields(canonical(raw), what, required, optional)
 
 
+ALG_ORDER = {ED25519: 0, SLH_DSA: 1}  # bytewise order of the labels' encodings
+
+
 def open_sign(data, kind, keys, role, threshold):
+    """Spec 1.2: a signer's header is exactly a known alg and a 16-byte kid, whether or not
+    the key is known; signers in strictly ascending (kid, alg) order, so none repeats."""
     protected, unprotected, payload, signatures = untag(data, 98)
     need(unprotected == {}, "unprotected header not empty")
     header(protected, kind)
-    halves = {}
-    for signer in array(signatures, "signatures", 1, 2 * MAX_KEYS):
+    halves, prev = {}, None
+    for signer in array(signatures, "signatures", 1, U32):
         sp, su, sig = array(signer, "signer", 3, 3)
         need(su == {}, "signer's unprotected header not empty")
-        h = canonical(sp)
-        need(isinstance(h, Mapping) and set(h) == {1, 4}, "a signer's header holds other than alg and kid")
+        h = labels(canonical(sp), "signer's header")
+        need(set(h) == {1, 4} and all(type(k) is int for k in h), "a signer's header holds other than alg and kid")
+        need(type(h[1]) is int and h[1] in ALG_ORDER, f"unknown algorithm {h[1]}")
         bstr(h[4], "kid", 16)
+        need(prev is None or prev < (h[4], ALG_ORDER[h[1]]), "signers not in ascending kid, alg order")
+        prev = (h[4], ALG_ORDER[h[1]])
         key = next((k for k in keys if kid(k["ed"], k["slh"]) == h[4]), None)
         if key is None:
             continue
@@ -179,7 +199,7 @@ def open_sign1(data, kind, public):
     protected, unprotected, payload, sig = untag(data, 18)
     need(unprotected == {}, "unprotected header not empty")
     h = header(protected, kind)
-    need(h.get(1) == ED25519 and h.get(4) == kid(public), f"{kind}: wrong key")
+    need(same(h.get(1), ED25519) and h.get(4) == kid(public), f"{kind}: wrong key")
     tbs = cbor2.dumps(["Signature1", protected, b"", payload])
     need(verify(ED25519, public, None, tbs, sig), f"bad {kind} signature")
     return payload
@@ -344,7 +364,8 @@ def check_chain(frame):
 def open_checkpoint_sig(protected, sig, root, log_keys):
     bstr(root, "checkpoint root", 32)
     h = header(protected, "receipt", (TREE_SIZE, CHECKPOINT_MS))
-    need(h.get(VDS) == 1, "not RFC9162_SHA256")
+    need(same(h.get(VDS), 1), "not RFC9162_SHA256")
+    need(type(h.get(1)) is int, "checkpoint algorithm")
     uint(h.get(TREE_SIZE), "checkpoint tree size")
     uint(h.get(CHECKPOINT_MS), "checkpoint time")
     key = next((k for k in log_keys if kid(k["ed"], k["slh"]) == h.get(4)), None)
@@ -357,15 +378,15 @@ def open_checkpoint_sig(protected, sig, root, log_keys):
 def receipts_for(statement, entry, log_keys):
     """Receipts in a transparent statement: exactly both halves of one log key, Ed25519 first, one checkpoint."""
     protected, unprotected, payload, sig = untag(statement, 18)
-    need(isinstance(unprotected, Mapping) and set(unprotected) == {RECEIPTS, REGISTERED_MS}, "statement header incomplete")
+    need(set(labels(unprotected, "statement header")) == {RECEIPTS, REGISTERED_MS}, "statement header incomplete")
     registered = uint(unprotected[REGISTERED_MS], "registration time")
     signed = cbor2.dumps(cbor2.CBORTag(18, [protected, {}, payload, sig]))
     halves, seen = [], set()
     for receipt in array(unprotected[RECEIPTS], "receipts", 2, 2):
         rp, ru, rpayload, rsig = untag(receipt, 18)
         need(rpayload is None, "receipt payload not detached")
-        need(isinstance(ru, Mapping) and set(ru) == {VDP}, "receipt header")
-        need(isinstance(ru[VDP], Mapping) and set(ru[VDP]) == {-1}, "receipt proofs")
+        need(set(labels(ru, "receipt header")) == {VDP}, "receipt header")
+        need(set(labels(ru[VDP], "receipt proofs")) == {-1}, "receipt proofs")
         size, index, path = array(canonical(array(ru[VDP][-1], "inclusion proofs", 1, 1)[0]), "inclusion proof", 3, 3)
         leaf = hashlib.sha256(b"\x00" + cbor2.dumps(entry(signed, registered))).digest()
         root = inclusion_root(leaf, index, size, path)
@@ -456,6 +477,7 @@ def main(d, pin):
         need(ms >= cp[1] and consistent(cp[0], cp[2], size, root, proof_path(a[2], 0)), "anchor not consistent with the evidence")
         anchored = f"checkpoint {size} at {ms} ms; {len(tokens)} RFC 3161 token(s), not verified here"
 
+    print(f"trust store  version {store[1]}")
     print(f"device       {device[2].hex()}  hardware {device[3]}  serial {device[4]}  key: software-held (no attestation)")
     print(f"frame        class {frame[3]}  sequence {frame[4]}..{frame[5]}")
     print(f"registered   {registered} ms  (leaf {index} of {cp[0]}, checkpoint {cp[1]} ms); certificate {cert_ms} ms")

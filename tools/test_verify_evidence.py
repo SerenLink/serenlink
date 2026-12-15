@@ -117,7 +117,7 @@ class Vectors(unittest.TestCase):
         p, u, payload, sig = statement_parts((self.d / "evidence.cose").read_bytes())
         u[ve.REGISTERED_MS] = True
         (self.d / "evidence.cose").write_bytes(statement(p, u, payload, sig))
-        self.refused("bool not allowed")
+        self.refused("registration time")
 
     def test_garbage_store_successor(self):
         (self.d / "trust-store.1.cose").write_bytes(b"\xd8\x62\x84\x40\xa0\x40\x80")
@@ -133,24 +133,75 @@ class Vectors(unittest.TestCase):
                 self.refused()
 
 
+def raises(test, why, f, *args):
+    with test.assertRaises(ve.Refused) as e:
+        f(*args)
+    test.assertIn(why, str(e.exception))
+
+
+def protected(over=None, kind="frame"):
+    h = {1: ve.ED25519, 2: [ve.FORMAT], 3: ve.CONTENT[kind], ve.FORMAT: 2}
+    h.update(over or {})
+    return cbor2.dumps(h, canonical=True)
+
+
 class Cbor(unittest.TestCase):
-    def refuses(self, data):
-        with self.assertRaises(ve.Refused):
-            ve.canonical(data)
-
-    def test_float_and_bool_refused(self):
-        self.refuses(cbor2.dumps({1.5: 1}))
-        self.refuses(cbor2.dumps({1: 2.0}))
-        self.refuses(cbor2.dumps(True))
-
     def test_bytewise_key_order_inside_a_tag(self):
         # -1 (0x20) before 394 (0x19 01 8a) is RFC 7049 length-first order, not RFC 8949's.
-        data = bytes.fromhex("d2") + bytes.fromhex("a2") + b"\x20\x01" + b"\x19\x01\x8a\x02"
-        self.refuses(data)
+        raises(self, "deterministic order", ve.canonical, bytes.fromhex("d2a2200119018a02"))
         self.assertEqual(ve.canonical(bytes.fromhex("d2a219018a022001")).tag, 18)
 
-    def test_bignum_refused(self):
-        self.refuses(cbor2.dumps(1 << 70))
+    def test_extension_values_may_be_anything(self):
+        # Keys from 1000 are ignored, whatever their value (CDDL `extensions`).
+        m = ve.payload_map(cbor2.dumps({1: 1, 1000: True, 1001: 1.5, 1002: None}, canonical=True), "x", (1,))
+        self.assertEqual(m[1], 1)
+
+    def test_bool_and_float_never_pass_for_an_integer(self):
+        raises(self, "unsigned integer", ve.uint, True, "x")
+        raises(self, "unsigned integer", ve.uint, 2.0, "x")
+        raises(self, "key", ve.payload_map, cbor2.dumps({True: 1}), "x", (1,))
+        raises(self, "format is not 2", ve.header, protected({ve.FORMAT: 2.0}), "frame")
+        # Bytewise order puts `true` (0xf5) last; cbor2's canonical mode would put it first.
+        e = cbor2.dumps
+        h = b"\xa4" + e(2) + e([ve.FORMAT]) + e(3) + e(ve.CONTENT["frame"]) + e(ve.FORMAT) + e(2) + e(True) + e(-19)
+        raises(self, "not a map of labels", ve.header, h, "frame")
+        raises(self, "critical labels", ve.header, cbor2.dumps({2: [float(ve.FORMAT)], 3: ve.CONTENT["frame"], ve.FORMAT: 2}, canonical=True), "frame")
+
+    def test_unknown_critical_label(self):
+        raises(self, "critical labels", ve.header, protected({2: [ve.FORMAT, -70000]}), "frame")
+
+
+def signer(kid, alg, extra=None):
+    h = {1: alg, 4: kid}
+    h.update(extra or {})
+    return [cbor2.dumps(h, canonical=True), {}, b"s"]
+
+
+def cose_sign(signers):
+    body = cbor2.dumps({2: [ve.FORMAT], 3: ve.CONTENT["trust-store"], ve.FORMAT: 2})
+    return cbor2.dumps(cbor2.CBORTag(98, [body, {}, b"\xa0", signers]))
+
+
+class Signers(unittest.TestCase):
+    def refuses(self, signers, why):
+        raises(self, why, ve.open_sign, cose_sign(signers), "trust-store", [], ve.ROLE_TRUST, 1)
+
+    def test_unknown_key_still_needs_a_known_algorithm(self):
+        self.refuses([signer(bytes(16), -8)], "unknown algorithm")
+
+    def test_order_and_repeats(self):
+        a, b = bytes(16), bytes([1]) * 16
+        self.refuses([signer(a, ve.SLH_DSA), signer(a, ve.ED25519)], "ascending")
+        self.refuses([signer(b, ve.ED25519), signer(a, ve.ED25519)], "ascending")
+        self.refuses([signer(a, ve.ED25519), signer(a, ve.ED25519)], "ascending")
+
+    def test_header_is_exactly_alg_and_kid(self):
+        self.refuses([signer(bytes(16), ve.ED25519, {3: "x"})], "other than alg and kid")
+        self.refuses([signer(bytes(15), ve.ED25519)], "kid")
+
+    def test_unknown_keys_are_skipped(self):
+        a, b = bytes(16), bytes([1]) * 16
+        self.refuses([signer(a, ve.ED25519), signer(a, ve.SLH_DSA), signer(b, ve.ED25519)], "threshold not met")
 
 
 def frame(blocks, compression=0, first=0, end=0, chain=bytes(32), after=bytes(32)):
@@ -159,8 +210,7 @@ def frame(blocks, compression=0, first=0, end=0, chain=bytes(32), after=bytes(32
 
 class Chain(unittest.TestCase):
     def test_no_blocks(self):
-        with self.assertRaises(ve.Refused):
-            ve.check_chain(frame(b""))
+        raises(self, "empty", ve.check_chain, frame(b""))
 
     def test_zstd_trailing_data(self):
         z = zstandard.ZstdCompressor().compress(b"\x01\x01x")
@@ -169,8 +219,10 @@ class Chain(unittest.TestCase):
 
     def test_count_over_u32(self):
         blocks = bytes([0x80, 0x80, 0x80, 0x80, 0x10, 0x01]) + b"x"  # count 2^32
-        with self.assertRaises(ve.Refused):
-            ve.check_chain(frame(blocks))
+        raises(self, "block framing", ve.check_chain, frame(blocks, end=1 << 32))
+
+    def test_overlong_varint(self):
+        raises(self, "overlong varint", ve.check_chain, frame(b"\x81\x00\x01x", end=1))
 
     def test_one_block(self):
         block = ve.sha(b"serenlink/v2/block\0", b"x")
