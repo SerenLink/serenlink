@@ -12,6 +12,7 @@ pub mod frame;
 pub mod identity;
 pub mod manifest;
 pub mod merkle;
+pub mod receipt;
 pub mod refusal;
 pub mod release;
 pub mod signed;
