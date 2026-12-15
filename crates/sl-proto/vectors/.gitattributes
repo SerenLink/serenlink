@@ -1,0 +1,4 @@
+# Committed vectors are exact bytes: no line-ending conversion, no text diffs.
+* binary
+README.md -binary
+.gitattributes -binary
