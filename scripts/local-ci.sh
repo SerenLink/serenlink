@@ -8,10 +8,10 @@
 #
 # The checks run on a clean export of HEAD's tree, in a dev shell that inherits nothing from this
 # environment, so an edited worktree or a stray env var cannot make a pass. Cargo gets a
-# CARGO_HOME of its own, and the run refuses while a .cargo/config.toml above the export (e.g.
-# ~/.cargo) would apply. HEAD is then re-signed with the local CI key, in place of the usual
-# signing key: same tree, parents, author and message. The index and worktree are left alone. A
-# commit already pushed is refused, since re-signing it would need a force-push.
+# CARGO_HOME of its own, and the run refuses while cargo, clippy or rustfmt config outside the
+# export (e.g. ~/.cargo/config.toml) would apply. HEAD is then re-signed with the local CI key, in
+# place of the usual signing key: same tree, parents, author and message. The index and worktree
+# are left alone. A commit already pushed is refused, since re-signing it would need a force-push.
 #
 # The key is ~/.config/serenlink/local-ci_ed25519; its public half is listed in
 # .github/local-ci/allowed_signers. Use it only through this script: a signature from it tells CI
@@ -60,17 +60,23 @@ GIT_INDEX_FILE=$index git read-tree "$head"
 GIT_INDEX_FILE=$index git --work-tree="$src" checkout-index -a -f
 rm -f "$index"
 export CARGO_TARGET_DIR=$cache/target
-# cargo also reads config from $CARGO_HOME and from .cargo/config.toml in every directory above
-# the workspace (the export is under $HOME, so ~/.cargo too): an alias or a target runner there
-# would change what runs. So a CARGO_HOME of our own, and no such file above the export.
+# Config from outside the export would change what the checks do: cargo reads .cargo/config.toml
+# (aliases, target runners) and clippy and rustfmt their .toml from every directory above the
+# workspace (the export is under $HOME, so ~/.cargo too), cargo also $CARGO_HOME's, and rustfmt
+# falls back to ~/.rustfmt.toml and ~/.config/rustfmt/. So a CARGO_HOME of our own, and none of
+# those files may exist. The walk takes the physical path, as the tools resolve it.
 export CARGO_HOME=$cache/cargo-home
-d=$src
+outside=("$CARGO_HOME/config" "$CARGO_HOME/config.toml" "$HOME/.rustfmt.toml"
+         "$HOME/.config/rustfmt/rustfmt.toml" "$HOME/.config/rustfmt/.rustfmt.toml")
+d=$(cd "$src" && pwd -P)
 while [ "$d" != / ]; do
   d=$(dirname "$d")
-  for f in "$d/.cargo/config" "$d/.cargo/config.toml"; do
-    [ ! -e "$f" ] || { echo "cargo would read $f in the checks; move it aside, then rerun" >&2
-                       exit 1; }
+  for f in .cargo/config .cargo/config.toml clippy.toml .clippy.toml rustfmt.toml .rustfmt.toml; do
+    outside+=("${d%/}/$f")
   done
+done
+for f in "${outside[@]}"; do
+  [ ! -e "$f" ] || { echo "the checks would read $f; move it aside, then rerun" >&2; exit 1; }
 done
 echo "local CI: checking $(git rev-parse --short "$head") in $src"
 nix develop "path:$src" --ignore-environment --keep HOME --keep CARGO_TARGET_DIR --keep CARGO_HOME \
