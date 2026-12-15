@@ -6067,12 +6067,15 @@ git commit -m "sl-proto: no-panic property tests and fuzz targets for every v2 d
 
 **Files:**
 - Create: `tools/verify_evidence.py`
+- Create: `tools/test_verify_evidence.py`
 
 **Interfaces:**
 - Consumes: the committed vectors `crates/sl-proto/vectors/{trust-store.cose, trust-store.pin, identity-cert.cose, device-cert.evidence.cose, evidence.cose, anchor.cbor}` (Task 13). Nothing from the Rust code.
-- Produces: a command that prints the verified frame's facts and exits 0, or names the failed check and exits 1.
+- Produces: a command that prints the trust store version it used and the verified frame's facts and exits 0, or prints `REFUSED: <reason>` and exits 1 on any failure (never a traceback).
 
 It is written from the spec, not from the Rust: COSE Sig_structure (RFC 9052 §4.4), deterministic CBOR (every map and header re-encodes to its bytes), RFC 9162 inclusion and consistency, the frame's chain hashes (decompressing zstd frames), the trust store's pin, roles, thresholds and successors, per-signer headers, the identity's hardware scope, device revocation at registration time, log key windows, and the anchor. Known difference, stated in its docstring: `cryptography`'s Ed25519 verify is not strict, so it may accept a signature Rust refuses, never the reverse; RFC 3161 tokens are listed, not verified.
+
+> **Amended 2026-12-15 (review of #17, owner's decision).** The code below landed first as written and was then hardened; `tools/verify_evidence.py` and `tools/test_verify_evidence.py` in the repository are the reference. The reviews (two Claude reviewers, Copilot CLI) found that the code below accepts what the spec and CDDL refuse, or crashes: a negative leaf index in a receipt's unsigned proof reached the root and made "certificate logged before the frame" always true; `true` and `2.0` passed for integers; maps inside tags (cbor2's `frozendict`) skipped the bytewise key-order check; a frame with no blocks, a block count of 2^32 or more, proof hashes not 32 bytes and data after the zstd frame passed; signer headers could carry more than `alg` and `kid`; unsigned bytes raised uncaught exceptions. The verifier now checks each field's type and range where it reads it (the CDDL's bounds; extension values from key 1000 stay unchecked, as the CDDL says), header labels are integers or text, a signer's header is exactly a known `alg` and a 16-byte `kid` in ascending (`kid`, `alg`) order (spec 1.2), the trust store meets spec 1.5 (1 to 6 keys, thresholds between 1 and the keys holding the role, a log key holds no other role, no shared halves, a key window that does not end before it starts) and the caps of spec 7 (trust store 32 KiB, identity certificate 10 KiB, device certificate 1 KiB, blocks 256 KiB), a zstd payload is one zstd frame, and any exception is a refusal. It prints the trust store version it used, since a successor store left out of DIR cannot be noticed. Its docstring lists the differences that remain. Left to later issues: decoding blocks against the header and the 65,536 record cap of spec 3.3 (#65), the facts spec 3.5 asks a verifier to report (#66), RFC 3161 verification (#67), running the tools tests in CI (#68).
 
 - [ ] **Step 1: Write the verifier**
 
@@ -6430,17 +6433,22 @@ if __name__ == "__main__":
 - [ ] **Step 2: Run it on the committed vectors**
 
 Run: `cc-progress -l pyverify -- uv run -q --with cbor2==6.3.0 --with cryptography==51.0.1 --with slh-dsa==0.2.5 --with zstandard==0.25.0 python -I tools/verify_evidence.py crates/sl-proto/vectors $(cat crates/sl-proto/vectors/trust-store.pin)`
-Expected: four fact lines (device, frame, registered, anchor) then `OK` (the pure-Python SLH-DSA verifications take a few seconds each). If a signature fails, compare one side at a time: the Ed25519 halves first (the `cryptography` library is the reference), then SLH-DSA (`verify_pure` is FIPS 205 pure SLH-DSA with an empty context, which is what the `slh-dsa` crate's `Signer` produces). A mismatch is a finding about the Rust code or the spec: fix the side that disagrees with the RFC, regenerate the vectors (Task 13 Step 3) and re-run both.
+Expected: five fact lines (trust store, device, frame, registered, anchor) then `OK` (the pure-Python SLH-DSA verifications take a few seconds each). If a signature fails, compare one side at a time: the Ed25519 halves first (the `cryptography` library is the reference), then SLH-DSA (`verify_pure` is FIPS 205 pure SLH-DSA with an empty context, which is what the `slh-dsa` crate's `Signer` produces). A mismatch is a finding about the Rust code or the spec: fix the side that disagrees with the RFC, regenerate the vectors (Task 13 Step 3) and re-run both.
 
 - [ ] **Step 3: Show it refuses a changed record**
 
 Run: `d=$(mktemp -d) && cp crates/sl-proto/vectors/* "$d" && python3 -c "import sys;p=sys.argv[1];b=bytearray(open(p,'rb').read());b[-70]^=1;open(p,'wb').write(b)" "$d/evidence.cose" && uv run -q --with cbor2==6.3.0 --with cryptography==51.0.1 --with slh-dsa==0.2.5 --with zstandard==0.25.0 python -I tools/verify_evidence.py "$d" $(cat crates/sl-proto/vectors/trust-store.pin); echo "exit $?"; uv run -q --with cbor2==6.3.0 --with cryptography==51.0.1 --with slh-dsa==0.2.5 --with zstandard==0.25.0 python -I tools/verify_evidence.py crates/sl-proto/vectors 00; echo "exit $?"`
 Expected: a `REFUSED: …` line and `exit 1`, twice (the changed record, then the wrong pin).
 
-- [ ] **Step 4: Commit**
+- [ ] **Step 4: Run the tests**
+
+Run: `uv run -q --with cbor2==6.3.0 --with cryptography==51.0.1 --with slh-dsa==0.2.5 --with zstandard==0.25.0 python -I -m unittest discover -s tools`
+Expected: `OK`. The tests change copies of the vectors in their unsigned parts (receipt proofs, receipt headers, registration time, successor stores) and build unsigned trust stores, signer lists and frames to probe each check above.
+
+- [ ] **Step 5: Commit**
 
 ```bash
-git add tools/verify_evidence.py
+git add tools/verify_evidence.py tools/test_verify_evidence.py
 git commit -m "tools: independent Python verifier for v2 evidence"
 ```
 
