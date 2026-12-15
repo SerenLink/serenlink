@@ -32,6 +32,6 @@ A verifier takes the pin from SerenLink's published root (spec 3.5), never from 
 The anchor's tokens are placeholders, not RFC 3161 tokens: verifiers list tokens and do not
 check them yet (spec 9).
 
-Regenerate only for an intended format change: `SL_REGEN_VECTORS=1 cargo test -p sl-proto --test v2_vectors`.
+Regenerate only for an intended format change: `nix develop -c bash -c 'SL_REGEN_VECTORS=1 cargo test -p sl-proto --test v2_vectors'`.
 Validate against the schema: `crates/sl-proto/cddl/check.sh` (needs the `cddl` tool).
 Check from Python: `tools/verify_evidence.py crates/sl-proto/vectors $(cat crates/sl-proto/vectors/trust-store.pin)`.
