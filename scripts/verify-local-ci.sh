@@ -15,8 +15,8 @@
 #   tested is the tree that merges.
 # - The PR leaves the check commands, the test runner's config, the dev shell and CI alone (else
 #   they would vouch for themselves).
-# - The PR leaves cargo, lint and toolchain config alone (.cargo/, clippy.toml, rustfmt.toml,
-#   rust-toolchain), at any depth.
+# - The PR leaves cargo, lint and toolchain config alone (.cargo, directory or symlink;
+#   clippy.toml, rustfmt.toml, rust-toolchain), at any depth.
 set -uo pipefail
 
 no() { echo "local CI: $1; running the full checks" >&2; echo attested=false; exit 0; }

@@ -121,13 +121,15 @@ class VerifyLocalCi(unittest.TestCase):
     def test_pr_that_links_a_config_directory_in(self):
         # A symlink named .cargo or .config to a tracked directory: cargo and nextest follow it.
         for link, why in (('.cargo', 'changes cargo, lint or toolchain config'),
+                          ('crates/x/.cargo', 'changes cargo, lint or toolchain config'),
                           ('.config', 'changes how the checks run')):
             with self.subTest(link=link):
                 self.setUp()
                 base = self.commit({'a.txt': '1', SIGNERS: self.signers_line(self.ci_key)})
                 self.git('checkout', '-q', '-b', 'pr')
                 self.commit({'cfg/config.toml': 'weakened', 'cfg/nextest.toml': 'weakened'})
-                (self.repo / link).symlink_to('cfg')
+                (self.repo / link).parent.mkdir(parents=True, exist_ok=True)
+                (self.repo / link).symlink_to(self.repo / 'cfg')
                 self.git('add', link)
                 head = self.commit({}, key=self.ci_key)
                 self.git('checkout', '-q', 'main')
@@ -135,7 +137,7 @@ class VerifyLocalCi(unittest.TestCase):
                                  'attested=false')
 
     def test_names_like_config_files_are_not_config(self):
-        for path in ('notclippy.toml', 'clippy.toml.bak', '.cargofoo/config.toml',
+        for path in ('notclippy.toml', 'clippy.toml.bak', '.cargofoo/config.toml', '.configfoo',
                      'crates/x/rustfmt.toml.orig'):
             with self.subTest(path=path):
                 self.setUp()
