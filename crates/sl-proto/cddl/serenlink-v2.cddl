@@ -3,6 +3,10 @@
 ; sections 1.5, 3.3 and 3.5). Encoded as deterministic CBOR (RFC 8949 section 4.2.1).
 ; In every map, keys below 1000 must be understood; keys from 1000 are optional and
 ; ignored when unknown (the `extensions` group).
+; Payloads and the anchor nest at most 16 levels of arrays, maps and tags, the outer
+; map counted, map keys included; a bignum (tag 2 or 3 over at most 16 bytes) is an
+; integer, not a level (spec section 1.2). CDDL cannot state the bound, so extension
+; values (`any`) are held to it by the decoders.
 
 serenlink-v2 = trust-store / release-manifest / identity-cert / device-cert /
                frame / log-entry / inclusion-proof / checkpoint-protected / anchor
