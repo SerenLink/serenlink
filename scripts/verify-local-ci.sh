@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# Did the slow checks already pass locally for exactly what this PR merges?
+#
+#   scripts/verify-local-ci.sh BASE HEAD MERGE
+#
+# BASE is the PR's base commit, HEAD its last commit, MERGE GitHub's merge of the two (what CI
+# checks out). Prints exactly one line, `attested=true` or `attested=false`, and the reason on
+# stderr. It always exits 0: any doubt is `false`, and CI then runs the full checks.
+#
+# `true` needs both:
+# - HEAD is signed (git's SSH signing) by a key in .github/local-ci/allowed_signers *as on BASE*.
+#   Only scripts/local-ci.sh signs with that key, after the checks pass on a clean export of HEAD.
+#   The file is read from BASE, never from the PR, so a PR cannot list its own key.
+# - MERGE has the same tree as HEAD, i.e. the branch is up to date with its base: the tree that was
+#   tested is the tree that merges.
+# - The PR leaves the check commands, the dev shell and CI alone (else they would vouch for
+#   themselves).
+set -uo pipefail
+
+no() { echo "local CI: $1; running the full checks" >&2; echo attested=false; exit 0; }
+
+base=${1:-} head=${2:-} merge=${3:-}
+for rev in "$base" "$head" "$merge"; do
+  [ -n "$rev" ] && git rev-parse -q --verify "$rev^{commit}" >/dev/null \
+    || no "commit '$rev' not found"
+done
+
+[ "$(git rev-parse "$merge^{tree}")" = "$(git rev-parse "$head^{tree}")" ] \
+  || no "the merge differs from the PR's last commit (branch behind its base?)"
+
+signers=$(mktemp) || no "mktemp failed"
+trap 'rm -f "$signers"' EXIT
+git show "$base:.github/local-ci/allowed_signers" >"$signers" 2>/dev/null \
+  || no "no .github/local-ci/allowed_signers on the base"
+
+status=$(git -c gpg.format=ssh -c gpg.ssh.allowedSignersFile="$signers" \
+  log -1 --format='%G?' "$head" 2>/dev/null) || no "git could not check the signature"
+[ "$status" = G ] || no "the PR's last commit has no good signature from a local CI key (status '$status')"
+
+# The local run used the PR's own check commands and dev shell: a PR that changes them is checked
+# here, so a weakened check cannot attest itself.
+git diff --quiet "$base" "$head" -- scripts/ci-checks.sh scripts/local-ci.sh scripts/verify-local-ci.sh \
+  flake.nix flake.lock .github/ 2>/dev/null \
+  || no "the PR changes how the checks run"
+
+echo "local CI: $(git rev-parse --short "$head") passed the checks locally; skipping them here" >&2
+echo attested=true

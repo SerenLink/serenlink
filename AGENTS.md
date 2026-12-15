@@ -20,7 +20,7 @@ IPs, personal names, ops detail, production data, keys. CI's public guard checks
 | `docs/plans/` | implementation plans; each task is one Project issue |
 | `docs/adr/` | decisions on formats, trust and protocol (MADR short form) |
 | `docs/architecture.md` | how the units fit, and how this repo relates to the private server |
-| `scripts/` | `scripts/check-public.sh`, `scripts/check-agent-docs.py`, `scripts/project.py` (the Project from the CLI) |
+| `scripts/` | `scripts/check-public.sh`, `scripts/check-agent-docs.py`, `scripts/project.py` (the Project from the CLI), `scripts/local-ci.sh` (CI's slow checks, run here) |
 
 Coming, as their milestone starts: `sl-server-core` (sans-IO server), `sl-sim` and `sl-hunt`,
 `sl-plugin` (SignalK WASM), `sl-verify`, and the independent Python verifier under tools/.
@@ -34,6 +34,8 @@ nix develop -c cargo fmt --all --check
 nix develop -c cargo clippy --workspace --all-targets -- -D warnings
 nix develop -c cargo test --workspace --features sl-core/zstd
 nix develop -c cargo check --no-default-features -p sl-proto -p sl-core   # must stay no_std
+nix develop -c scripts/ci-checks.sh verifier   # the independent verifier on the vectors
+scripts/local-ci.sh   # before each push: all the slow checks on HEAD, then signs it so CI skips them
 scripts/check-public.sh            # set PUBLIC_GUARD_PATTERNS for the private patterns
 python3 scripts/check-agent-docs.py
 ```
@@ -57,6 +59,8 @@ python3 scripts/check-agent-docs.py
 - Committed test vectors change only with a `format` change and the owner's approval.
 - Commits carry no Claude co-author or session trailers. Commit email is a GitHub noreply address.
 - Outages stay visible: gaps are recorded, never smoothed over.
+- The local CI key signs only through `scripts/local-ci.sh`, unedited: its signature tells CI the
+  checks passed. Never change that script, `scripts/ci-checks.sh` or the key in a task branch.
 
 ## Where knowledge lives
 

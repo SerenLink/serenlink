@@ -36,6 +36,8 @@ the fix looks obvious (a review finding that the plan's code breaks the spec inc
   (template "agent task", Status Inbox) and link it; don't fix it here.
 
 ## 3. Hand over
+- Before every push, `scripts/local-ci.sh`: it runs CI's slow checks on a clean copy of HEAD and
+  signs HEAD, so the PR's `rust` and `verifier` jobs skip them. Red: fix it, commit, run it again.
 - Push and open a PR: title as the issue, body from the PR template, `Closes <issue-url>`.
 - Review: dispatch a Claude code-review agent on the diff (superpowers:requesting-code-review),
   and run Copilot CLI as a second model (`env -u GH_TOKEN copilot -p "Review this diff for bugs: $(git diff origin/main...HEAD)"`:

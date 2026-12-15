@@ -30,39 +30,60 @@ jobs:
           base=${{ github.event.pull_request.base.sha }}
           scripts/check-public.sh $base
 
+  # The slow jobs. On a PR they skip their checks when the PR's last commit carries a signature
+  # from a key in .github/local-ci/allowed_signers *as on the base*, and the merge has the same
+  # tree as that commit: scripts/local-ci.sh ran these same checks (scripts/ci-checks.sh) on that
+  # tree and signed it. The check itself is the base's scripts/verify-local-ci.sh, never the PR's.
+  # Any doubt runs them here. Pushes to main always run them: rebase merges drop the signature,
+  # and main stays checked by GitHub.
   rust:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: cachix/install-nix-action@v32
-      - uses: Swatinem/rust-cache@v2
-      - name: Format
-        run: nix develop -c cargo fmt --all --check
-      - name: Clippy
-        run: nix develop -c cargo clippy --workspace --all-targets -- -D warnings
-      - name: Tests (with zstd)
-        run: nix develop -c cargo test --workspace --features sl-core/zstd
-      - name: no_std
-        run: nix develop -c cargo check --no-default-features -p sl-proto -p sl-core
+        with:
+          fetch-depth: 2   # the merge commit and both its parents
+      - name: Already checked locally?
+        id: attest
+        run: |
+          r=attested=false base=${{ github.event.pull_request.base.sha }}
+          if [ "${{ github.event_name }}" = pull_request ] &&
+             git show "$base:scripts/verify-local-ci.sh" > "$RUNNER_TEMP/verify-local-ci.sh"; then
+            r=$(bash "$RUNNER_TEMP/verify-local-ci.sh" "$base" \
+                  ${{ github.event.pull_request.head.sha }} "$GITHUB_SHA") || r=attested=false
+          fi
+          echo "$r" >> "$GITHUB_OUTPUT"
+      - if: steps.attest.outputs.attested != 'true'
+        uses: cachix/install-nix-action@v32
+      - if: steps.attest.outputs.attested != 'true'
+        uses: Swatinem/rust-cache@v2
+      - name: Format, clippy, tests (with zstd), no_std
+        if: steps.attest.outputs.attested != 'true'
+        run: nix develop -c scripts/ci-checks.sh rust
 
   # The independent verifier (tools/) on the committed vectors, and its tests: a vector or
-  # format change that breaks it fails here. Pins as in the docstrings of
-  # tools/verify_evidence.py and tools/test_verify_evidence.py: change all three together.
+  # format change that breaks it fails here. Pins in scripts/ci-checks.sh.
   verifier:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v10.4.2
         with:
-          version: "0.13.4"
-          python-version: "3.12"
-          enable-cache: false
-      - name: Verify the committed vectors, then run the verifier's tests
+          fetch-depth: 2
+      - name: Already checked locally?
+        id: attest
         run: |
-          deps=(--with cbor2==6.3.0 --with cryptography==51.0.1 --with slh-dsa==0.2.5 --with zstandard==0.25.0)
-          v=crates/sl-proto/vectors
-          uv run -q "${deps[@]}" python -I tools/verify_evidence.py "$v" "$(cat "$v/trust-store.pin")"
-          uv run -q "${deps[@]}" python -I -m unittest discover -s tools
+          r=attested=false base=${{ github.event.pull_request.base.sha }}
+          if [ "${{ github.event_name }}" = pull_request ] &&
+             git show "$base:scripts/verify-local-ci.sh" > "$RUNNER_TEMP/verify-local-ci.sh"; then
+            r=$(bash "$RUNNER_TEMP/verify-local-ci.sh" "$base" \
+                  ${{ github.event.pull_request.head.sha }} "$GITHUB_SHA") || r=attested=false
+          fi
+          echo "$r" >> "$GITHUB_OUTPUT"
+      # The dev shell's uv and Python, as scripts/local-ci.sh uses them.
+      - if: steps.attest.outputs.attested != 'true'
+        uses: cachix/install-nix-action@v32
+      - name: Verify the committed vectors, then run the verifier's tests
+        if: steps.attest.outputs.attested != 'true'
+        run: nix develop -c scripts/ci-checks.sh verifier
 
   agent-docs:
     runs-on: ubuntu-latest

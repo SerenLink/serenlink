@@ -10,6 +10,9 @@
 /.github/                    @serenlink/owners
 /.claude/                    @serenlink/owners
 /scripts/check-public.sh     @serenlink/owners
+/scripts/ci-checks.sh        @serenlink/owners
+/scripts/local-ci.sh         @serenlink/owners
+/scripts/verify-local-ci.sh  @serenlink/owners
 /AGENTS.md                   @serenlink/owners
 /CLAUDE.md                   @serenlink/owners
 /flake.nix                   @serenlink/owners
