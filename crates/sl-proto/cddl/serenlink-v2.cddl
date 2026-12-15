@@ -1,0 +1,130 @@
+; SerenLink format v2: the payloads of signed objects and the transparency log's
+; structures (spec docs/specs/2026-12-04-format-and-trust-v2-design.md
+; sections 1.5, 3.3 and 3.5). Encoded as deterministic CBOR (RFC 8949 section 4.2.1).
+; In every map, keys below 1000 must be understood; keys from 1000 are optional and
+; ignored when unknown (the `extensions` group).
+
+serenlink-v2 = trust-store / release-manifest / identity-cert / device-cert /
+               frame / log-entry / inclusion-proof / checkpoint-protected / anchor
+
+extensions = ( * (uint .ge 1000) => any )
+
+trust-store = {
+  1 => uint,                        ; version, strictly increasing
+  2 => uint,                        ; fresh_until, UTC ms
+  3 => [1*6 release-key],           ; release keys and log keys
+  4 => thresholds,
+  5 => uint,                        ; min_identity_serial
+  6 => [0*64 uint],                 ; revoked identity certificate serials
+  7 => uint,                        ; min_full_version
+  ? 8 => bstr .size (1..2048),      ; appliance TLS root, DER
+  9 => [0*256 device-revocation],
+  extensions
+}
+
+; Device certificates have their own serial space. Frames registered before
+; from-ms keep their standing.
+device-revocation = [serial: uint, from-ms: uint]
+
+release-key = {
+  1 => bstr .size 32,               ; Ed25519 public key
+  2 => bstr .size 32,               ; SLH-DSA-SHA2-128s public key
+  3 => roles,
+  ? 4 => uint,                      ; valid from, UTC ms (log keys)
+  ? 5 => uint,                      ; valid until, UTC ms (log keys)
+  extensions
+}
+
+; Bits: 1 trust, 2 firmware, 4 tables, 8 config, 16 identity; 32 is the log key, alone.
+roles = 1..31 / 32
+
+thresholds = {
+  1 => threshold,                   ; trust
+  2 => threshold,                   ; firmware
+  3 => threshold,                   ; tables
+  4 => threshold,                   ; config
+  5 => threshold,                   ; identity
+  extensions
+}
+threshold = 1..6
+
+hardware-id = tstr .size (1..64)
+
+release-manifest = {
+  1 => 1..4,                        ; kind: configuration, tables, firmware, trust
+  2 => uint,                        ; version
+  3 => hardware-id,
+  4 => uint,                        ; body size
+  5 => bstr .size 32,               ; SHA-256 of the body
+  6 => [0*16 uint],                 ; protocol versions the firmware speaks
+  ? 7 => uint,                      ; fresh_until, UTC ms
+  extensions
+}
+
+identity-cert = {
+  1 => bstr .size 32,               ; identity public key, Ed25519
+  2 => [1*8 tstr .size (1..253)],   ; hostnames
+  3 => uint,                        ; serial
+  4 => [0*16 hardware-id],          ; scope; empty means any
+  extensions
+}
+
+device-cert = {
+  1 => bstr .size 32,               ; device public key, Ed25519
+  2 => bstr .size 16,               ; device id
+  3 => hardware-id,
+  4 => uint,                        ; serial
+  extensions
+}
+
+frame = {
+  1 => bstr .size 16,               ; device id
+  2 => bstr .size 16,               ; epoch
+  3 => 0..2,                        ; class
+  4 => uint,                        ; first sequence number
+  5 => uint,                        ; end sequence number
+  6 => bstr .size 32,               ; chain hash before the first block
+  7 => bstr .size 32,               ; chain hash after the last block
+  8 => 0..1,                        ; compression: none, zstd
+  9 => [0*16 uint],                 ; boot ids covered
+  10 => bstr,                       ; blocks: (varint count, varint length, block)*
+  extensions
+}
+
+; SHA-256 of the object exactly as signed, and the UTC ms the gateway committed it.
+log-entry = genesis-entry / frame-entry / device-cert-entry
+genesis-entry = [0, object-hash: bstr .size 32, registered-ms: uint]
+frame-entry = [1, object-hash: bstr .size 32, registered-ms: uint,
+               device-id: bstr .size 16, epoch: bstr .size 16, class: 0..2,
+               first-seq: uint, end-seq: uint]
+device-cert-entry = [2, object-hash: bstr .size 32, registered-ms: uint,
+                     device-id: bstr .size 16, serial: uint]
+
+inclusion-proof = [                 ; RFC 9942 section 5.2
+  tree-size: uint,
+  leaf-index: uint,
+  inclusion-path: [1*64 bstr .size 32],
+]
+
+; A checkpoint's protected header (RFC 9942 section 5.2.1, plus SerenLink's labels).
+; Labels in the order coset writes them, which is deterministic CBOR order.
+checkpoint-protected = {
+  1 => -19 / -65537,                ; alg: Ed25519, SLH-DSA-SHA2-128s
+  2 => [-65538, -65539, -65540],    ; crit: format, tree size, checkpoint time
+  3 => "application/x.serenlink.receipt+cbor",
+  4 => bstr .size 16,               ; kid
+  395 => 1,                         ; vds: RFC9162_SHA256
+  -65538 => 2,                      ; format
+  -65539 => uint,                   ; tree size
+  -65540 => uint,                   ; checkpoint time, UTC ms
+}
+
+; The daily anchor (spec 3.5): the checkpoint signed by both halves of one log key,
+; a consistency proof from an evidence checkpoint to it, and RFC 3161 tokens over
+; SHA-256 of [tree-size, checkpoint-ms, root].
+anchor = {
+  1 => [2*2 bstr],                  ; COSE_Sign1 checkpoints, root attached: Ed25519, then SLH-DSA
+  2 => [0*64 bstr .size 32],        ; consistency path
+  3 => [2*4 bstr],                  ; RFC 3161 time-stamp tokens, DER: two authorities at least
+  extensions
+}
