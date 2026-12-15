@@ -89,11 +89,28 @@ Body-level protected header:
 | `crit` (2) | the labels a verifier must understand |
 | private-use label | `format`: the object's format version, starting at 2 |
 
+A COSE_Sign1 body (device certificate, frame, receipt) also carries its one signer's `alg` (1)
+and `kid` (4), and a receipt's checkpoint carries `vds` (395), its tree size and its time
+(section 3.5). A body's protected header holds these labels and no other, for every kind: a
+verifier refuses any other label, critical or not. `crit` names each label once, in
+deterministic order (the labels' encodings strictly ascending, bytewise); a verifier refuses a
+`crit` that repeats a label or is in another order.
+
 Per-signer protected header: `alg` (1) and `kid` (4). `kid` is the first 16 bytes of SHA-256
 over the key's public bytes; for a release key it is computed over the pair (Ed25519 public key,
 then SLH-DSA public key), so both halves of one release key carry the same `kid` and `alg`
 tells them apart. A signer's header carries nothing else: no `crit`, and its unprotected header is
-empty.
+empty. A verifier checks this of every signer of a COSE_Sign, one whose key it does not know
+included: its header holds exactly a known `alg` and a 16-byte `kid`, or the object is refused.
+Only then is a signer whose key the verifier does not know ignored.
+
+**One encoding.** Every protected header, the body's and each signer's, is deterministic CBOR as
+received (section 1.1): its labels in the bytewise order of their encodings, labels the
+verifier's COSE library does not model included. A COSE_Sign's signatures are in strictly
+ascending order by `kid` (bytewise), then by `alg` in the bytewise order of its CBOR label
+(Ed25519, `-19`, before SLH-DSA, `-65_537`), so no signature appears twice; a verifier refuses any
+other order. Nobody can reorder a header or reorder or repeat a signature without the object
+being refused.
 
 **Must understand.** A verifier refuses a body whose protected header lists in `crit` any
 label it does not understand (RFC 9052 §3.1, `SEC/D49_RFC-9052-COSE-Structures.md §11`); the critical labels are
