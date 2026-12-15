@@ -146,10 +146,15 @@ fn vectors() -> Vec<(&'static str, Vec<u8>)> {
     };
     let frame_receipts = receipts_for(2);
     let cert_receipts = receipts_for(1);
-    // The daily anchor: one more entry, the anchored checkpoint and a consistency proof.
+    // The daily anchor: the device's next frame, the anchored checkpoint and a consistency
+    // proof. Not a second genesis entry: spec 3.5 puts genesis at index 0 only.
     // The tokens are placeholders, not real RFC 3161 tokens; spec 3.5 asks for two.
     let mut later = tree.clone();
-    later.push(&LogEntry::genesis(T0 + 70_000).to_bytes());
+    let next = signed_frame(&w, 109, 1);
+    let next_header = sl_proto::v2::frame::open(&next, &cert.public_key)
+        .unwrap()
+        .header;
+    later.push(&LogEntry::for_frame(&next, &next_header, T0 + 70_000).to_bytes());
     let daily = Checkpoint {
         tree_size: 4,
         checkpoint_ms: T0 + 86_400_000,
