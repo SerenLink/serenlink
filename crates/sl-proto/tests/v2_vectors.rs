@@ -146,8 +146,8 @@ fn vectors() -> Vec<(&'static str, Vec<u8>)> {
     };
     let frame_receipts = receipts_for(2);
     let cert_receipts = receipts_for(1);
-    // The daily anchor: the device's next frame, the anchored checkpoint and a consistency
-    // proof. Not a second genesis entry: spec 3.5 puts genesis at index 0 only.
+    // The daily anchor: a later frame of the same device, the anchored checkpoint and a
+    // consistency proof. Not a second genesis entry: spec 3.5 puts genesis at index 0 only.
     // The tokens are placeholders, not real RFC 3161 tokens; spec 3.5 asks for two.
     let mut later = tree.clone();
     let next = signed_frame(&w, 109, 1);
