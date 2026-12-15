@@ -11,10 +11,13 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 rust() {
-  echo "[1/4] fmt";     cargo fmt --all --check
-  echo "[2/4] clippy";  cargo clippy --workspace --all-targets -- -D warnings
-  echo "[3/4] test";    cargo test --workspace --features sl-core/zstd
-  echo "[4/4] no_std";  cargo check --no-default-features -p sl-proto -p sl-core
+  echo "[1/5] fmt";       cargo fmt --all --check
+  echo "[2/5] clippy";    cargo clippy --workspace --all-targets -- -D warnings
+  # nextest runs every test as its own process, all binaries at once, so the slow SLH-DSA
+  # signing tests spread over the cores instead of queueing by binary. Profile in .config/.
+  echo "[3/5] test";      cargo nextest run --workspace --features sl-core/zstd --profile ci
+  echo "[4/5] doctests";  cargo test --doc --workspace --features sl-core/zstd   # nextest skips them
+  echo "[5/5] no_std";    cargo check --no-default-features -p sl-proto -p sl-core
 }
 
 verifier() {
