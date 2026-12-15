@@ -104,7 +104,7 @@ fn block() -> Vec<u8> {
         b.push_sample(7, None, t, Value::Blob(vec![i as u8; 3]));
     }
     let mut out = Vec::new();
-    b.encode(&mut out);
+    b.encode(&mut out).unwrap();
     out
 }
 

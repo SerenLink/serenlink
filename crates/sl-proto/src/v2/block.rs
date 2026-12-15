@@ -4,7 +4,8 @@
 //! packed. A float column whose signal declares a decimal resolution (`scale`) is written as
 //! integers in units of 10^scale; if any value is not finite or out of range the column is
 //! written raw (XOR with the previous value, as v1). Varints must be in their shortest form,
-//! so a block has exactly one encoding. Defines carry `scale` and `heartbeat_ms` (spec 3.2); anchors
+//! so a block has exactly one encoding. A blob holds at most [`MAX_BLOB`] bytes; the encoder
+//! and the decoder both refuse a longer one. Defines carry `scale` and `heartbeat_ms` (spec 3.2); anchors
 //! carry validity and leap flags. Section 5 holds logbook entries (ADR 0015): service, crew,
 //! laid-up periods, incidents and notes, signed and receipted like instrument data.
 use alloc::string::String;
@@ -24,6 +25,8 @@ pub const DEFAULT_HEARTBEAT_MS: u32 = 60_000;
 pub const MAX_SCALE: i8 = 18;
 pub const MAX_ENTRY_TEXT: usize = 1024;
 pub const MAX_ATTACHMENTS: usize = 8;
+/// The longest blob value, in bytes: 16 KiB, the size of an artifact chunk (`MAX_CHUNK`).
+pub const MAX_BLOB: usize = 16 * 1024;
 /// Scaled integers stay within this, where an f64 is still exact.
 const MAX_SCALED: f64 = 9.0e15;
 const NO_SCALE: u8 = 0x80;
@@ -270,7 +273,19 @@ impl Block {
         }
     }
 
-    pub fn encode(&self, out: &mut Vec<u8>) {
+    /// Append the block to `out`. A blob longer than [`MAX_BLOB`] is refused with
+    /// `BadLength`, the error the decoder gives for it, and `out` is left as it was.
+    pub fn encode(&self, out: &mut Vec<u8>) -> Result<(), DecodeError> {
+        let blob_over_cap = self
+            .columns
+            .iter()
+            .filter(|c| c.value_type == ValueType::Blob)
+            .flat_map(|c| &c.samples)
+            .any(|(_, v)| matches!(v, Value::Blob(b) if b.len() > MAX_BLOB));
+        if blob_over_cap {
+            return Err(DecodeError::BadLength);
+        }
+
         out.push(BLOCK_VERSION);
         put_u64(out, u64::from(self.boot_id));
         put_u64(out, u64::from(self.table_version));
@@ -346,6 +361,7 @@ impl Block {
                 None => encode_raw(out, c),
             }
         }
+        Ok(())
     }
 
     pub fn decode_bounded(buf: &[u8], max_records: u32) -> Result<Block, DecodeError> {
@@ -635,6 +651,9 @@ fn decode_raw(
         ValueType::Blob => {
             for _ in 0..n {
                 let len = r.count()?;
+                if len > MAX_BLOB {
+                    return Err(DecodeError::BadLength);
+                }
                 values.push(Value::Blob(r.bytes(len)?.to_vec()));
             }
         }

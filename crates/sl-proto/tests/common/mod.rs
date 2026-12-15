@@ -85,7 +85,7 @@ pub fn sealed_blocks(n: u64, first_seq: u64) -> Vec<SealedBlock> {
                 );
             }
             let mut encoded = Vec::new();
-            b.encode(&mut encoded);
+            b.encode(&mut encoded).unwrap();
             let sealed = SealedBlock {
                 first_seq: seq,
                 count: b.record_count(),
