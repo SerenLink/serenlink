@@ -105,6 +105,19 @@ class VerifyLocalCi(unittest.TestCase):
                 self.assertEqual(self.verify(*self.pr(self.ci_key, head_files=files),
                                              why='changes how the checks run'), 'attested=false')
 
+    def test_pr_that_changes_cargo_lint_or_toolchain_config(self):
+        # cargo reads .cargo/ (aliases, runners); clippy and rustfmt read their config from the
+        # crate's directory and its parents, so any depth counts.
+        for path in ('.cargo/config.toml', '.cargo/config', 'clippy.toml', '.clippy.toml',
+                     'crates/x/clippy.toml', 'rustfmt.toml', 'crates/x/.rustfmt.toml',
+                     'rust-toolchain', 'rust-toolchain.toml'):
+            with self.subTest(path=path):
+                self.setUp()
+                files = {'b.txt': '2', path: 'weakened'}
+                self.assertEqual(self.verify(*self.pr(self.ci_key, head_files=files),
+                                             why='changes cargo, lint or toolchain config'),
+                                 'attested=false')
+
     def test_unknown_revisions(self):
         base, head, merge = self.pr(self.ci_key)
         self.assertEqual(self.verify(base, head, '0' * 40, why='not found'), 'attested=false')

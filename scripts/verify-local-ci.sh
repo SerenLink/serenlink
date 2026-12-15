@@ -15,6 +15,8 @@
 #   tested is the tree that merges.
 # - The PR leaves the check commands, the test runner's config, the dev shell and CI alone (else
 #   they would vouch for themselves).
+# - The PR leaves cargo, lint and toolchain config alone (.cargo/, clippy.toml, rustfmt.toml,
+#   rust-toolchain), at any depth.
 set -uo pipefail
 
 no() { echo "local CI: $1; running the full checks" >&2; echo attested=false; exit 0; }
@@ -42,6 +44,14 @@ status=$(git -c gpg.format=ssh -c gpg.ssh.allowedSignersFile="$signers" \
 git diff --quiet "$base" "$head" -- scripts/ci-checks.sh scripts/local-ci.sh scripts/verify-local-ci.sh \
   .config/nextest.toml flake.nix flake.lock .github/ 2>/dev/null \
   || no "the PR changes how the checks run"
+
+# Config that cargo, clippy and rustfmt read from the tree changes what the checks do: a .cargo/
+# alias or target runner can stand in for the test run, a clippy.toml or rustfmt.toml loosens
+# lints or formatting. clippy and rustfmt read theirs from crate directories too, so any depth.
+git diff --quiet "$base" "$head" -- ':(glob)**/.cargo/**' ':(glob)**/clippy.toml' \
+  ':(glob)**/.clippy.toml' ':(glob)**/rustfmt.toml' ':(glob)**/.rustfmt.toml' \
+  ':(glob)**/rust-toolchain' ':(glob)**/rust-toolchain.toml' 2>/dev/null \
+  || no "the PR changes cargo, lint or toolchain config"
 
 echo "local CI: $(git rev-parse --short "$head") passed the checks locally; skipping them here" >&2
 echo attested=true
