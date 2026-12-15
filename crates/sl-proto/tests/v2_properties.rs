@@ -87,7 +87,7 @@ proptest! {
             b.push_sample(3, None, t * 1000, Value::Blob(vec![t as u8; 2]));
         }
         let mut buf = Vec::new();
-        b.encode(&mut buf);
+        b.encode(&mut buf).unwrap();
         let at = i.index(buf.len());
         buf[at] ^= x;
         let _ = Block::decode_bounded(&buf, 10_000);
@@ -104,7 +104,7 @@ proptest! {
             b.push_sample(3, None, *t, Value::Enum(*e));
         }
         let mut buf = Vec::new();
-        b.encode(&mut buf);
+        b.encode(&mut buf).unwrap();
         prop_assert_eq!(Block::decode_bounded(&buf, u32::MAX).unwrap(), b);
     }
 
@@ -118,7 +118,7 @@ proptest! {
             b.push_sample(1, Some(scale), i as u64, Value::F64(*v));
         }
         let mut buf = Vec::new();
-        b.encode(&mut buf);
+        b.encode(&mut buf).unwrap();
         let back = Block::decode_bounded(&buf, u32::MAX).unwrap();
         let half = 10f64.powi(i32::from(scale)) / 2.0;
         for ((_, got), want) in back.columns[0].samples.iter().zip(&values) {

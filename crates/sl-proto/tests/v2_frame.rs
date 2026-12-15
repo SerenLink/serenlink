@@ -32,7 +32,7 @@ fn blocks(n: u64, first_seq: u64) -> Vec<SealedBlock> {
                 );
             }
             let mut encoded = Vec::new();
-            b.encode(&mut encoded);
+            b.encode(&mut encoded).unwrap();
             let sealed = SealedBlock {
                 first_seq: *seq,
                 count: b.record_count(),
@@ -252,7 +252,7 @@ fn the_summary_maps_samples_to_utc_by_the_anchors() {
         b.push_sample(1, None, t, Value::I64(1));
     }
     let mut encoded = Vec::new();
-    b.encode(&mut encoded);
+    b.encode(&mut encoded).unwrap();
     let sealed = vec![SealedBlock {
         first_seq: 100,
         count: b.record_count(),
@@ -314,7 +314,7 @@ fn equal_samples(n: u64, first_seq: u64) -> SealedBlock {
         b.push_sample(1, Some(-2), 0, Value::F64(1.0));
     }
     let mut encoded = Vec::new();
-    b.encode(&mut encoded);
+    b.encode(&mut encoded).unwrap();
     SealedBlock {
         first_seq,
         count: b.record_count(),
@@ -390,7 +390,7 @@ fn a_sample_whose_utc_would_fall_outside_u64_counts_as_unanchored() {
         b.push_sample(1, None, t, Value::I64(1));
     }
     let mut encoded = Vec::new();
-    b.encode(&mut encoded);
+    b.encode(&mut encoded).unwrap();
     let sealed = vec![SealedBlock {
         first_seq: 100,
         count: b.record_count(),

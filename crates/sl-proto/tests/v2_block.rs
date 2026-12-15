@@ -1,11 +1,11 @@
 use sl_proto::error::DecodeError;
 use sl_proto::record::{AnchorSource, Gap, GapReason, Kind};
-use sl_proto::v2::block::{Block, Define, Entry, EntryKind, Leap, TimeAnchor};
+use sl_proto::v2::block::{Block, Define, Entry, EntryKind, Leap, MAX_BLOB, TimeAnchor};
 use sl_proto::value::{Value, ValueType};
 
 fn encoded(b: &Block) -> Vec<u8> {
     let mut out = Vec::new();
-    b.encode(&mut out);
+    b.encode(&mut out).unwrap();
     out
 }
 
@@ -349,4 +349,44 @@ fn a_scaled_column_written_raw_decodes_without_a_scale() {
     let back = round_trip(&b);
     assert_eq!(back.columns[0].scale, None);
     assert_eq!(back.columns[0].samples, b.columns[0].samples);
+}
+
+/// A block of one blob column holding one blob of `len` bytes.
+fn one_blob(len: usize) -> Block {
+    let mut b = Block::new(1, 1, 0);
+    b.push_sample(1, None, 0, Value::Blob(vec![0xab; len]));
+    b
+}
+
+#[test]
+fn a_blob_at_the_cap_round_trips() {
+    assert_eq!(MAX_BLOB, 16 * 1024);
+    let b = one_blob(MAX_BLOB);
+    assert_eq!(round_trip(&b), b);
+}
+
+#[test]
+fn encode_refuses_a_blob_over_the_cap_and_writes_nothing() {
+    let mut out = vec![7];
+    assert_eq!(
+        one_blob(MAX_BLOB + 1).encode(&mut out),
+        Err(DecodeError::BadLength)
+    );
+    assert_eq!(out, [7]);
+}
+
+#[test]
+fn decode_refuses_a_blob_over_the_cap() {
+    // The blob is the block's last field: its length as a varint (16,384 takes 3 bytes), then
+    // its bytes. Lengthen it by one.
+    let mut buf = encoded(&one_blob(MAX_BLOB));
+    let len_at = buf.len() - MAX_BLOB - 3;
+    assert_eq!(buf[len_at..len_at + 3], [0x80, 0x80, 0x01]);
+    buf.truncate(len_at);
+    buf.extend_from_slice(&[0x81, 0x80, 0x01]);
+    buf.extend_from_slice(&[0xab; MAX_BLOB + 1]);
+    assert_eq!(
+        Block::decode_bounded(&buf, u32::MAX),
+        Err(DecodeError::BadLength)
+    );
 }
