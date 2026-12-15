@@ -13,7 +13,7 @@ use alloc::vec::Vec;
 use coset::cbor::value::Value;
 use sha2::{Digest, Sha256};
 
-use super::block::{BLOCK_VERSION, Block, Entry, get_varint};
+use super::block::{Block, Entry, boot_id, get_varint};
 use super::cbor::{self, bytes, map, uint};
 use super::device_cert::DeviceCert;
 use super::identity::IdentityCert;
@@ -135,7 +135,8 @@ pub fn seal(
         return Err(Refusal::TooLarge);
     }
     for b in blocks {
-        if !header.boot_ids.contains(&boot_of(&b.encoded)?) {
+        let boot = boot_id(&b.encoded).map_err(|_| Refusal::Malformed)?;
+        if !header.boot_ids.contains(&boot) {
             return Err(Refusal::Malformed);
         }
     }
@@ -169,16 +170,6 @@ pub fn seal(
 
 fn varint(buf: &[u8], pos: &mut usize) -> Result<u64, Refusal> {
     get_varint(buf, pos).map_err(|_| Refusal::Malformed)
-}
-
-/// The boot a block belongs to, read from its first two fields (version, boot id) as
-/// `Block::decode_bounded` reads them, without decoding the rest of the block.
-fn boot_of(encoded: &[u8]) -> Result<u32, Refusal> {
-    if encoded.first() != Some(&BLOCK_VERSION) {
-        return Err(Refusal::Malformed);
-    }
-    let mut pos = 1;
-    u32::try_from(varint(encoded, &mut pos)?).map_err(|_| Refusal::Malformed)
 }
 
 /// Map `mono` to UTC by the latest valid anchor of `boot` at or before it, else the earliest.
