@@ -2793,14 +2793,16 @@ git commit -m "sl-proto: bit packing and zigzag for block codec v2"
 
 **Interfaces:**
 - Consumes: `bitpack`, `crate::varint::{put_u64, get_u64}` (wrapped: the v2 reader refuses an overlong varint), `crate::record::{AnchorSource, Gap, GapReason, Kind}`, `crate::value::{Value, ValueType}`, `crate::error::DecodeError`, `crate::block::MAX_BLOCK_BYTES`.
-- Produces: `block::{BLOCK_VERSION (= 2), DEFAULT_HEARTBEAT_MS (= 60_000), MAX_SCALE (= 18), MAX_ENTRY_TEXT (= 1024), MAX_ATTACHMENTS (= 8), Define, Leap, TimeAnchor, EntryKind, Entry, Column, Block}`:
+- Produces: `block::{BLOCK_VERSION (= 2), DEFAULT_HEARTBEAT_MS (= 60_000), MAX_SCALE (= 18), MAX_ENTRY_TEXT (= 1024), MAX_ATTACHMENTS (= 8), MAX_BLOB (= 16 * 1024), Define, Leap, TimeAnchor, EntryKind, Entry, Column, Block}`:
   - `EntryKind { Note = 1, Service = 2, Crew = 3, LaidUpStart = 4, LaidUpEnd = 5, Incident = 6 }`
   - `Entry { mono_ms: u64, utc_ms: u64, kind: EntryKind, text: String, attachments: Vec<[u8; 32]> }`
   - `Define { local_id: u32, stable_key: u64, path: String, source: u64, value_type: ValueType, unit: String, kind: Kind, scale: Option<i8>, heartbeat_ms: u32 }`
   - `TimeAnchor { mono_ms: u64, utc_ms: u64, source: AnchorSource, quality: u8, valid: bool, leap: Leap }`
   - `Column { local_id: u32, value_type: ValueType, scale: Option<i8>, samples: Vec<(u64, Value)> }`
-  - `Block { boot_id: u32, table_version: u32, base_mono_ms: u64, defines, anchors, gaps: Vec<Gap>, entries: Vec<Entry>, columns }` with `new(u32, u32, u64)`, `record_count(&self) -> u32`, `push_sample(&mut self, u32, Option<i8>, u64, Value)`, `encode(&self, &mut Vec<u8>)`, `decode_bounded(&[u8], u32) -> Result<Block, DecodeError>`; crate-internal `get_varint(&[u8], &mut usize) -> Result<u64, DecodeError>` (shortest form only) for Task 10.
+  - `Block { boot_id: u32, table_version: u32, base_mono_ms: u64, defines, anchors, gaps: Vec<Gap>, entries: Vec<Entry>, columns }` with `new(u32, u32, u64)`, `record_count(&self) -> u32`, `push_sample(&mut self, u32, Option<i8>, u64, Value)`, `encode(&self, &mut Vec<u8>) -> Result<(), DecodeError>`, `decode_bounded(&[u8], u32) -> Result<Block, DecodeError>`; crate-internal `get_varint(&[u8], &mut usize) -> Result<u64, DecodeError>` (shortest form only) for Task 10.
 - Every integer sequence (sample times as offsets from `base_mono_ms`, integers, scaled floats, latitudes, longitudes) is a **series**: the first value as a zigzag varint, then the deltas between neighbours, zigzagged and bit packed; an empty sequence writes nothing. Writing the first value apart keeps a position far from zero from widening every delta.
+
+> **Amended 2026-12-15 (#49, owner's decision).** A blob value is at most `MAX_BLOB`, 16 KiB like `MAX_CHUNK` (spec 3.1). `decode_bounded` refuses a longer one with `BadLength`; `encode` now returns `Result<(), DecodeError>` and refuses it with the same error before writing anything, so `out` is left as it was. Its callers in this plan (Tasks 9, 10, 13 and 14, the fuzz target included) unwrap the result. The code below includes it; the tests are `a_blob_at_the_cap_round_trips`, `encode_refuses_a_blob_over_the_cap_and_writes_nothing` and `decode_refuses_a_blob_over_the_cap` in `v2_block.rs` in the repository.
 
 - [ ] **Step 1: Write the failing test**
 
@@ -2814,7 +2816,7 @@ use sl_proto::value::{Value, ValueType};
 
 fn encoded(b: &Block) -> Vec<u8> {
     let mut out = Vec::new();
-    b.encode(&mut out);
+    b.encode(&mut out).unwrap();
     out
 }
 
@@ -3006,6 +3008,8 @@ pub const DEFAULT_HEARTBEAT_MS: u32 = 60_000;
 pub const MAX_SCALE: i8 = 18;
 pub const MAX_ENTRY_TEXT: usize = 1024;
 pub const MAX_ATTACHMENTS: usize = 8;
+/// The longest blob value, in bytes: 16 KiB, the size of an artifact chunk (`MAX_CHUNK`).
+pub const MAX_BLOB: usize = 16 * 1024;
 /// Scaled integers stay within this, where an f64 is still exact.
 const MAX_SCALED: f64 = 9.0e15;
 const NO_SCALE: u8 = 0x80;
@@ -3214,7 +3218,19 @@ impl Block {
         }
     }
 
-    pub fn encode(&self, out: &mut Vec<u8>) {
+    /// Append the block to `out`. A blob longer than [`MAX_BLOB`] is refused with
+    /// `BadLength`, the error the decoder gives for it, and `out` is left as it was.
+    pub fn encode(&self, out: &mut Vec<u8>) -> Result<(), DecodeError> {
+        let blob_over_cap = self
+            .columns
+            .iter()
+            .filter(|c| c.value_type == ValueType::Blob)
+            .flat_map(|c| &c.samples)
+            .any(|(_, v)| matches!(v, Value::Blob(b) if b.len() > MAX_BLOB));
+        if blob_over_cap {
+            return Err(DecodeError::BadLength);
+        }
+
         out.push(BLOCK_VERSION);
         put_u64(out, u64::from(self.boot_id));
         put_u64(out, u64::from(self.table_version));
@@ -3286,6 +3302,7 @@ impl Block {
                 None => encode_raw(out, c),
             }
         }
+        Ok(())
     }
 
     pub fn decode_bounded(buf: &[u8], max_records: u32) -> Result<Block, DecodeError> {
@@ -3540,6 +3557,9 @@ fn decode_raw(r: &mut Reader<'_>, value_type: ValueType, n: usize) -> Result<Vec
         ValueType::Blob => {
             for _ in 0..n {
                 let len = r.count()?;
+                if len > MAX_BLOB {
+                    return Err(DecodeError::BadLength);
+                }
                 values.push(Value::Blob(r.bytes(len)?.to_vec()));
             }
         }
@@ -3712,7 +3732,7 @@ fn blocks(n: u64, first_seq: u64) -> Vec<SealedBlock> {
                 b.push_sample(1, Some(-2), i * 5_000 + j * 1_000, Value::F64(12.5 + j as f64));
             }
             let mut encoded = Vec::new();
-            b.encode(&mut encoded);
+            b.encode(&mut encoded).unwrap();
             let sealed = SealedBlock { first_seq: *seq, count: b.record_count(), encoded };
             *seq += u64::from(sealed.count);
             Some(sealed)
@@ -3870,7 +3890,7 @@ fn the_summary_maps_samples_to_utc_by_the_anchors() {
         b.push_sample(1, None, t, Value::I64(1));
     }
     let mut encoded = Vec::new();
-    b.encode(&mut encoded);
+    b.encode(&mut encoded).unwrap();
     let sealed = vec![SealedBlock { first_seq: 100, count: b.record_count(), encoded }];
     let f = open(&seal(&header(Compression::None), &sealed, &device).unwrap(), &device.public_key()).unwrap();
     assert_eq!(f.summary.data_utc_ms, Some((1_796_000_000_500, 1_796_000_004_000)));
@@ -4642,7 +4662,7 @@ pub fn sealed_blocks(n: u64, first_seq: u64) -> Vec<SealedBlock> {
                 b.push_sample(1, Some(-2), i * 5_000 + j * 1_000, Value::F64(12.5 + j as f64));
             }
             let mut encoded = Vec::new();
-            b.encode(&mut encoded);
+            b.encode(&mut encoded).unwrap();
             let sealed = SealedBlock { first_seq: seq, count: b.record_count(), encoded };
             seq += u64::from(sealed.count);
             sealed
@@ -5625,7 +5645,7 @@ fn block() -> Vec<u8> {
         b.push_sample(7, None, t, Value::Blob(vec![i as u8; 3]));
     }
     let mut out = Vec::new();
-    b.encode(&mut out);
+    b.encode(&mut out).unwrap();
     out
 }
 
@@ -5953,7 +5973,7 @@ proptest! {
             b.push_sample(3, None, t * 1000, Value::Blob(vec![t as u8; 2]));
         }
         let mut buf = Vec::new();
-        b.encode(&mut buf);
+        b.encode(&mut buf).unwrap();
         let at = i.index(buf.len());
         buf[at] ^= x;
         let _ = Block::decode_bounded(&buf, 10_000);
@@ -5970,7 +5990,7 @@ proptest! {
             b.push_sample(3, None, *t, Value::Enum(*e));
         }
         let mut buf = Vec::new();
-        b.encode(&mut buf);
+        b.encode(&mut buf).unwrap();
         prop_assert_eq!(Block::decode_bounded(&buf, u32::MAX).unwrap(), b);
     }
 
@@ -5984,7 +6004,7 @@ proptest! {
             b.push_sample(1, Some(scale), i as u64, Value::F64(*v));
         }
         let mut buf = Vec::new();
-        b.encode(&mut buf);
+        b.encode(&mut buf).unwrap();
         let back = Block::decode_bounded(&buf, u32::MAX).unwrap();
         let half = 10f64.powi(i32::from(scale)) / 2.0;
         for ((_, got), want) in back.columns[0].samples.iter().zip(&values) {
@@ -6118,7 +6138,7 @@ fuzz_target!(|data: &[u8]| {
         // Whatever decodes must re-encode to a block that decodes, with the same record count
         // (not full equality: a raw NaN sample is not equal to itself).
         let mut again = Vec::new();
-        b.encode(&mut again);
+        b.encode(&mut again).expect("a decoded block re-encodes");
         let back = Block::decode_bounded(&again, u32::MAX).expect("re-encoded block decodes");
         assert_eq!(back.record_count(), b.record_count());
     }
