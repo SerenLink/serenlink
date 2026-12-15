@@ -29,7 +29,7 @@
 - Constants, exactly: `FORMAT = 2`; header label `FORMAT_LABEL = -65_538` (private use); SLH-DSA-SHA2-128s COSE algorithm `-65_537` (private use, until draft-ietf-cose-sphincs-plus becomes an RFC); Ed25519 is `coset::iana::Algorithm::Ed25519` (−19, RFC 9864), never the polymorphic `EdDSA`.
 - Caps, exactly: trust store 32 KiB, release manifest 10 KiB, identity certificate 10 KiB, device certificate 1 KiB, frame blocks 256 KiB before compression.
 - Private-use COSE labels, exactly: `-65_537` SLH-DSA algorithm, `-65_538` `format`, `-65_539` checkpoint tree size, `-65_540` checkpoint time (ms), `-65_541` registration time (ms) of a frame or device certificate. RFC 9942 labels: `394` receipts, `395` vds (value 1 = RFC9162_SHA256), `396` vdp, `-1` inclusion proofs.
-- COSE objects are always tagged (COSE_Sign 98, COSE_Sign1 18): `TaggedCborSerializable::{from_tagged_slice, to_tagged_vec}`, never the untagged forms.
+- COSE objects are always tagged (COSE_Sign 98, COSE_Sign1 18): `TaggedCborSerializable::{from_tagged_slice, to_tagged_vec}`, never the untagged forms. *Amended 2026-12-15 (#71):* received objects are parsed with `signed::from_tagged` (Task 4), which bounds their nesting before coset sees them, never `from_tagged_slice`; encoding stays `to_tagged_vec`.
 - Every signed object's unprotected header is empty as signed, a COSE_Sign's per-signer headers included; only a transparent statement (a frame or device certificate as evidence) carries receipts and registration time there, and a protected header must be in deterministic order as received.
 - Varints in blocks and frames must be in their shortest form (one encoding per object).
 - v2 block and chain hashes are full SHA-256 with a domain prefix (`serenlink/v2/block\0`, `serenlink/v2/chain\0`), never the v1 truncated hashes.
@@ -957,7 +957,7 @@ git commit -m "sl-proto: hybrid release keys, Ed25519 + SLH-DSA-SHA2-128s"
 
 > **Amended 2026-12-15 (#36, the owner's decisions on #6, landed in PR #35).** Each object has one encoding (spec 1.2). `canonical_protected` also runs Task 2's `cbor::deterministic` (now `pub(crate)`) over a protected header's bytes as received, since coset writes the labels it does not know (`rest`) in the order it read them. Every signer's header, a key the verifier does not know included, holds exactly a known `alg` and a 16-byte `kid`: `crit` is `UnknownCritical`, a missing or unknown `alg` `UnknownAlgorithm`, anything else `Malformed`. A COSE_Sign's signatures are strictly ascending by `kid` (bytewise), then by `alg` in the bytewise order of its CBOR label (Ed25519 before SLH-DSA), so another order or a repeat is `NonCanonical`; `seal_multi` sorts its signers by `kid` and drops repeats. The code below includes it; the tests are `a_protected_header_with_extra_labels_out_of_order_is_refused`, `a_signer_header_carries_only_alg_and_kid`, `an_unknown_signer_is_checked_before_it_is_ignored`, `signatures_must_be_in_kid_then_alg_order` and `a_repeated_signature_is_refused` in `v2_signed.rs` in the repository.
 
-> **Amended 2026-12-15 (#71).** coset parses with ciborium's default limit of 256 levels, then decodes each protected header on its own, and a counter signature's (label 7) in turn, one fresh decode per level: a chain of counter signatures nested in one another's header bytes overflows the stack. Every object is parsed with `from_tagged` instead of `from_tagged_slice`: it reads the object with `cbor::read` (bound `MAX_DEPTH`, the tag counted as one), then each protected header in it the same way, refuses a counter signature in any header as `Malformed` (no object of this format carries one, spec 1.2), and only then hands the value to coset. `canonical_protected` reads with `cbor::read` too. The code below includes it; the tests are `a_cose_object_nested_beyond_the_bound_is_malformed`, `a_protected_header_nested_beyond_the_bound_is_malformed` and `a_counter_signature_is_refused_before_coset_recurses_into_it` in `v2_signed.rs` in the repository, with their helpers in `tests/common/mod.rs`.
+> **Amended 2026-12-15 (#71).** coset parses with ciborium's default limit of 256 levels, then decodes each protected header on its own, and a counter signature's (label 7) in turn, one fresh decode per level: a chain of counter signatures nested in one another's header bytes overflows the stack. Every object is parsed with `from_tagged` instead of `from_tagged_slice`: it reads the object with `cbor::read` (bound `MAX_DEPTH`, the tag counted as one), then each protected header in it the same way, refuses a counter signature in any header as `Malformed` (no object of this format carries one, spec 1.2), and only then hands the value to coset. `canonical_protected` reads with `cbor::read` too, before its key-order check (`cbor::deterministic`, crate-internal from Task 2). The code below includes it; the tests are `a_cose_object_nested_beyond_the_bound_is_malformed`, `a_protected_header_nested_beyond_the_bound_is_malformed`, `a_counter_signature_is_refused_before_coset_recurses_into_it` and `a_counter_signature_in_a_signer_header_is_refused` in `v2_signed.rs` in the repository, with their helpers in `tests/common/mod.rs`.
 
 - [ ] **Step 1: Write the failing test**
 
@@ -1375,7 +1375,7 @@ pub(crate) fn canonical_protected(p: &ProtectedHeader) -> Result<(), Refusal> {
         Ok(again) if again == *original => {}
         _ => return Err(Refusal::NonCanonical),
     }
-    let value: Value = coset::cbor::de::from_reader(original.as_slice()).map_err(|_| Refusal::Malformed)?;
+    let value = cbor::read(&mut original.as_slice())?;
     cbor::deterministic(&value)
 }
 
@@ -1386,6 +1386,8 @@ fn alg_rank(a: Alg) -> u8 {
         Alg::Ed25519 => 0,
         Alg::SlhDsaSha2_128s => 1,
     }
+    let value = cbor::read(&mut original.as_slice())?;
+    cbor::deterministic(&value)
 }
 
 /// A signer's protected header holds exactly a known `alg` and a 16-byte `kid` (spec 1.2),
