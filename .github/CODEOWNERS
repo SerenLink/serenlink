@@ -13,6 +13,7 @@
 /scripts/ci-checks.sh        @serenlink/owners
 /scripts/local-ci.sh         @serenlink/owners
 /scripts/verify-local-ci.sh  @serenlink/owners
+/.config/nextest.toml        @serenlink/owners
 /AGENTS.md                   @serenlink/owners
 /CLAUDE.md                   @serenlink/owners
 /flake.nix                   @serenlink/owners

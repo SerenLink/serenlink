@@ -97,7 +97,8 @@ class VerifyLocalCi(unittest.TestCase):
         self.assertEqual(self.verify(*self.pr(self.ci_key, behind=True), why='the merge differs'), 'attested=false')
 
     def test_pr_that_changes_how_the_checks_run(self):
-        for path in ('scripts/ci-checks.sh', 'flake.lock', '.github/workflows/ci.yml'):
+        for path in ('scripts/ci-checks.sh', 'flake.lock', '.github/workflows/ci.yml',
+                     '.config/nextest.toml'):
             with self.subTest(path=path):
                 self.setUp()
                 files = {'b.txt': '2', path: 'weakened'}

@@ -13,8 +13,8 @@
 #   The file is read from BASE, never from the PR, so a PR cannot list its own key.
 # - MERGE has the same tree as HEAD, i.e. the branch is up to date with its base: the tree that was
 #   tested is the tree that merges.
-# - The PR leaves the check commands, the dev shell and CI alone (else they would vouch for
-#   themselves).
+# - The PR leaves the check commands, the test runner's config, the dev shell and CI alone (else
+#   they would vouch for themselves).
 set -uo pipefail
 
 no() { echo "local CI: $1; running the full checks" >&2; echo attested=false; exit 0; }
@@ -37,10 +37,10 @@ status=$(git -c gpg.format=ssh -c gpg.ssh.allowedSignersFile="$signers" \
   log -1 --format='%G?' "$head" 2>/dev/null) || no "git could not check the signature"
 [ "$status" = G ] || no "the PR's last commit has no good signature from a local CI key (status '$status')"
 
-# The local run used the PR's own check commands and dev shell: a PR that changes them is checked
-# here, so a weakened check cannot attest itself.
+# The local run used the PR's own check commands, test runner config and dev shell: a PR that
+# changes them is checked here, so a weakened check cannot attest itself.
 git diff --quiet "$base" "$head" -- scripts/ci-checks.sh scripts/local-ci.sh scripts/verify-local-ci.sh \
-  flake.nix flake.lock .github/ 2>/dev/null \
+  .config/nextest.toml flake.nix flake.lock .github/ 2>/dev/null \
   || no "the PR changes how the checks run"
 
 echo "local CI: $(git rev-parse --short "$head") passed the checks locally; skipping them here" >&2
