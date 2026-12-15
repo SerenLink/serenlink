@@ -3,5 +3,3 @@
 [profile.ci]
 # Report every failing test, not only the first.
 fail-fast = false
-# Name the tests that hold the job up (SLH-DSA signing); never kill one for being slow.
-slow-timeout = { period = "60s" }
