@@ -4,6 +4,7 @@ mod common;
 use std::sync::LazyLock;
 
 use proptest::prelude::*;
+use sl_proto::auth::Signer as _;
 use sl_proto::v2::bitpack::unpack;
 use sl_proto::v2::block::Block;
 use sl_proto::v2::device_cert::DeviceCert;
@@ -11,12 +12,21 @@ use sl_proto::v2::identity::IdentityCert;
 use sl_proto::v2::manifest::Manifest;
 use sl_proto::v2::receipt::{Checkpoint, verify_evidence};
 use sl_proto::v2::release::Roles;
-use sl_proto::v2::signed::{Kind, open_multi, open_one};
+use sl_proto::v2::signed::{Kind, open_multi, open_one, seal_one};
 use sl_proto::v2::trust::TrustStore;
 use sl_proto::value::Value;
 
 /// Built once: each world costs SLH-DSA key generation and signing.
 static WORLD: LazyLock<common::World> = LazyLock::new(common::world);
+
+// The committed vectors: a real evidence statement whose certificate and anchor the tests replace.
+const STORE: &[u8] = include_bytes!("../vectors/trust-store.cose");
+const DEVICE: &[u8] = include_bytes!("../vectors/device-cert.evidence.cose");
+const IDENTITY: &[u8] = include_bytes!("../vectors/identity-cert.cose");
+const FRAME: &[u8] = include_bytes!("../vectors/evidence.cose");
+const FRAME_PAYLOAD: &[u8] = include_bytes!("../vectors/frame.payload.cbor");
+static VECTOR_STORE: LazyLock<TrustStore> =
+    LazyLock::new(|| TrustStore::open_baseline(STORE).expect("vector store"));
 
 fn bytes() -> impl Strategy<Value = Vec<u8>> {
     proptest::collection::vec(any::<u8>(), 0..1024)
@@ -42,12 +52,30 @@ proptest! {
     #[test]
     fn signed_object_decoders_never_panic(b in bytes()) {
         let w = &*WORLD;
+        let device = w.device.public_key();
         let _ = open_multi(&b, Kind::TrustStore, 64 * 1024, &w.store.release_keys, Roles::TRUST, 1);
-        let _ = open_one(&b, Kind::Frame, 64 * 1024, &[5; 32]);
-        let _ = sl_proto::v2::frame::open(&b, &[5; 32]);
+        let _ = open_one(&b, Kind::DeviceCert, 1024, &device);
+        let _ = sl_proto::v2::frame::open(&b, &device);
         let _ = Checkpoint::open(&b, &w.store);
         let _ = verify_evidence(&b, &w.device_cert, &w.identity_cert, None, &w.store);
-        let _ = verify_evidence(&w.device_cert, &b, &w.identity_cert, Some(&b), &w.store);
+    }
+
+    // A device signs whatever payload it likes: the frame payload decoder must be total too.
+    #[test]
+    fn device_signed_frame_payloads_never_panic(b in bytes()) {
+        let w = &*WORLD;
+        let signed = seal_one(Kind::Frame, b, &w.device);
+        let _ = sl_proto::v2::frame::open(&signed, &w.device.public_key());
+    }
+
+    #[test]
+    fn a_mutated_device_signed_frame_payload_never_panics(i in any::<prop::sample::Index>(), x in 1u8..=255) {
+        let w = &*WORLD;
+        let mut payload = FRAME_PAYLOAD.to_vec();
+        let at = i.index(payload.len());
+        payload[at] ^= x;
+        let signed = seal_one(Kind::Frame, payload, &w.device);
+        let _ = sl_proto::v2::frame::open(&signed, &w.device.public_key());
     }
 
     #[test]
@@ -98,4 +126,28 @@ proptest! {
             prop_assert!((got - want).abs() <= half * (1.0 + 1e-9) + want.abs() * 1e-15, "{} vs {}", got, want);
         }
     }
+}
+
+proptest! {
+    // Fewer cases: past the frame, every case verifies hybrid (SLH-DSA) signatures. The fuzz
+    // target `evidence` covers this ground at scale.
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    #[test]
+    fn evidence_parts_never_panic(b in bytes()) {
+        // A valid frame statement, so the device certificate and the anchor are reached.
+        let store = &*VECTOR_STORE;
+        let _ = verify_evidence(FRAME, &b, IDENTITY, None, store);
+        let _ = verify_evidence(FRAME, DEVICE, IDENTITY, Some(&b), store);
+    }
+}
+
+/// The inputs the properties mutate are valid, so the decoders behind them are reached.
+#[test]
+fn the_mutated_inputs_start_valid() {
+    let w = &*WORLD;
+    let signed = seal_one(Kind::Frame, FRAME_PAYLOAD.to_vec(), &w.device);
+    sl_proto::v2::frame::open(&signed, &w.device.public_key()).expect("vector payload opens");
+    verify_evidence(FRAME, DEVICE, IDENTITY, None, &VECTOR_STORE)
+        .expect("vector evidence verifies");
 }
