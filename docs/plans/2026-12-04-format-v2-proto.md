@@ -590,7 +590,7 @@ pub fn decode(bytes: &[u8], cap: usize, known: &[u64]) -> Result<Map, Refusal> {
 /// keeps its entries as read. So every map, at any depth and under any key (ignored ones
 /// included), must have strictly ascending keys in the bytewise order of their encodings
 /// (RFC 8949 §4.2.1), which also rules out duplicates.
-fn deterministic(value: &Value) -> Result<(), Refusal> {
+pub(crate) fn deterministic(value: &Value) -> Result<(), Refusal> {
     match value {
         Value::Map(entries) => {
             let mut prev: Option<Vec<u8>> = None;
@@ -930,7 +930,7 @@ git commit -m "sl-proto: hybrid release keys, Ed25519 + SLH-DSA-SHA2-128s"
 
 **Interfaces:**
 - Consumes: `alg`, `release::{ReleaseKey, ReleaseSecret, Roles}`, `refusal::Refusal`, `crate::auth::Signer` (`sign(&self, &[u8]) -> [u8; 64]`, `public_key(&self) -> [u8; 32]`).
-- Produces: `signed::{FORMAT, FORMAT_LABEL, Kind, seal_multi, payload_unverified, open_multi, seal_one, open_one}`, and crate-internal `body_header(Kind) -> HeaderBuilder`, `check_body(&Header, Kind, extra_crit: &[i64], extra: &[i64]) -> Result<(), Refusal>`, `canonical(&T, &[u8])` and `canonical_protected(&ProtectedHeader)` (a protected header must re-encode to its bytes as received) for Task 12:
+- Produces: `signed::{FORMAT, FORMAT_LABEL, Kind, seal_multi, payload_unverified, open_multi, seal_one, open_one}`, and crate-internal `body_header(Kind) -> HeaderBuilder`, `check_body(&Header, Kind, extra_crit: &[i64], extra: &[i64]) -> Result<(), Refusal>`, `canonical(&T, &[u8])` and `canonical_protected(&ProtectedHeader)` (a protected header must re-encode to its bytes as received, its keys in deterministic order) for Task 12:
   - `seal_multi(Kind, Vec<u8>, &[&ReleaseSecret]) -> Vec<u8>`
   - `payload_unverified(&[u8], Kind, usize) -> Result<Vec<u8>, Refusal>`
   - `open_multi(&[u8], Kind, usize, &[ReleaseKey], Roles, usize) -> Result<Vec<u8>, Refusal>`
@@ -938,6 +938,8 @@ git commit -m "sl-proto: hybrid release keys, Ed25519 + SLH-DSA-SHA2-128s"
   - `open_one(&[u8], Kind, usize, &[u8; 32]) -> Result<Vec<u8>, Refusal>`
 
 > **Amended 2026-12-15 (#61, owner's decision on #15 Q4 and #36 answers 1–2).** A body's protected header holds only the labels spec 1.2 lists for its kind, every kind alike. `check_body` takes `extra`, the kind's further non-critical labels (a receipt's `vds`), and refuses a `crit` list that repeats a label or is not in deterministic order (encoded labels strictly ascending) as `NonCanonical`, before checking the labels are known; then, after `format`, any other body label as `Malformed`: `alg` and `kid` only on a COSE_Sign1 body (device certificate, frame, receipt), nothing else on any. The code below includes it; the tests are `a_body_crit_repeated_or_out_of_order_is_refused` and `a_body_label_its_kind_does_not_list_is_refused` in `v2_signed.rs` in the repository.
+
+> **Amended 2026-12-15 (#36, the owner's decisions on #6, landed in PR #35).** Each object has one encoding (spec 1.2). `canonical_protected` also runs Task 2's `cbor::deterministic` (now `pub(crate)`) over a protected header's bytes as received, since coset writes the labels it does not know (`rest`) in the order it read them. Every signer's header, a key the verifier does not know included, holds exactly a known `alg` and a 16-byte `kid`: `crit` is `UnknownCritical`, a missing or unknown `alg` `UnknownAlgorithm`, anything else `Malformed`. A COSE_Sign's signatures are strictly ascending by `kid` (bytewise), then by `alg` in the bytewise order of its CBOR label (Ed25519 before SLH-DSA), so another order or a repeat is `NonCanonical`; `seal_multi` sorts its signers by `kid` and drops repeats. The code below includes it; the tests are `a_protected_header_with_extra_labels_out_of_order_is_refused`, `a_signer_header_carries_only_alg_and_kid`, `an_unknown_signer_is_checked_before_it_is_ignored`, `signatures_must_be_in_kid_then_alg_order` and `a_repeated_signature_is_refused` in `v2_signed.rs` in the repository.
 
 - [ ] **Step 1: Write the failing test**
 
@@ -1147,6 +1149,14 @@ Create `crates/sl-proto/src/v2/signed.rs`:
 //! `format` version and the `crit` list; a verifier refuses any critical label it does not
 //! know. Signatures are checked over the bytes as received: an object whose re-encoding
 //! differs is refused, so nothing is ever re-encoded before verifying.
+//!
+//! Each object has exactly one encoding. Every protected header is in deterministic CBOR order.
+//! The header of each signer of a COSE_Sign holds exactly a known `alg` and a 16-byte `kid`,
+//! whether or not the verifier knows the key. The signatures are in strictly ascending order
+//! by `kid` (bytewise), then by `alg` in the bytewise order of its CBOR label (Ed25519, −19,
+//! before SLH-DSA, −65 537). So nobody can reorder or repeat a signature without being refused.
+//! The body's header holds only the labels spec 1.2 lists for its kind, every kind alike, and
+//! its `crit` list is in deterministic order with no label twice.
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -1158,6 +1168,7 @@ use coset::{
 };
 
 use super::alg::{self, Alg};
+use super::cbor;
 use super::refusal::Refusal;
 use super::release::{ReleaseKey, ReleaseSecret, Roles};
 use crate::auth::Signer;
@@ -1276,7 +1287,8 @@ pub(crate) fn canonical<T: TaggedCborSerializable + Clone>(object: &T, bytes: &[
 }
 
 /// coset keeps a protected header's bytes as received, so re-encoding the object never
-/// re-checks them: re-encode the parsed header and compare.
+/// re-checks them: re-encode the parsed header and compare. coset writes the labels it does
+/// not know in the order it read them, so the map's key order is checked on its own as well.
 pub(crate) fn canonical_protected(p: &ProtectedHeader) -> Result<(), Refusal> {
     let Some(original) = &p.original_data else {
         return Ok(());
@@ -1285,13 +1297,43 @@ pub(crate) fn canonical_protected(p: &ProtectedHeader) -> Result<(), Refusal> {
         return if p.header.is_empty() { Ok(()) } else { Err(Refusal::NonCanonical) };
     }
     match p.header.clone().to_vec() {
-        Ok(again) if again == *original => Ok(()),
-        _ => Err(Refusal::NonCanonical),
+        Ok(again) if again == *original => {}
+        _ => return Err(Refusal::NonCanonical),
+    }
+    let value: Value = coset::cbor::de::from_reader(original.as_slice()).map_err(|_| Refusal::Malformed)?;
+    cbor::deterministic(&value)
+}
+
+/// A signer's place in the order of signatures: by `alg` after `kid`, in the bytewise order
+/// of the algorithm's CBOR label.
+fn alg_rank(a: Alg) -> u8 {
+    match a {
+        Alg::Ed25519 => 0,
+        Alg::SlhDsaSha2_128s => 1,
     }
 }
 
-/// Sign `payload` with both halves of every signer.
+/// A signer's protected header holds exactly a known `alg` and a 16-byte `kid` (spec 1.2),
+/// whether or not the key is one the verifier knows.
+fn signer(h: &Header) -> Result<([u8; 16], Alg), Refusal> {
+    if !h.crit.is_empty() {
+        return Err(Refusal::UnknownCritical);
+    }
+    let a = h.alg.as_ref().and_then(Alg::from_cose).ok_or(Refusal::UnknownAlgorithm)?;
+    let kid = <[u8; 16]>::try_from(h.key_id.as_slice()).map_err(|_| Refusal::Malformed)?;
+    let only = Header { alg: h.alg.clone(), key_id: h.key_id.clone(), ..Header::default() };
+    if *h != only {
+        return Err(Refusal::Malformed);
+    }
+    Ok((kid, a))
+}
+
+/// Sign `payload` with both halves of every signer, in `kid` order; a signer given twice
+/// signs once.
 pub fn seal_multi(kind: Kind, payload: Vec<u8>, signers: &[&ReleaseSecret]) -> Vec<u8> {
+    let mut signers = signers.to_vec();
+    signers.sort_by_key(|s| s.kid());
+    signers.dedup_by_key(|s| s.kid());
     let mut builder = CoseSignBuilder::new().protected(body_header(kind).build()).payload(payload);
     for signer in signers {
         for a in [Alg::Ed25519, Alg::SlhDsaSha2_128s] {
@@ -1311,11 +1353,18 @@ fn parse_multi(bytes: &[u8], kind: Kind, cap: usize) -> Result<CoseSign, Refusal
     let s = CoseSign::from_tagged_slice(bytes).map_err(|_| Refusal::Malformed)?;
     canonical(&s, bytes)?;
     canonical_protected(&s.protected)?;
+    let mut prev: Option<([u8; 16], u8)> = None;
     for sig in &s.signatures {
         canonical_protected(&sig.protected)?;
         if !sig.unprotected.is_empty() {
             return Err(Refusal::Malformed);
         }
+        let (kid, a) = signer(&sig.protected.header)?;
+        let place = (kid, alg_rank(a));
+        if prev.is_some_and(|p| place <= p) {
+            return Err(Refusal::NonCanonical);
+        }
+        prev = Some(place);
     }
     check_body(&s.protected.header, kind, &[], &[])?;
     if !s.unprotected.is_empty() || s.payload.is_none() {
@@ -1331,8 +1380,8 @@ pub fn payload_unverified(bytes: &[u8], kind: Kind, cap: usize) -> Result<Vec<u8
 }
 
 /// The payload, if at least `threshold` distinct keys among `keys` holding `role` signed it
-/// with both halves. A signature by a key not in `keys` is ignored; a bad signature by one
-/// that is refuses the whole object.
+/// with both halves. A signature by a key not in `keys` is ignored once its header has been
+/// checked; a bad signature by one that is refuses the whole object.
 pub fn open_multi(
     bytes: &[u8],
     kind: Kind,
@@ -1344,17 +1393,10 @@ pub fn open_multi(
     let s = parse_multi(bytes, kind, cap)?;
     let mut halves: BTreeMap<[u8; 16], (bool, bool)> = BTreeMap::new();
     for sig in &s.signatures {
-        let h = &sig.protected.header;
-        let Ok(kid) = <[u8; 16]>::try_from(h.key_id.as_slice()) else {
-            continue;
-        };
+        let (kid, a) = signer(&sig.protected.header)?;
         let Some(key) = keys.iter().find(|k| k.kid() == kid) else {
             continue;
         };
-        if !h.crit.is_empty() {
-            return Err(Refusal::UnknownCritical);
-        }
-        let a = h.alg.as_ref().and_then(Alg::from_cose).ok_or(Refusal::UnknownAlgorithm)?;
         if !key.verify(a, &s.tbs_data(b"", sig), &sig.signature) {
             return Err(Refusal::BadSignature);
         }
@@ -4515,7 +4557,7 @@ git commit -m "sl-proto: RFC 9162 Merkle tree with inclusion and consistency pro
   - `verify_evidence(&[u8] /* frame statement */, &[u8] /* device certificate statement */, &[u8] /* identity cert */, Option<&[u8]> /* anchor */, &TrustStore /* from open_pinned */) -> Result<Evidence, Refusal>`. It checks: both halves of one log key, one checkpoint, for each statement; `registered_ms <= checkpoint_ms`; the device certificate logged under the same checkpoint no later than the frame; revocation at the frame's registration time; an anchor that is a later, consistent checkpoint signed by both halves
 - Test helpers in `tests/common/mod.rs` (identity seed `[11; 32]`, distinct from the log key's `[9; 32]`): `DEVICE_ID`, `World { release, log, store, identity, identity_cert, device, device_cert }`, `world() -> World`, `sealed_blocks(u64, u64) -> Vec<SealedBlock>`, `signed_frame(&World, u64, u64) -> Vec<u8>`.
 
-> **Amended 2026-12-15 (review of #56, owner's decision).** The code below was tightened as it landed; `receipt.rs` and `v2_evidence.rs` in the repository are the reference. Evidence carries exactly two receipts, the Ed25519 half then the SLH-DSA half of one log key (`MAX_RECEIPTS = 2`; one half alone is `ThresholdNotMet`, the other order `NonCanonical`); an anchor's two checkpoints follow the same rule; an anchor carries at least `MIN_TSA_TOKENS = 2` tokens; the device certificate's leaf index must be below the frame's; `lag_ms` is `None` when the difference does not fit an `i64`. A checkpoint's header holds only its labels, `crit` once each and in order (#61, Task 4's amendment); the test is `a_checkpoint_header_holds_only_its_labels_with_crit_in_order`.
+> **Amended 2026-12-15 (review of #56, owner's decision).** The code below was tightened as it landed; `receipt.rs` and `v2_evidence.rs` in the repository are the reference. Evidence carries exactly two receipts, the Ed25519 half then the SLH-DSA half of one log key (`MAX_RECEIPTS = 2`; one half alone is `ThresholdNotMet`, the other order `NonCanonical`); an anchor's two checkpoints follow the same rule; an anchor carries at least `MIN_TSA_TOKENS = 2` tokens; the device certificate's leaf index must be below the frame's; `lag_ms` is `None` when the difference does not fit an `i64`. A checkpoint's header holds only its labels, `crit` once each and in order (#61, Task 4's amendment); the test is `a_checkpoint_header_holds_only_its_labels_with_crit_in_order`. coset writes the labels added to a header's `rest` (by `body_header` or any `HeaderBuilder::value`) in call order, and `canonical_protected` refuses a header out of deterministic order, so a kind that adds its labels out of that order refuses its own output: add them in ascending deterministic-CBOR order (Global Constraints), as `Checkpoint::protected` does (#36, note 3).
 
 - [ ] **Step 1: Extend the test helpers**
 
@@ -6173,7 +6215,7 @@ git commit -m "sl-proto: no-panic property tests and fuzz targets for every v2 d
 
 It is written from the spec, not from the Rust: COSE Sig_structure (RFC 9052 §4.4), deterministic CBOR (every map and header re-encodes to its bytes), RFC 9162 inclusion and consistency, the frame's chain hashes (decompressing zstd frames), the trust store's pin, roles, thresholds and successors, per-signer headers, the identity's hardware scope, device revocation at registration time, log key windows, and the anchor. Known difference, stated in its docstring: `cryptography`'s Ed25519 verify is not strict, so it may accept a signature Rust refuses, never the reverse; RFC 3161 tokens are listed, not verified.
 
-> **Amended 2026-12-15 (review of #17, owner's decision).** The code below landed first as written and was then hardened; `tools/verify_evidence.py` and `tools/test_verify_evidence.py` in the repository are the reference. The reviews (two Claude reviewers, Copilot CLI) found that the code below accepts what the spec and CDDL refuse, or crashes: a negative leaf index in a receipt's unsigned proof reached the root and made "certificate logged before the frame" always true; `true` and `2.0` passed for integers; maps inside tags (cbor2's `frozendict`) skipped the bytewise key-order check; a frame with no blocks, a block count of 2^32 or more, proof hashes not 32 bytes and data after the zstd frame passed; signer headers could carry more than `alg` and `kid`; unsigned bytes raised uncaught exceptions. The verifier now checks each field's type and range where it reads it (the CDDL's bounds; extension values from key 1000 stay unchecked, as the CDDL says), header labels are integers or text, a signer's header is exactly a known `alg` and a 16-byte `kid` in ascending (`kid`, `alg`) order (spec 1.2), the trust store meets spec 1.5 (1 to 6 keys, thresholds between 1 and the keys holding the role, a log key holds no other role, no shared halves, a key window that does not end before it starts) and the caps of spec 7 (trust store 32 KiB, identity certificate 10 KiB, device certificate 1 KiB, blocks 256 KiB), a zstd payload is one zstd frame, and any exception is a refusal. It prints the trust store version it used, since a successor store left out of DIR cannot be noticed. Its docstring lists the differences that remain. Left to later issues: decoding blocks against the header and the 65,536 record cap of spec 3.3 (#65), the facts spec 3.5 asks a verifier to report (#66), RFC 3161 verification (#67), running the tools tests in CI (#68).
+> **Amended 2026-12-15 (review of #17, owner's decision).** The code below landed first as written and was then hardened; `tools/verify_evidence.py` and `tools/test_verify_evidence.py` in the repository are the reference. The reviews (two Claude reviewers, Copilot CLI) found that the code below accepts what the spec and CDDL refuse, or crashes: a negative leaf index in a receipt's unsigned proof reached the root and made "certificate logged before the frame" always true; `true` and `2.0` passed for integers; maps inside tags (cbor2's `frozendict`) skipped the bytewise key-order check; a frame with no blocks, a block count of 2^32 or more, proof hashes not 32 bytes and data after the zstd frame passed; signer headers could carry more than `alg` and `kid`; unsigned bytes raised uncaught exceptions. The verifier now checks each field's type and range where it reads it (the CDDL's bounds; extension values from key 1000 stay unchecked, as the CDDL says), header labels are integers or text, a signer's header is exactly a known `alg` and a 16-byte `kid` in ascending (`kid`, `alg`) order (spec 1.2), the trust store meets spec 1.5 (1 to 6 keys, thresholds between 1 and the keys holding the role, a log key holds no other role, no shared halves, a key window that does not end before it starts) and the caps of spec 7 (trust store 32 KiB, identity certificate 10 KiB, device certificate 1 KiB, blocks 256 KiB), a zstd payload is one zstd frame, and any exception is a refusal. It prints the trust store version it used, since a successor store left out of DIR cannot be noticed. A body's header holds only the labels spec 1.2 lists for its kind (a COSE_Sign1's `alg` and `kid`, a checkpoint's `vds`, tree size and time) and its `crit` names each label once, in deterministic order (#36); the tests are in `BodyHeader`. Its docstring lists the differences that remain. Left to later issues: decoding blocks against the header and the 65,536 record cap of spec 3.3 (#65), the facts spec 3.5 asks a verifier to report (#66), RFC 3161 verification (#67), running the tools tests in CI (#68).
 
 - [ ] **Step 1: Write the verifier**
 
