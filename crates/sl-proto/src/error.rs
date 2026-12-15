@@ -1,4 +1,5 @@
-/// Why a byte string could not be decoded.
+/// Why a byte string could not be decoded, or why an encoder refused a value: an encoder that
+/// refuses (the v2 block codec's `encode`) gives the error its decoder gives for the same value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DecodeError {
     /// Input ended before the value did.

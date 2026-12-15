@@ -5,9 +5,10 @@
 //! integers in units of 10^scale; if any value is not finite or out of range the column is
 //! written raw (XOR with the previous value, as v1). Varints must be in their shortest form,
 //! so a block has exactly one encoding. A blob holds at most [`MAX_BLOB`] bytes; the encoder
-//! and the decoder both refuse a longer one. Defines carry `scale` and `heartbeat_ms` (spec 3.2); anchors
-//! carry validity and leap flags. Section 5 holds logbook entries (ADR 0015): service, crew,
-//! laid-up periods, incidents and notes, signed and receipted like instrument data.
+//! and the decoder both refuse a longer one. Defines carry `scale` and `heartbeat_ms` (spec
+//! 3.2); anchors carry validity and leap flags. Section 5 holds logbook entries (ADR 0015):
+//! service, crew, laid-up periods, incidents and notes, signed and receipted like instrument
+//! data.
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
