@@ -11,15 +11,17 @@
 //! whether or not the verifier knows the key. The signatures are in strictly ascending order
 //! by `kid` (bytewise), then by `alg` in the bytewise order of its CBOR label (Ed25519, −19,
 //! before SLH-DSA, −65 537). So nobody can reorder or repeat a signature without being refused.
+//! The body's header holds only the labels spec 1.2 lists for its kind, every kind alike, and
+//! its `crit` list is in deterministic order with no label twice.
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 
 use coset::cbor::value::Value;
 use coset::{
-    CborSerializable, CoseSign, CoseSign1, CoseSign1Builder, CoseSignBuilder, CoseSignatureBuilder,
-    Header, HeaderBuilder, Label, ProtectedHeader, RegisteredLabel, RegisteredLabelWithPrivate,
-    TaggedCborSerializable,
+    AsCborValue, CborSerializable, CoseSign, CoseSign1, CoseSign1Builder, CoseSignBuilder,
+    CoseSignatureBuilder, Header, HeaderBuilder, Label, ProtectedHeader, RegisteredLabel,
+    RegisteredLabelWithPrivate, TaggedCborSerializable,
 };
 
 use super::alg::{self, Alg};
@@ -61,13 +63,28 @@ pub(crate) fn body_header(kind: Kind) -> HeaderBuilder {
         .value(FORMAT_LABEL, Value::Integer(FORMAT.into()))
 }
 
-/// Check the body's content type, `crit` list and `format`. `extra_crit` are the further
-/// private labels this kind lists as critical (receipts: tree size and time); each must be
-/// listed, and nothing else may be.
-pub(crate) fn check_body(h: &Header, kind: Kind, extra_crit: &[i64]) -> Result<(), Refusal> {
+/// Check the body's protected header: the content type, `crit`, `format`, and nothing the
+/// kind does not list (spec 1.2). `crit` is `format` and `extra_crit`, the further private
+/// labels this kind marks critical (receipts: tree size and time), each once and in
+/// deterministic order. `extra` are the kind's further non-critical labels (receipts: `vds`).
+/// A COSE_Sign1 body also holds its one signer's `alg` and `kid`; a COSE_Sign body does not.
+pub(crate) fn check_body(
+    h: &Header,
+    kind: Kind,
+    extra_crit: &[i64],
+    extra: &[i64],
+) -> Result<(), Refusal> {
     match &h.content_type {
         Some(RegisteredLabel::Text(t)) if t == kind.content_type() => {}
         _ => return Err(Refusal::WrongContentType),
+    }
+    let mut prev: Option<Vec<u8>> = None;
+    for c in &h.crit {
+        let label = cbor::encode(&c.clone().to_cbor_value().map_err(|_| Refusal::Malformed)?);
+        if prev.as_ref().is_some_and(|p| label <= *p) {
+            return Err(Refusal::NonCanonical);
+        }
+        prev = Some(label);
     }
     let known = |c: &RegisteredLabelWithPrivate<coset::iana::HeaderParameter>| match c {
         RegisteredLabelWithPrivate::PrivateUse(l) => *l == FORMAT_LABEL || extra_crit.contains(l),
@@ -82,6 +99,26 @@ pub(crate) fn check_body(h: &Header, kind: Kind, extra_crit: &[i64]) -> Result<(
             .iter()
             .any(|l| !h.crit.contains(&RegisteredLabelWithPrivate::PrivateUse(*l)))
     {
+        return Err(Refusal::Malformed);
+    }
+    let listed = |l: &Label| match l {
+        Label::Int(i) => *i == FORMAT_LABEL || extra_crit.contains(i) || extra.contains(i),
+        Label::Text(_) => false,
+    };
+    let one_signer = matches!(kind, Kind::DeviceCert | Kind::Frame | Kind::Receipt);
+    let only = Header {
+        alg: if one_signer { h.alg.clone() } else { None },
+        crit: h.crit.clone(),
+        content_type: h.content_type.clone(),
+        key_id: if one_signer {
+            h.key_id.clone()
+        } else {
+            Vec::new()
+        },
+        rest: h.rest.iter().filter(|(l, _)| listed(l)).cloned().collect(),
+        ..Header::default()
+    };
+    if *h != only {
         return Err(Refusal::Malformed);
     }
     match h
@@ -208,7 +245,7 @@ fn parse_multi(bytes: &[u8], kind: Kind, cap: usize) -> Result<CoseSign, Refusal
         }
         prev = Some(place);
     }
-    check_body(&s.protected.header, kind, &[])?;
+    check_body(&s.protected.header, kind, &[], &[])?;
     if !s.unprotected.is_empty() || s.payload.is_none() {
         return Err(Refusal::Malformed);
     }
@@ -288,7 +325,7 @@ pub fn open_one(
         return Err(Refusal::Malformed);
     }
     let h = &s.protected.header;
-    check_body(h, kind, &[])?;
+    check_body(h, kind, &[], &[])?;
     if h.alg.as_ref().and_then(Alg::from_cose) != Some(Alg::Ed25519) {
         return Err(Refusal::UnknownAlgorithm);
     }
