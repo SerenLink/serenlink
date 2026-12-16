@@ -193,9 +193,10 @@ payload must fit):
 | `min_full_version` | the oldest protocol version given full service (section 4.3) |
 | `appliance_tls_root` | DER, ECDSA P-256 (section 5.2); absent until the appliance exists |
 
-A store has one encoding: an explicit `valid_from` of 0, or a revocation list out of order or
-repeating a serial, is refused as non-canonical (section 7), so a store decoded and encoded again
-gives back the bytes received, extension keys aside.
+A store has one encoding: the same keys and the same set of revocations are written one way
+only. An explicit `valid_from` of 0, or a revocation list out of order or repeating a serial, is
+refused as non-canonical (section 7), so a store decoded and encoded again gives back the bytes
+received, extension keys aside.
 
 A successor store is accepted only if it meets the current store's `trust` threshold **and** its
 own, as TUF requires of a new root, so a store cannot name keys that never signed it. Revocation
@@ -503,8 +504,11 @@ its current trust and artifacts:
 - wrong hardware id;
 - stale `fresh_until`;
 - over a size cap;
-- a validity window on a trust store key without the `log` role;
-- a trust store successor that revokes less than the current store (section 1.5);
+- a validity window on a trust store key without the `log` role (section 1.5), refused as
+  malformed;
+- a trust store successor that revokes less than the current store: a lower
+  `min_identity_serial`, a revoked identity serial dropped at or above its own minimum, or a
+  device revocation dropped or moved later (section 1.5), refused as malformed;
 - a payload nested more than 16 levels deep (section 1.2), refused as malformed;
 - a block define with a `scale` on a signal that is not F32 or F64, or beyond ±18 (section 3.1),
   refused as malformed;
