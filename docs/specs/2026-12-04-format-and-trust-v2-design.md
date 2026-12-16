@@ -278,9 +278,10 @@ A **column** holds samples of one signal (its `local_id`) of one value type, wri
 or raw. A column with the same value type and scale, as written, as its signal's previous column
 (the last column before it with that `local_id`, adjacent or not) is refused: the encoder always
 merges it into that column, so samples of one signal written alike, with no column of that signal
-between them written otherwise, have one encoding. A column of a signal that differs in value type
-or scale from that signal's previous column stays apart, even when an earlier column of the signal
-is written like it: scale −2, raw, scale −2 is three columns.
+between them written otherwise, have one encoding. Raw counts as a scale here: two raw columns of
+one signal and value type are written alike. A column of a signal that differs in value type or
+scale from that signal's previous column stays apart, even when an earlier column of the signal is
+written like it: scale −2, raw, scale −2 is three columns.
 
 The codec study (`8-codec-study.md`) measured decimal scaling at −12 % on P1; delta-of-delta was
 not worth it and is not used.
