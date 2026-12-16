@@ -207,15 +207,16 @@ fn take_records(left: &mut u64, n: u64) -> Result<usize, DecodeError> {
     Ok(n as usize)
 }
 
-/// The column as scaled integers, if it declares a scale and every value fits.
+/// The column as scaled integers, if it declares a scale and every value is of its type and
+/// fits. A value of another type, which `Block::check` refuses, is never read as units.
 fn scaled(c: &Column) -> Option<(i8, Vec<i64>)> {
     let scale = c.scale.filter(|s| scale_fits(*s, c.value_type))?;
     let units = c
         .samples
         .iter()
-        .map(|(_, v)| match v {
-            Value::F64(x) => to_units(*x, scale),
-            Value::F32(x) => to_units(f64::from(*x), scale),
+        .map(|(_, v)| match (c.value_type, v) {
+            (ValueType::F64, Value::F64(x)) => to_units(*x, scale),
+            (ValueType::F32, Value::F32(x)) => to_units(f64::from(*x), scale),
             _ => None,
         })
         .map(|q| q.filter(|q| from_units_exact(*q, scale, c.value_type).is_some()))
@@ -328,8 +329,8 @@ impl Block {
     /// than [`MAX_ATTACHMENTS`] attachments or a blob over [`MAX_BLOB`] (`BadLength`), more
     /// than `u32::MAX` records (`TooManyRecords`). So is a sample whose value is not its
     /// column's type, which `push_sample` never builds but a column built by hand can
-    /// (`BadTag` of the column's value type, in the decoder's order: at that column's
-    /// samples, in sample order). Adjacent columns of one signal written
+    /// (`BadTag` of the column's value type, in the decoder's order: at the samples of the
+    /// column it is written in, in sample order). Adjacent columns of one signal written
     /// with the same value type and scale (built by hand, or kept apart by `push_sample` but
     /// both written raw) are written as one column, which decodes as their samples in order.
     pub fn encode(&self, out: &mut Vec<u8>) -> Result<(), DecodeError> {
@@ -923,5 +924,45 @@ mod tests {
                 Err(DecodeError::TooManyRecords)
             );
         }
+    }
+
+    /// A column of signal `local_id` holding `n` I64 samples, the second a Bool when `wrong`.
+    fn ints(local_id: u32, n: u64, wrong: bool) -> Column {
+        let samples = (0..n)
+            .map(|t| match t {
+                1 if wrong => (t, Value::Bool(true)),
+                _ => (t, Value::I64(t as i64)),
+            })
+            .collect();
+        Column {
+            local_id,
+            value_type: ValueType::I64,
+            scale: None,
+            samples,
+        }
+    }
+
+    /// A sample of another type is refused at its run's samples: after that run's record
+    /// count, before the next run's.
+    #[test]
+    fn a_sample_of_another_type_is_refused_after_its_runs_record_count() {
+        let bad_tag = Err(DecodeError::BadTag(ValueType::I64 as u8));
+        let mut b = Block::new(1, 1, 0);
+        // One run that holds a Bool and overflows the allowance.
+        b.columns = vec![ints(1, 4, true)];
+        let one = runs(&b.columns);
+        assert_eq!(b.check(&one, 3), Err(DecodeError::TooManyRecords));
+        assert_eq!(b.check(&one, 4), bad_tag);
+        // A Bool in the first run, the allowance overflowed by the second.
+        b.columns = vec![ints(1, 2, true), ints(2, 3, false)];
+        let two = runs(&b.columns);
+        assert_eq!(two.len(), 2);
+        assert_eq!(b.check(&two, 4), bad_tag);
+        assert_eq!(b.check(&two, 1), Err(DecodeError::TooManyRecords));
+        // A Bool in the second run, the allowance overflowed by it.
+        b.columns = vec![ints(1, 2, false), ints(2, 3, true)];
+        let two = runs(&b.columns);
+        assert_eq!(b.check(&two, 4), Err(DecodeError::TooManyRecords));
+        assert_eq!(b.check(&two, 5), bad_tag);
     }
 }

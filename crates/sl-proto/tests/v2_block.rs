@@ -755,7 +755,8 @@ fn a_sample_of_another_type_is_refused_in_columns_the_encoder_merges() {
     let i64_tag = DecodeError::BadTag(ValueType::I64 as u8);
     assert_eq!(refused(&block_of(vec![good.clone(), bad.clone()])), i64_tag);
     assert_eq!(refused(&block_of(vec![bad.clone(), good.clone()])), i64_tag);
-    // A scaled F64 column holding an F32 is refused, not written raw beside its neighbour.
+    // A scaled F64 column holding an F32 is refused. Before, the F32 was read as F64 units,
+    // so the column merged into its scaled neighbour and was written as F64.
     let scaled = column(1, Some(-2), vec![(0, Value::F64(1.25))]);
     let f32_in_it = mismatched(ValueType::F64, Some(-2), ValueType::F32);
     assert_eq!(
