@@ -17,7 +17,7 @@ use sl_proto::v2::identity::IdentityCert;
 use sl_proto::v2::refusal::Refusal;
 use sl_proto::v2::release::Roles;
 use sl_proto::v2::signed::{Kind, seal_one};
-use sl_proto::v2::trust::{DeviceRevocation, Thresholds, TrustStore};
+use sl_proto::v2::trust::{DeviceFloor, DeviceRevocation, Thresholds, TrustStore};
 use sl_proto::value::Value;
 
 fn blocks(n: u64, first_seq: u64) -> Vec<SealedBlock> {
@@ -169,7 +169,7 @@ fn a_third_party_checks_frame_device_identity_and_store() {
         revoked_identity_serials: vec![],
         min_full_version: 2,
         appliance_tls_root: None,
-        min_device_serial: 0,
+        device_floor: None,
         revoked_devices: vec![DeviceRevocation {
             serial: 13,
             from_ms: 5_000,
@@ -210,6 +210,25 @@ fn a_third_party_checks_frame_device_identity_and_store() {
         Some(Refusal::Revoked)
     );
     assert!(verify_chain_at(&frame, &device_cert([7; 16], 13), &any, &store, Some(4_999)).is_ok());
+    // A floor at serial 13 from 3,000 ms revokes serial 12 from then: data registered before
+    // keeps its standing.
+    let floored = TrustStore {
+        device_floor: Some(DeviceFloor {
+            serial: 13,
+            from_ms: 3_000,
+        }),
+        ..store.clone()
+    };
+    let below = device_cert([7; 16], 12);
+    assert_eq!(
+        verify_chain(&frame, &below, &any, &floored).err(),
+        Some(Refusal::Revoked)
+    );
+    assert_eq!(
+        verify_chain_at(&frame, &below, &any, &floored, Some(3_000)).err(),
+        Some(Refusal::Revoked)
+    );
+    assert!(verify_chain_at(&frame, &below, &any, &floored, Some(2_999)).is_ok());
     // An identity scoped to other hardware cannot vouch for this device.
     let pi_only = identity_cert(vec!["pi-linux-arm64".into()]);
     assert_eq!(

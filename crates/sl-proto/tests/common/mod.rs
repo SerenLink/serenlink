@@ -40,7 +40,7 @@ pub fn world() -> World {
         revoked_identity_serials: vec![],
         min_full_version: 2,
         appliance_tls_root: None,
-        min_device_serial: 0,
+        device_floor: None,
         revoked_devices: vec![],
     };
     // Not [9; 32]: that is the log key's Ed25519 seed, and the vectors must tell them apart.

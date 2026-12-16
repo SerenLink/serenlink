@@ -11,13 +11,18 @@
 //!
 //! A store has one encoding: `from_payload(b)?.to_payload() == b` for every accepted `b`
 //! without extension keys (1000 and up, which a decoder ignores). So an explicit `valid_from`
-//! or `min_device_serial` of 0, and revocation lists not strictly ascending by serial, are
+//! of 0, a device floor at serial 0, revocation lists not strictly ascending by serial, and a
+//! listed revocation that `min_identity_serial` or the device floor already makes are
 //! `NonCanonical`. Only a log key carries a validity window, since windows bind only log-key
-//! checkpoints: on another key one would look binding and not be. Revocation only grows from a
-//! store to its successor (`accept_successor`): neither minimum serial falls, a serial leaves
-//! `revoked_identity_serials` only once it is below the successor's `min_identity_serial`, and
-//! a device revocation not below the successor's `min_device_serial` is never dropped nor its
-//! `from_ms` moved later. Raising a minimum is how a store makes room in its capped lists.
+//! checkpoints: on another key one would look binding and not be.
+//!
+//! Revocation only grows from a store to its successor (`accept_successor`):
+//! `min_identity_serial` never falls, and a serial leaves `revoked_identity_serials` only once
+//! it is below the successor's; the device floor's serial never falls nor its `from_ms` moves
+//! later, and a device revocation is never moved later nor dropped unless the successor's floor
+//! covers it. Raising a minimum or the floor is how a store makes room in its capped lists. The
+//! floor revokes from a time, as a device revocation does, so data registered before it keeps
+//! its standing (ADR 0013).
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -76,6 +81,22 @@ pub struct DeviceRevocation {
     pub from_ms: u64,
 }
 
+/// Every device certificate below `serial` is revoked from `from_ms`, as if each were listed
+/// with that time: the floor under which device revocations are compacted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeviceFloor {
+    pub serial: u64,
+    pub from_ms: u64,
+}
+
+impl DeviceFloor {
+    /// Whether the floor already revokes what `r` revokes: the same certificate, from the
+    /// same time or earlier.
+    pub fn covers(&self, r: &DeviceRevocation) -> bool {
+        r.serial < self.serial && self.from_ms <= r.from_ms
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TrustStore {
     pub version: u64,
@@ -87,10 +108,9 @@ pub struct TrustStore {
     pub revoked_identity_serials: Vec<u64>,
     pub min_full_version: u32,
     pub appliance_tls_root: Option<Vec<u8>>,
-    /// Device certificates (signed by the identity key) have their own serial space. Below
-    /// this serial they are revoked whatever their registration time; 0 is written by leaving
-    /// the field out.
-    pub min_device_serial: u64,
+    /// Device certificates (signed by the identity key) have their own serial space. `None`
+    /// is written by leaving the field out; a floor's serial is at least 1.
+    pub device_floor: Option<DeviceFloor>,
     pub revoked_devices: Vec<DeviceRevocation>,
 }
 
@@ -153,8 +173,8 @@ impl TrustStore {
                     .collect(),
             ),
         ));
-        if self.min_device_serial != 0 {
-            fields.push((10, uint(self.min_device_serial)));
+        if let Some(f) = &self.device_floor {
+            fields.push((10, Value::Array(vec![uint(f.serial), uint(f.from_ms)])));
         }
         cbor::encode(&map(fields))
     }
@@ -247,6 +267,14 @@ impl TrustStore {
         if !ascending(revoked_identity_serials.iter().copied()) {
             return Err(Refusal::NonCanonical);
         }
+        let min_identity_serial = m.u64(5)?;
+        // A serial below the minimum is revoked already: listing it is a second encoding.
+        if revoked_identity_serials
+            .iter()
+            .any(|s| *s < min_identity_serial)
+        {
+            return Err(Refusal::NonCanonical);
+        }
         let appliance_tls_root = match m.get(8) {
             Some(v) => {
                 let root = cbor::as_bytes(v)?;
@@ -277,22 +305,33 @@ impl TrustStore {
         if !ascending(revoked_devices.iter().map(|r| r.serial)) {
             return Err(Refusal::NonCanonical);
         }
-        // 0 is written by leaving the field out.
-        let min_device_serial = match m.get(10).map(cbor::as_u64).transpose()? {
-            Some(0) => return Err(Refusal::NonCanonical),
-            Some(v) => v,
-            None => 0,
+        let device_floor = match m.get(10) {
+            Some(v) => match cbor::as_array(v)? {
+                [serial, from] => Some(DeviceFloor {
+                    serial: cbor::as_u64(serial)?,
+                    from_ms: cbor::as_u64(from)?,
+                }),
+                _ => return Err(Refusal::Malformed),
+            },
+            None => None,
         };
+        if let Some(f) = device_floor {
+            // A floor at 0 revokes nothing, and a revocation it covers is one it makes
+            // already: each would be a second encoding.
+            if f.serial == 0 || revoked_devices.iter().any(|r| f.covers(r)) {
+                return Err(Refusal::NonCanonical);
+            }
+        }
         Ok(TrustStore {
             version: m.u64(1)?,
             fresh_until_ms: m.u64(2)?,
             release_keys,
             thresholds,
-            min_identity_serial: m.u64(5)?,
+            min_identity_serial,
             revoked_identity_serials,
             min_full_version: u32::try_from(m.u64(7)?).map_err(|_| Refusal::Malformed)?,
             appliance_tls_root,
-            min_device_serial,
+            device_floor,
             revoked_devices,
         })
     }
@@ -366,9 +405,13 @@ impl TrustStore {
                 *s < next.min_identity_serial
                     || next.revoked_identity_serials.binary_search(s).is_ok()
             })
-            && next.min_device_serial >= self.min_device_serial
+            && match (self.device_floor, next.device_floor) {
+                (None, _) => true,
+                (Some(_), None) => false,
+                (Some(f), Some(n)) => n.serial >= f.serial && n.from_ms <= f.from_ms,
+            }
             && self.revoked_devices.iter().all(|r| {
-                r.serial < next.min_device_serial
+                next.device_floor.is_some_and(|f| f.covers(r))
                     || next
                         .revoked_devices
                         .binary_search_by_key(&r.serial, |n| n.serial)
@@ -389,15 +432,16 @@ impl TrustStore {
     }
 
     /// Whether a device certificate stands for data registered at `registered_ms`; `None`
-    /// (no proven time) means any revocation of the serial applies. Below `min_device_serial`
-    /// it never stands.
+    /// (no proven time) means any revocation of the serial applies, the floor's included.
     pub fn device_ok(&self, serial: u64, registered_ms: Option<u64>) -> bool {
-        serial >= self.min_device_serial
+        let before = |from_ms| registered_ms.is_some_and(|t| t < from_ms);
+        self.device_floor
+            .is_none_or(|f| serial >= f.serial || before(f.from_ms))
             && self
                 .revoked_devices
                 .iter()
                 .filter(|r| r.serial == serial)
-                .all(|r| registered_ms.is_some_and(|t| t < r.from_ms))
+                .all(|r| before(r.from_ms))
     }
 
     /// The keys that may sign log checkpoints (spec 3.5).
