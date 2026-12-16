@@ -4,13 +4,16 @@ with REFUSED, never a traceback.
     uv run -q --with cbor2==6.3.0 --with cryptography==51.0.1 --with slh-dsa==0.2.5 \
         --with zstandard==0.25.0 python -I -m unittest discover -s tools
 """
+import contextlib
 import hashlib
 import importlib.util
+import io
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 import cbor2
@@ -363,21 +366,31 @@ class Store(unittest.TestCase):
                 self.refuses(store([key(1)], extra={9: devices}), "revoked devices not strictly ascending")
         ve.parse_store(store([key(1)], extra={9: [[7, 2], [9, 1]]}))
 
-    def test_explicit_min_device_serial_zero(self):
-        # Leaving min_device_serial out means 0: writing it out is a second encoding (spec 1.5).
-        self.refuses(store([key(1)], extra={10: 0}), "min_device_serial of 0")
-        self.assertEqual(ve.parse_store(store([key(1)], extra={10: 1}))[0][10], 1)
+    def test_device_floor_at_serial_zero(self):
+        # A floor at 0 covers no certificate: it is the store without one, written another way.
+        self.refuses(store([key(1)], extra={10: [0, 5]}), "device floor at serial 0")
+        self.assertEqual(ve.parse_store(store([key(1)], extra={10: [1, 5]}))[0][10], [1, 5])
 
-    def test_min_device_serial_not_a_uint(self):
-        for value in (-1, True, 1 << 64):
+    def test_device_floor_not_a_pair_of_uints(self):
+        for value in (5, [5], [5, 1, 2], [-1, 0], [5, -1], [True, 0], [5, True], [1 << 64, 0], [5, 1 << 64]):
             with self.subTest(value=value):
-                self.refuses(store([key(1)], extra={10: value}), "min_device_serial")
+                self.refuses(store([key(1)], extra={10: value}), "device floor")
+
+    def test_a_revocation_the_store_already_covers(self):
+        # Listing what the store's own minimum or floor revokes is a second encoding of it.
+        self.refuses(store([key(1)], extra={5: 5, 6: [3, 7]}), "revoked identity below min_identity_serial")
+        ve.parse_store(store([key(1)], extra={5: 5, 6: [5, 7]}))
+        for devices in ([[7, 5000]], [[7, 6000]], [[3, 9000], [8, 1]]):
+            with self.subTest(devices=devices):
+                self.refuses(store([key(1)], extra={9: devices, 10: [8, 5000]}), "covered by the device floor")
+        # Revoked from before the floor's from_ms, or at or above its serial: not covered.
+        ve.parse_store(store([key(1)], extra={9: [[7, 4999], [8, 1]], 10: [8, 5000]}))
 
 
-def parsed(version=2, min_identity=1, identities=(7,), devices=((7, 5000),), min_device=0):
+def parsed(version=2, min_identity=1, identities=(7,), devices=((7, 5000),), floor=None):
     extra = {1: version, 5: min_identity, 6: list(identities), 9: [list(d) for d in devices]}
-    if min_device:
-        extra[10] = min_device
+    if floor:
+        extra[10] = list(floor)
     return ve.parse_store(store([key(1)], extra=extra))[0]
 
 
@@ -411,38 +424,71 @@ class Successor(unittest.TestCase):
             with self.subTest(devices=devices):
                 self.refuses(parsed(devices=devices), "drops or delays a device revocation")
 
-    def test_min_device_serial_falls(self):
-        current = parsed(version=1, min_device=5)
-        for minimum in (0, 4):
-            with self.subTest(minimum=minimum):
-                raises(self, "min_device_serial falls", ve.check_successor, current, parsed(min_device=minimum))
-        ve.check_successor(current, parsed(min_device=5))
+    def test_device_floor_falls_or_moves_later(self):
+        current = parsed(version=1, floor=(5, 5000))
+        for floor in (None, (4, 5000), (5, 5001), (6, 5001)):
+            with self.subTest(floor=floor):
+                raises(self, "device floor falls or moves later", ve.check_successor, current, parsed(floor=floor))
+        # Higher, or from earlier, is growth.
+        for floor in ((5, 5000), (6, 4000)):
+            ve.check_successor(current, parsed(floor=floor))
 
-    def test_a_device_revocation_leaves_only_below_the_new_minimum(self):
-        for minimum in (1, 7):
-            with self.subTest(minimum=minimum):
-                self.refuses(parsed(devices=(), min_device=minimum), "drops or delays a device revocation")
-        ve.check_successor(self.current, parsed(devices=(), min_device=8))
-        # Below the minimum the certificate is refused from 0, so a later from_ms revokes no less.
-        ve.check_successor(self.current, parsed(devices=((7, 6000),), min_device=8))
+    def test_a_device_revocation_leaves_only_when_the_new_floor_covers_it(self):
+        # Device 7 is revoked from 5,000 ms; dropping it un-revokes it unless the successor's
+        # floor revokes it from that time or earlier.
+        for floor in (None, (7, 0), (8, 5001)):
+            with self.subTest(floor=floor):
+                self.refuses(parsed(devices=(), floor=floor), "drops or delays a device revocation")
+        for floor in ((8, 5000), (8, 1000)):
+            ve.check_successor(self.current, parsed(devices=(), floor=floor))
 
 
 class Device(unittest.TestCase):
-    """Spec 1.5: a device certificate below min_device_serial is refused whatever its
-    registration time; a revoked one only for frames registered from its from_ms."""
+    """Spec 1.5: a device certificate below the floor's serial, or revoked, stands only for
+    frames registered before the floor's or the revocation's from_ms."""
 
-    def test_below_the_minimum(self):
-        s = parsed(min_device=5)
-        self.assertFalse(ve.device_ok(s, 4, 0))
-        self.assertFalse(ve.device_ok(s, 0, 0))
+    def test_below_the_floor(self):
+        s = parsed(floor=(5, 3000))
+        self.assertTrue(ve.device_ok(s, 4, 2999))
+        self.assertTrue(ve.device_ok(s, 0, 0))
+        self.assertFalse(ve.device_ok(s, 4, 3000))
         self.assertTrue(ve.device_ok(s, 5, 10**12))
 
     def test_revoked_from(self):
-        for s in (parsed(), parsed(min_device=5)):
-            with self.subTest(minimum=s.get(10, 0)):
+        for s in (parsed(), parsed(floor=(5, 3000))):
+            with self.subTest(floor=s.get(10)):
                 self.assertTrue(ve.device_ok(s, 7, 4999))
                 self.assertFalse(ve.device_ok(s, 7, 5000))
                 self.assertTrue(ve.device_ok(s, 8, 10**12))
+
+
+class Floor(unittest.TestCase):
+    """The committed evidence (device serial 3, registered at 1796000001000 ms) through `main`,
+    under its store with a device floor at serial 4 added: refused from the floor's from_ms,
+    kept for a frame registered before it."""
+
+    REGISTERED = 1796000001000
+
+    def verify(self, from_ms):
+        original = ve.pinned_store
+
+        def floored(d, pin):
+            s, keys = original(d, pin)
+            return {**s, 10: [4, from_ms]}, keys
+
+        with mock.patch.object(ve, "pinned_store", floored), contextlib.redirect_stdout(io.StringIO()) as out:
+            ve.main(VECTORS, PIN)
+        return out.getvalue()
+
+    def test_registered_at_or_after_the_floor(self):
+        for from_ms in (self.REGISTERED, self.REGISTERED - 1, 0):
+            with self.subTest(from_ms=from_ms):
+                raises(self, "device certificate revoked", self.verify, from_ms)
+
+    def test_registered_before_the_floor(self):
+        out = self.verify(self.REGISTERED + 1)
+        self.assertIn(f"registered   {self.REGISTERED} ms", out)
+        self.assertTrue(out.endswith("OK\n"))
 
 
 def nested(levels, open_=b"\x81", leaf=b"\x00"):
