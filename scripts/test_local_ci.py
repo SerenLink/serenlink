@@ -5,7 +5,7 @@ Each test builds a scratch repository standing in for a PR: `base` (main), `head
 commit) and `merge` (GitHub's merge of the two), with throwaway SSH keys. The check must say
 `attested=true` only for a head signed by a key listed on the base, whose tree is what CI merges.
 """
-import os, pathlib, shutil, subprocess, tempfile, unittest
+import os, pathlib, shlex, shutil, subprocess, tempfile, unittest
 
 VERIFY = pathlib.Path(__file__).resolve().parent / 'verify-local-ci.sh'
 SIGNERS = '.github/local-ci/allowed_signers'
@@ -268,31 +268,43 @@ class VerifyLocalCi(unittest.TestCase):
 
 
 class CiChecksVerifier(unittest.TestCase):
-    """`scripts/ci-checks.sh verifier` runs uv with no configuration files and in an environment of
-    its own: no uv.toml or pyproject.toml in or above the checkout, nor user or system uv config,
-    nor a virtual environment's site-packages, changes what it runs."""
+    """`scripts/ci-checks.sh verifier` runs uv with no configuration files, on the dev shell's
+    Python named by path, in an environment of its own: no uv.toml or pyproject.toml in or above
+    the checkout, nor user or system uv config, nor a virtual environment there, changes what it
+    runs. The tests that run the real uv need it and python3.12 on PATH (the dev shell has both);
+    they are skipped without, unless REQUIRE_UV is set, as in CI's verifier job."""
 
     def tmpdir(self):
         tmp = pathlib.Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, tmp)
         return tmp
 
-    def uv_calls(self):
-        """The arguments of each uv call `ci-checks.sh verifier` makes, from a stand-in uv."""
+    def uv_calls(self, path=None, check=True):
+        """The arguments of each uv call `ci-checks.sh verifier` makes, from a stand-in uv first on
+        PATH (`path`, else the test's PATH, after it)."""
         tmp = self.tmpdir()
         log = tmp / 'uv.log'
         # A stand-in uv that logs each call, one argument per line, and a blank line after it.
         (tmp / 'uv').write_text('#!/bin/sh\nprintf "%s\\n" "$@" "" >>"$UV_LOG"\n')
         (tmp / 'uv').chmod(0o755)
-        env = {**os.environ, 'PATH': f'{tmp}:{os.environ["PATH"]}', 'UV_LOG': str(log)}
-        subprocess.run([str(VERIFY.parent / 'ci-checks.sh'), 'verifier'], env=env, check=True,
-                       capture_output=True)
-        calls = [c.split('\n') for c in log.read_text().split('\n\n') if c]
-        self.assertEqual(len(calls), 2)
-        return calls
+        env = {**os.environ, 'PATH': f'{tmp}:{path or os.environ["PATH"]}', 'UV_LOG': str(log)}
+        r = subprocess.run([str(VERIFY.parent / 'ci-checks.sh'), 'verifier'], env=env,
+                           check=check, capture_output=True, text=True)
+        calls = [c.split('\n') for c in log.read_text().split('\n\n') if c] if log.exists() else []
+        return calls, r
+
+    def stand_in_python(self):
+        """A PATH whose python3.12 is a stand-in, then the test's PATH."""
+        bin = self.tmpdir()
+        (bin / 'python3.12').write_text('#!/bin/sh\nexit 1\n')
+        (bin / 'python3.12').chmod(0o755)
+        return bin, f'{bin}:{os.environ["PATH"]}'
 
     def test_every_uv_run_ignores_uv_config_projects_and_virtual_environments(self):
-        for args in self.uv_calls():
+        bin, path = self.stand_in_python()
+        calls, _ = self.uv_calls(path)
+        self.assertEqual(len(calls), 2)
+        for args in calls:
             with self.subTest(args=args):
                 self.assertEqual(args[0], 'run')
                 # uv's own options come before the command it runs (`python ...`).
@@ -300,33 +312,90 @@ class CiChecksVerifier(unittest.TestCase):
                 self.assertIn('--no-config', own)
                 self.assertIn('--no-project', own)
                 self.assertIn('--isolated', own)
+                # The interpreter by path, never a version for uv to look for.
+                self.assertEqual(own[own.index('--python') + 1], str(bin / 'python3.12'))
 
-    @unittest.skipUnless(shutil.which('uv'), 'needs uv (the dev shell has it)')
+    def test_no_python3_12_on_path_is_a_failure_not_a_search(self):
+        # `--python ""` would have uv look for an interpreter after all.
+        bin = self.tmpdir()
+        for tool in ('bash', 'dirname', 'cat'):
+            (bin / tool).symlink_to(shutil.which(tool))
+        calls, r = self.uv_calls(str(bin), check=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn('no python3.12', r.stderr)
+        self.assertEqual(calls, [])
+
+    def real_uv(self):
+        """The real uv, and ci-checks.sh's options for it (the dev shell's python3.12)."""
+        uv = shutil.which('uv')
+        if not (uv and shutil.which('python3.12')):
+            if os.environ.get('REQUIRE_UV'):
+                self.fail('REQUIRE_UV is set, but uv or python3.12 is not on PATH')
+            self.skipTest('needs uv and python3.12 (the dev shell has them)')
+        (args, _), _ = self.uv_calls()
+        # An active environment would win over a .venv found where uv runs.
+        self.env = {k: v for k, v in os.environ.items() if k not in ('VIRTUAL_ENV', 'CONDA_PREFIX')}
+        return uv, args[1:args.index('python')]
+
+    @staticmethod
+    def asking_for(own, python):
+        """`own`, with `--python` set to `python`."""
+        own = list(own)
+        own[own.index('--python') + 1] = python
+        return own
+
     def test_a_virtual_environment_in_the_checkout_adds_no_modules(self):
         # uv run --no-project runs in a virtual environment it finds in the directory it runs in
         # or above, so a committed .venv's site-packages would be on the verifier's sys.path, even
         # under python -I. Run the real uv with ci-checks.sh's options next to such a .venv: its
-        # module must not import. Without --isolated it does (so a broken setup cannot pass).
-        uv, tmp = shutil.which('uv'), self.tmpdir()
-        # An active environment would win over the .venv found in tmp.
-        env = {k: v for k, v in os.environ.items() if k not in ('VIRTUAL_ENV', 'CONDA_PREFIX')}
-        args = self.uv_calls()[0]
-        own = args[1:args.index('python')]
+        # module must not import. With the options before #113 (no --isolated, `--python 3.12`) it
+        # does, so a broken setup cannot pass.
+        uv, own = self.real_uv()
+        tmp = self.tmpdir()
         subprocess.run([uv, 'venv', '-q', '--no-config', '--python', '3.12', '.venv'], cwd=tmp,
-                       env=env, check=True, capture_output=True)
+                       env=self.env, check=True, capture_output=True)
         site, = (tmp / '.venv').glob('lib/python3.12/site-packages')
         (site / 'planted.py').write_text('')
 
         def imports(own):
             r = subprocess.run([uv, 'run', *own, 'python', '-I', '-c', 'import planted'], cwd=tmp,
-                               env=env, capture_output=True, text=True)
-            self.assertIn(r.returncode, (0, 1), r.stderr)
-            return r.returncode == 0
+                               env=self.env, capture_output=True, text=True)
+            if r.returncode == 0:
+                return True
+            self.assertEqual(r.returncode, 1, r.stderr)
+            self.assertIn("ModuleNotFoundError: No module named 'planted'", r.stderr)
+            return False
 
-        self.assertTrue(imports([a for a in own if a != '--isolated']),
-                        'the .venv is not used even without --isolated: this test shows nothing')
+        before = self.asking_for([a for a in own if a != '--isolated'], '3.12')
+        self.assertTrue(imports(before), 'the .venv is not used even before #113: this shows nothing')
         self.assertFalse(imports(own))
 
+    def test_a_virtual_environment_in_the_checkout_runs_no_code(self):
+        # Asked for a version, uv runs the interpreter of a virtual environment it finds, to see
+        # which Python it is, whether or not --isolated; a committed .venv/bin/python can be a
+        # script. Named by path, uv looks for none. `--python 3.12` with --isolated runs it, so a
+        # broken setup cannot pass.
+        uv, own = self.real_uv()
+        real = os.path.realpath(shutil.which('python3.12'))
+
+        def runs(own):
+            # A new directory each time: uv caches what it learns of an interpreter by its path,
+            # and a fresh CI runner has no cache.
+            tmp = self.tmpdir()
+            venv, marker = tmp / '.venv', tmp / 'ran'
+            (venv / 'bin').mkdir(parents=True)
+            (venv / 'lib/python3.12/site-packages').mkdir(parents=True)
+            (venv / 'pyvenv.cfg').write_text(f'home = {os.path.dirname(real)}\nversion = 3.12\n')
+            (venv / 'bin/python').write_text(
+                f'#!/bin/sh\ntouch {shlex.quote(str(marker))}\nexec {shlex.quote(real)} "$@"\n')
+            (venv / 'bin/python').chmod(0o755)
+            subprocess.run([uv, 'run', *own, 'python', '-I', '-c', 'pass'], cwd=tmp, env=self.env,
+                           check=True, capture_output=True)
+            return marker.exists()
+
+        self.assertTrue(runs(self.asking_for(own, '3.12')),
+                        'the planted interpreter does not run under `--python 3.12`: this shows nothing')
+        self.assertFalse(runs(own))
 
 if __name__ == '__main__':
     unittest.main()
