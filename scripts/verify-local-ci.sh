@@ -63,7 +63,9 @@ git diff --quiet "$base" "$head" -- ':(glob)**/.cargo' ':(glob)**/.cargo/**' \
 # --no-renames so a rename shows as the add it is, whatever diff.renames says.
 raw=$(git diff --raw --no-renames "$base" "$head" 2>/dev/null) \
   || no "git could not diff the PR"
-link=$(printf '%s\n' "$raw" | awk -F '\t' '$1 ~ /^:[0-7]+ 120000 / { print $2; exit }')
+# A here-string, not a pipe: awk stops at the first link, and a failing awk must not read as none.
+link=$(awk -F '\t' '$1 ~ /^:[0-7]+ 120000 / { print $2; exit }' <<<"$raw") \
+  || no "could not read the diff for symlinks"
 [ -z "$link" ] || no "the PR adds or changes a symlink ($link)"
 
 echo "local CI: $(git rev-parse --short "$head") passed the checks locally; skipping them here" >&2
