@@ -221,5 +221,30 @@ class VerifyLocalCi(unittest.TestCase):
         self.assertEqual(self.verify('', head, merge, why='not found'), 'attested=false')
 
 
+class CiChecksVerifier(unittest.TestCase):
+    """`scripts/ci-checks.sh verifier` runs uv with no configuration files: no uv.toml or
+    pyproject.toml in or above the checkout, nor user or system uv config, changes what it runs."""
+
+    def test_every_uv_run_ignores_uv_config_and_projects(self):
+        tmp = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp)
+        log = tmp / 'uv.log'
+        # A stand-in uv that logs each call, one argument per line, and a blank line after it.
+        (tmp / 'uv').write_text('#!/bin/sh\nprintf "%s\\n" "$@" "" >>"$UV_LOG"\n')
+        (tmp / 'uv').chmod(0o755)
+        env = {**os.environ, 'PATH': f'{tmp}:{os.environ["PATH"]}', 'UV_LOG': str(log)}
+        subprocess.run([str(VERIFY.parent / 'ci-checks.sh'), 'verifier'], env=env, check=True,
+                       capture_output=True)
+        calls = [c.split('\n') for c in log.read_text().split('\n\n') if c]
+        self.assertEqual(len(calls), 2)
+        for args in calls:
+            with self.subTest(args=args):
+                self.assertEqual(args[0], 'run')
+                # uv's own options come before the command it runs (`python ...`).
+                own = args[:args.index('python')]
+                self.assertIn('--no-config', own)
+                self.assertIn('--no-project', own)
+
+
 if __name__ == '__main__':
     unittest.main()
