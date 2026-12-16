@@ -181,10 +181,35 @@ class VerifyLocalCi(unittest.TestCase):
                                 prepare=lambda: self.stage(path, 'original'))
                 self.assertEqual(self.verify(*pr, why='changes uv config'), 'attested=false')
 
+    def test_pr_that_changes_a_virtual_environment(self):
+        # uv runs a virtual environment's interpreter when it finds one (a .venv, or a directory
+        # with a pyvenv.cfg) where it runs or above, and a .pth in its site-packages runs code at
+        # start-up. Any depth counts, as for config.
+        for path in ('pyvenv.cfg', 'tools/pyvenv.cfg', '.venv/pyvenv.cfg', '.venv/bin/python',
+                     '.venv/lib/python3.12/site-packages/x.pth', 'tools/.venv/bin/python',
+                     'crates/x/sub/.venv/x', '.venv'):
+            with self.subTest(path=path):
+                self.setUp()
+                files = {'b.txt': '2', path: 'import os'}
+                self.assertEqual(self.verify(*self.pr(self.ci_key, head_files=files),
+                                             why='changes a virtual environment'), 'attested=false')
+
+    def test_pr_that_changes_a_virtual_environment_on_the_base(self):
+        # A change to a .venv or pyvenv.cfg already on the base counts as much as a new one.
+        for path in ('.venv/bin/python', 'tools/pyvenv.cfg'):
+            with self.subTest(path=path):
+                self.setUp()
+                pr = self.pr_by(lambda: self.stage(path, 'changed'),
+                                prepare=lambda: self.stage(path, 'original'))
+                self.assertEqual(self.verify(*pr, why='changes a virtual environment'),
+                                 'attested=false')
+
     def test_names_like_config_files_are_not_config(self):
         for path in ('notclippy.toml', 'clippy.toml.bak', '.cargofoo/config.toml', '.configfoo',
                      'crates/x/rustfmt.toml.orig', 'notuv.toml', 'uv.toml.bak',
-                     'tools/mypyproject.toml', 'pyproject.toml.orig', 'uv.lock'):
+                     'tools/mypyproject.toml', 'pyproject.toml.orig', 'uv.lock',
+                     'venv.cfg', 'pyvenv.cfg.bak', 'tools/mypyvenv.cfg', 'my.venv/x', '.venvfoo/x',
+                     'venv/bin/python', '.venv.bak', 'tools/x.venv'):
             with self.subTest(path=path):
                 self.setUp()
                 files = {'b.txt': '2', path: 'x'}
