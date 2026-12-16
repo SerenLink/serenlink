@@ -9,8 +9,12 @@ use sha2::{Digest, Sha256};
 
 pub type Hash = [u8; 32];
 
-/// 2^64 leaves need 64 hashes; no proof is longer.
+/// The longest inclusion proof: a tree of up to 2^64 - 1 leaves needs at most 64 hashes.
 pub const MAX_PROOF_HASHES: usize = 64;
+
+/// The longest consistency proof, one hash more than an inclusion proof: RFC 9162 2.1.4.2
+/// allows it, and sizes 2^63 + 1 to 2^64 - 1 need it.
+const MAX_CONSISTENCY_HASHES: usize = MAX_PROOF_HASHES + 1;
 
 pub fn leaf_hash(entry: &[u8]) -> Hash {
     let mut h = Sha256::new();
@@ -113,8 +117,8 @@ pub fn verify_inclusion(leaf: &Hash, index: u64, size: u64, path: &[Hash], root:
     root_from_inclusion(leaf, index, size, path).as_ref() == Some(root)
 }
 
-/// RFC 9162 2.1.4.2. Equal sizes need equal roots and an empty proof; the empty tree is
-/// consistent with every tree.
+/// RFC 9162 2.1.4.2. Equal sizes need equal roots and an empty proof; the empty tree, whose
+/// root is `empty_root()`, is consistent with every tree.
 pub fn verify_consistency(
     old_size: u64,
     old_root: &Hash,
@@ -122,7 +126,10 @@ pub fn verify_consistency(
     new_root: &Hash,
     proof: &[Hash],
 ) -> bool {
-    if old_size > new_size || proof.len() > MAX_PROOF_HASHES {
+    if old_size > new_size || proof.len() > MAX_CONSISTENCY_HASHES {
+        return false;
+    }
+    if old_size == 0 && *old_root != empty_root() {
         return false;
     }
     if old_size == new_size {
