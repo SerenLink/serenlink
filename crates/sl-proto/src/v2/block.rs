@@ -4,20 +4,22 @@
 //! packed. A float column whose signal declares a decimal resolution (`scale`) is written as
 //! integers in units of 10^scale; if any value is not finite or out of range the column is
 //! written raw (XOR with the previous value, as v1). Varints must be in their shortest form,
-//! so a block has exactly one encoding. For the same reason two adjacent columns of one signal
-//! are never written with the same value type and scale: the encoder merges them into one, and
-//! the decoder refuses them. A blob holds at most [`MAX_BLOB`] bytes. Defines carry `scale`
-//! (only on a float signal, within [`MAX_SCALE`]) and `heartbeat_ms` (spec 3.2); anchors carry
-//! validity and leap flags. Section 5 holds logbook entries (ADR 0015): service, crew,
-//! laid-up periods, incidents and notes, signed and receipted like instrument data.
+//! so a block has exactly one encoding. For the same reason a column is never written with the
+//! value type and scale of its signal's previous column, adjacent or not: the encoder merges it
+//! into that column, and the decoder refuses it. A blob holds at most [`MAX_BLOB`] bytes.
+//! Defines carry `scale` (only on a float signal, within [`MAX_SCALE`]) and `heartbeat_ms`
+//! (spec 3.2); anchors carry validity and leap flags. Section 5 holds logbook entries (ADR
+//! 0015): service, crew, laid-up periods, incidents and notes, signed and receipted like
+//! instrument data.
 //!
 //! The encoder refuses whatever the decoder would refuse, with the error the decoder gives
 //! first for it, before writing anything (`Block::encode`): a define's scale, entry text and
 //! attachments over their caps, a blob over its cap, more records than a `u32` counts. It
 //! also refuses a sample whose value is not its column's type (spec 3.1: a column holds one
 //! value type), which no bytes can hold, as `BadTag` of the column's value type. Any other
-//! block is written so it decodes: a column scale it cannot write is written raw, and
-//! adjacent columns written alike are merged.
+//! block is written so it decodes: a column scale it cannot write is written raw, and a
+//! column written like its signal's previous column is merged into it.
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -115,9 +117,9 @@ pub struct Column {
     pub value_type: ValueType,
     /// How the column is written, not the signal's resolution, which its define holds. A
     /// column asked to be scaled is written raw when a value is not finite or does not fit;
-    /// it then decodes with `scale: None`, its values exact. A column written with the local
-    /// id, value type and scale of the column before it is merged into that column by
-    /// `encode`.
+    /// it then decodes with `scale: None`, its values exact. A column written with the value
+    /// type and scale of its signal's previous column (the last before it with its local id,
+    /// adjacent or not) is merged into that column by `encode`.
     pub scale: Option<i8>,
     pub samples: Vec<(u64, Value)>,
 }
@@ -303,8 +305,9 @@ impl Block {
     }
 
     /// Append to the last column of this signal if it has the same type and scale, else
-    /// start a new one. Columns that are still written alike are merged by `encode`. The
-    /// column's type is the value's, so a column built here only holds values of its type.
+    /// start a new one. A column still written like its signal's previous one (both written
+    /// raw) is merged into it by `encode`. The column's type is the value's, so a column built
+    /// here only holds values of its type.
     pub fn push_sample(&mut self, local_id: u32, scale: Option<i8>, mono_ms: u64, value: Value) {
         let value_type = value.value_type();
         match self.columns.iter().rposition(|c| c.local_id == local_id) {
@@ -330,9 +333,10 @@ impl Block {
     /// than `u32::MAX` records (`TooManyRecords`). So is a sample whose value is not its
     /// column's type, which `push_sample` never builds but a column built by hand can
     /// (`BadTag` of the column's value type, in the decoder's order: at the samples of the
-    /// column it is written in, in sample order). Adjacent columns of one signal written
-    /// with the same value type and scale (built by hand, or kept apart by `push_sample` but
-    /// both written raw) are written as one column, which decodes as their samples in order.
+    /// column it is written in, in sample order). A column written with the value type and
+    /// scale of its signal's previous column, adjacent or not (built by hand, or kept apart by
+    /// `push_sample` but both written raw), is written as part of that column, which decodes
+    /// as both columns' samples in order, where the first of them is.
     pub fn encode(&self, out: &mut Vec<u8>) -> Result<(), DecodeError> {
         let runs = runs(&self.columns);
         self.check(&runs, u64::from(u32::MAX))?;
@@ -555,7 +559,8 @@ impl Block {
             });
         }
 
-        let mut prev = None;
+        // Each signal's previous column, as written: its value type and scale.
+        let mut prev = BTreeMap::new();
         for _ in 0..r.count()? {
             let local_id = r.u32()?;
             let value_type = r.value_type()?;
@@ -571,8 +576,8 @@ impl Block {
                 }
                 other => return Err(DecodeError::BadTag(other)),
             };
-            // The encoder would have written this column as part of the one before it.
-            if prev.replace((local_id, value_type, scale)) == Some((local_id, value_type, scale)) {
+            // The encoder would have written this column as part of its signal's previous one.
+            if prev.insert(local_id, (value_type, scale)) == Some((value_type, scale)) {
                 return Err(DecodeError::BadTag(value_type as u8));
             }
             let base = block.base_mono_ms;
@@ -604,24 +609,25 @@ impl Block {
     }
 }
 
-/// Adjacent columns that are written alike: one local id, value type and scale as written
-/// (`scaled` gives it, with the units when the run is scaled). The encoder writes a run as one
-/// column.
+/// Columns of one signal written alike: one local id, value type and scale as written
+/// (`scaled` gives it, with the units when the run is scaled). A column written like its
+/// signal's previous run, adjacent or not, joins it. The encoder writes a run as one column,
+/// where its first column is.
 struct Run<'a> {
-    columns: &'a [Column],
+    columns: Vec<&'a Column>,
     scaled: Option<(i8, Vec<i64>)>,
 }
 
 fn runs(columns: &[Column]) -> Vec<Run<'_>> {
     let mut runs: Vec<Run<'_>> = Vec::new();
-    let mut start = 0;
-    for (i, c) in columns.iter().enumerate() {
+    // Each signal's last run, by index.
+    let mut last = BTreeMap::new();
+    for c in columns {
         let scaled = scaled(c);
-        if let Some(run) = runs.last_mut() {
-            let last = &run.columns[0];
-            let same_signal = last.local_id == c.local_id && last.value_type == c.value_type;
+        if let Some(&i) = last.get(&c.local_id) {
+            let run: &mut Run<'_> = &mut runs[i];
             let merged = match (&mut run.scaled, scaled.as_ref()) {
-                _ if !same_signal => false,
+                _ if run.columns[0].value_type != c.value_type => false,
                 (None, None) => true,
                 (Some((a, units)), Some((b, more))) if a == b => {
                     units.extend_from_slice(more);
@@ -630,13 +636,13 @@ fn runs(columns: &[Column]) -> Vec<Run<'_>> {
                 _ => false,
             };
             if merged {
-                run.columns = &columns[start..=i];
+                run.columns.push(c);
                 continue;
             }
         }
-        start = i;
+        last.insert(c.local_id, runs.len());
         runs.push(Run {
-            columns: &columns[i..=i],
+            columns: vec![c],
             scaled,
         });
     }
@@ -964,5 +970,21 @@ mod tests {
         let two = runs(&b.columns);
         assert_eq!(b.check(&two, 4), Err(DecodeError::TooManyRecords));
         assert_eq!(b.check(&two, 5), bad_tag);
+    }
+
+    /// A column written like its signal's previous column, other signals' columns between, is
+    /// read with that column: its records and samples come before theirs.
+    #[test]
+    fn a_column_merged_into_its_signals_previous_column_is_checked_with_it() {
+        let bad_tag = Err(DecodeError::BadTag(ValueType::I64 as u8));
+        let mut b = Block::new(1, 1, 0);
+        b.columns = vec![ints(1, 2, false), ints(2, 3, false), ints(1, 2, true)];
+        let merged = runs(&b.columns);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].columns.len(), 2);
+        // Signal 1's four samples overflow an allowance of 3, before signal 2's are counted.
+        assert_eq!(b.check(&merged, 3), Err(DecodeError::TooManyRecords));
+        // With 4, signal 1's Bool is read before signal 2's three samples overflow it.
+        assert_eq!(b.check(&merged, 4), bad_tag);
     }
 }

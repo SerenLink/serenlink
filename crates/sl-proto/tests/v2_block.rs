@@ -453,6 +453,109 @@ fn columns_written_raw_merge_with_a_raw_neighbour_of_their_signal() {
     assert_eq!(encoded(&back), once);
 }
 
+#[test]
+fn decode_refuses_a_column_written_like_its_signals_previous_column() {
+    // Columns of signals 1, 2 and 3, then signal 3's id rewritten as 1: signal 1's previous
+    // column is two columns back, written alike. The third column starts where a block of the
+    // first two alone ends.
+    let first = column(1, None, vec![(0, Value::I64(5))]);
+    let second = column(2, None, vec![(1, Value::Bool(true))]);
+    let third = column(3, None, vec![(2, Value::I64(6))]);
+    let at = encoded(&block_of(vec![first.clone(), second.clone()])).len();
+    let mut buf = encoded(&block_of(vec![first, second, third]));
+    assert_eq!(buf[at], 3);
+    buf[at] = 1;
+    assert_eq!(
+        Block::decode_bounded(&buf, u32::MAX),
+        Err(DecodeError::BadTag(ValueType::I64 as u8))
+    );
+}
+
+#[test]
+fn a_column_unlike_its_signals_previous_column_round_trips() {
+    // Each column of signal 1 differs from signal 1's column before it, though not from an
+    // earlier one: push_sample builds these, and they stay apart.
+    let mut b = Block::new(1, 1, 0);
+    b.push_sample(1, Some(-2), 0, Value::F64(1.25));
+    b.push_sample(2, None, 0, Value::I64(7));
+    b.push_sample(1, None, 1, Value::F64(1.5));
+    b.push_sample(1, Some(-2), 2, Value::F64(2.75));
+    b.push_sample(1, None, 3, Value::I64(5));
+    b.push_sample(2, None, 3, Value::Bool(true));
+    b.push_sample(1, None, 4, Value::Enum(5));
+    b.push_sample(1, None, 5, Value::I64(6));
+    assert_eq!(b.columns.len(), 8);
+    assert_eq!(round_trip(&b), b);
+}
+
+#[test]
+fn encode_merges_a_column_into_its_signals_previous_column() {
+    let merged = block_of(vec![
+        column(
+            1,
+            Some(-2),
+            vec![(0, Value::F64(1.25)), (2, Value::F64(2.75))],
+        ),
+        column(2, None, vec![(1, Value::I64(7))]),
+        column(3, None, vec![(1, Value::Bool(true))]),
+    ]);
+    let by_hand = block_of(vec![
+        column(1, Some(-2), vec![(0, Value::F64(1.25))]),
+        column(2, None, vec![(1, Value::I64(7))]),
+        column(3, None, vec![(1, Value::Bool(true))]),
+        column(1, Some(-2), vec![(2, Value::F64(2.75))]),
+    ]);
+    assert_eq!(encoded(&by_hand), encoded(&merged));
+    assert_eq!(round_trip(&by_hand), merged);
+}
+
+#[test]
+fn a_column_written_raw_merges_into_its_signals_previous_raw_column() {
+    // push_sample keeps signal 1's columns apart (their scales differ), but both are written
+    // raw, the first for its value that is not finite.
+    let mut b = Block::new(1, 1, 0);
+    b.push_sample(1, Some(-2), 0, Value::F64(f64::NAN));
+    b.push_sample(2, None, 0, Value::I64(7));
+    b.push_sample(1, None, 1, Value::F64(1.5));
+    assert_eq!(b.columns.len(), 3);
+    let once = encoded(&b);
+    let back = Block::decode_bounded(&once, u32::MAX).unwrap();
+    assert_eq!(back.columns.len(), 2);
+    assert_eq!((back.columns[0].local_id, back.columns[0].scale), (1, None));
+    let want: Vec<_> = [&b.columns[0], &b.columns[2]]
+        .iter()
+        .flat_map(|c| c.samples.clone())
+        .collect();
+    assert_eq!(
+        format!("{:?}", back.columns[0].samples),
+        format!("{want:?}")
+    );
+    assert_eq!(back.columns[1], b.columns[1]);
+    assert_eq!(encoded(&back), once);
+}
+
+#[test]
+fn a_refusal_in_a_merged_column_comes_where_its_signals_previous_column_is_read() {
+    // Signal 1's second column is written with its first, before signal 2's column, so its
+    // sample of another type is the refusal the decoder reads first.
+    let good = column(1, None, vec![(0, Value::I64(5))]);
+    let blob_holding_an_int = Column {
+        local_id: 2,
+        value_type: ValueType::Blob,
+        scale: None,
+        samples: vec![(1, Value::I64(1))],
+    };
+    let int_holding_a_bool = mismatched(ValueType::I64, None, ValueType::Bool);
+    assert_eq!(
+        refused(&block_of(vec![
+            good,
+            blob_holding_an_int,
+            int_holding_a_bool
+        ])),
+        DecodeError::BadTag(ValueType::I64 as u8)
+    );
+}
+
 /// `encode`'s refusal of `b`, checked to leave `out` as it was.
 fn refused(b: &Block) -> DecodeError {
     let mut out = vec![7];
@@ -980,13 +1083,52 @@ fn any_block() -> impl Strategy<Value = Block> {
         )
 }
 
+/// The scale `c` is written with: spec 3.1 writes a column scaled only if every value can be,
+/// else raw. Whether a value can be is read from the codec, one sample at a time, not from the
+/// encoder's code. A sample of another type than its column, which `encode` refuses, cannot be.
+fn written_scale(c: &Column) -> Option<i8> {
+    let float = matches!(c.value_type, ValueType::F32 | ValueType::F64);
+    let alone = |s: &(u64, Value)| {
+        let mut out = Vec::new();
+        let one = Column {
+            samples: vec![s.clone()],
+            ..c.clone()
+        };
+        block_of(vec![one]).encode(&mut out).is_ok()
+            && Block::decode_bounded(&out, u32::MAX).unwrap().columns[0]
+                .scale
+                .is_some()
+    };
+    c.scale
+        .filter(|s| float && (-MAX_SCALE..=MAX_SCALE).contains(s) && c.samples.iter().all(alone))
+}
+
+/// `b`'s columns as the decoder reads them (spec 3.1): a column written like its signal's
+/// previous column (the same local id, value type and written scale), adjacent or not, is
+/// written as part of it.
+fn layout(b: &Block) -> Vec<Vec<&Column>> {
+    let mut runs: Vec<(ValueType, Option<i8>, Vec<&Column>)> = Vec::new();
+    for c in &b.columns {
+        let written = (c.value_type, written_scale(c));
+        match runs
+            .iter_mut()
+            .rev()
+            .find(|r| r.2[0].local_id == c.local_id)
+        {
+            Some(r) if (r.0, r.1) == written => r.2.push(c),
+            _ => runs.push((written.0, written.1, vec![c])),
+        }
+    }
+    runs.into_iter().map(|r| r.2).collect()
+}
+
 /// The error the decoder gives first for `b`, if `b` holds a value spec 3.1 refuses (a define's
 /// scale beyond `MAX_SCALE` or on a signal that is not a float, entry text or attachments over
 /// their caps, a blob over its cap) or more records than a `u32` counts. Worked out from the
-/// spec and the decoder's reading order (defines, anchors, gaps, entries, columns, and a
-/// column's samples in order), not from the encoder's code. A sample whose value is not its
-/// column's type cannot be written: it is refused as `BadTag` of the column's value type, where
-/// the decoder would read it (owner's decision on #107).
+/// spec and the decoder's reading order (defines, anchors, gaps, entries, columns as `layout`
+/// gives them, and a column's samples in order), not from the encoder's code. A sample whose
+/// value is not its column's type cannot be written: it is refused as `BadTag` of the column's
+/// value type, where the decoder would read it (owner's decision on #107).
 fn first_refusal(b: &Block) -> Option<DecodeError> {
     let mut left = u64::from(u32::MAX);
     let mut take = |n: usize| {
@@ -1016,16 +1158,16 @@ fn first_refusal(b: &Block) -> Option<DecodeError> {
         {
             return Err(DecodeError::BadLength);
         }
-        // The encoder merges some columns, so the decoder takes their samples together; the
-        // generated blocks stay far below the allowance, where that cannot change the error.
-        for c in &b.columns {
-            take(c.samples.len())?;
-            for (_, v) in &c.samples {
-                if v.value_type() != c.value_type {
-                    return Err(DecodeError::BadTag(c.value_type as u8));
-                }
-                if matches!(v, Value::Blob(x) if x.len() > MAX_BLOB) {
-                    return Err(DecodeError::BadLength);
+        for run in layout(b) {
+            take(run.iter().map(|c| c.samples.len()).sum())?;
+            for c in run {
+                for (_, v) in &c.samples {
+                    if v.value_type() != c.value_type {
+                        return Err(DecodeError::BadTag(c.value_type as u8));
+                    }
+                    if matches!(v, Value::Blob(x) if x.len() > MAX_BLOB) {
+                        return Err(DecodeError::BadLength);
+                    }
                 }
             }
         }
@@ -1057,14 +1199,13 @@ proptest! {
                 prop_assert_eq!(&back.anchors, &b.anchors);
                 prop_assert_eq!(&back.gaps, &b.gaps);
                 prop_assert_eq!(&back.entries, &b.entries);
-                let times = |b: &Block| -> Vec<(u32, u64)> {
-                    b.columns.iter().flat_map(|c| c.samples.iter().map(|(t, _)| (c.local_id, *t))).collect()
+                // Each sample's signal, time and type, in the order the columns are written.
+                let samples = |columns: Vec<&Column>| -> Vec<(u32, u64, ValueType)> {
+                    columns.into_iter().flat_map(|c| c.samples.iter().map(|(t, v)| (c.local_id, *t, v.value_type()))).collect()
                 };
-                prop_assert_eq!(times(&back), times(&b));
-                let types = |b: &Block| -> Vec<ValueType> {
-                    b.columns.iter().flat_map(|c| c.samples.iter().map(|(_, v)| v.value_type())).collect()
-                };
-                prop_assert_eq!(types(&back), types(&b));
+                let runs = layout(&b);
+                prop_assert_eq!(back.columns.len(), runs.len());
+                prop_assert_eq!(samples(back.columns.iter().collect()), samples(runs.concat()));
                 let mut again = Vec::new();
                 back.encode(&mut again).unwrap();
                 prop_assert_eq!(&again[..], &out[1..]);
