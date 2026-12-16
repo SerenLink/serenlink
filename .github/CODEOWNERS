@@ -25,7 +25,8 @@ rust-toolchain.toml          @serenlink/owners
 # uv config, at any depth: ci-checks.sh runs uv with --no-config, but it is gated all the same.
 uv.toml                      @serenlink/owners
 pyproject.toml               @serenlink/owners
-# Virtual environments, at any depth: uv runs the interpreter of one it finds, even with --isolated.
+# Virtual environments, at any depth: ci-checks.sh names its Python by path and runs uv with
+# --isolated, so none should be used, but they are gated all the same.
 .venv                        @serenlink/owners
 pyvenv.cfg                   @serenlink/owners
 /AGENTS.md                   @serenlink/owners

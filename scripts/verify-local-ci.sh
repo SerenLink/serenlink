@@ -65,10 +65,10 @@ git diff --quiet "$base" "$head" -- ':(glob)**/uv.toml' ':(glob)**/pyproject.tom
   || no "the PR changes uv config"
 
 # uv run uses a virtual environment it finds in the directory it runs in or above: a .venv, or the
-# directory itself if it holds a pyvenv.cfg. ci-checks.sh runs it with --isolated, so its
-# site-packages (a .pth there runs code at start-up) are not on the verifier's path, but uv still
-# runs its interpreter to see which Python it is. `**/.venv` is a file or symlink in .venv's
-# place, `**/.venv/**` what is in the directory.
+# directory itself if it holds a pyvenv.cfg; its interpreter can be a script, and a .pth in its
+# site-packages runs code at start-up. ci-checks.sh names its interpreter by path and runs with
+# --isolated, so neither should run; a PR that changes one still does not attest itself.
+# `**/.venv` is a file or symlink in .venv's place, `**/.venv/**` what is in the directory.
 git diff --quiet "$base" "$head" -- ':(glob)**/.venv' ':(glob)**/.venv/**' \
   ':(glob)**/pyvenv.cfg' 2>/dev/null \
   || no "the PR changes a virtual environment"
