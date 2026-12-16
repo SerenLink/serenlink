@@ -268,7 +268,9 @@ The codec study (`8-codec-study.md`) measured decimal scaling at −12 % on P1; 
 not worth it and is not used.
 
 Define gains:
-- `scale`: decimal exponent of the signal's resolution, or none;
+- `scale`: decimal exponent of the signal's resolution, or none. Only an F32 or F64 signal has
+  one, and it lies within ±18 (10^18 is the largest power of ten an i64 holds); a define with a
+  scale on any other signal, or beyond ±18, is refused, by the encoder and the decoder;
 - `heartbeat_ms`: section 3.2, default 60,000.
 
 Time anchors gain a validity flag, a leap-second indicator, and the source's quality as today.
@@ -495,6 +497,8 @@ its current trust and artifacts:
 - stale `fresh_until`;
 - over a size cap;
 - a payload nested more than 16 levels deep (section 1.2), refused as malformed;
+- a block define with a `scale` on a signal that is not F32 or F64, or beyond ±18 (section 3.1),
+  refused as malformed;
 - version not newer;
 - non-empty unprotected header, the body's or a signer's (except an evidence statement's
   receipts and time);
