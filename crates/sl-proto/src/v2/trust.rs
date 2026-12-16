@@ -8,6 +8,15 @@
 //! verifier outside SerenLink starts from a pinned root, the SHA-256 of the first store it
 //! trusts, published out of band (`open_pinned`); a store that only signs itself proves
 //! nothing.
+//!
+//! A store has one encoding: `from_payload(b)?.to_payload() == b` for every accepted `b`
+//! without extension keys (1000 and up, which a decoder ignores). So an explicit `valid_from`
+//! of 0, and revocation lists not strictly ascending by serial, are `NonCanonical`. Only a log
+//! key carries a validity window, since windows bind only log-key checkpoints: on another key
+//! one would look binding and not be. Revocation only grows from a store to its successor
+//! (`accept_successor`): `min_identity_serial` never falls, a serial leaves
+//! `revoked_identity_serials` only once it is below the successor's minimum, and a device
+//! revocation is never dropped nor its `from_ms` moved later.
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -163,12 +172,17 @@ impl TrustStore {
             {
                 return Err(Refusal::Malformed);
             }
+            if (k.get(4).is_some() || k.get(5).is_some()) && roles != Roles::LOG {
+                return Err(Refusal::Malformed);
+            }
             let key = ReleaseKey {
                 ed25519: cbor::fixed(k.bytes(1)?)?,
                 slh_dsa: cbor::fixed(k.bytes(2)?)?,
                 roles,
-                valid_from_ms: match k.get(4) {
-                    Some(v) => cbor::as_u64(v)?,
+                // 0 is written by leaving the field out.
+                valid_from_ms: match k.get(4).map(cbor::as_u64).transpose()? {
+                    Some(0) => return Err(Refusal::NonCanonical),
+                    Some(v) => v,
                     None => 0,
                 },
                 valid_until_ms: match k.get(5) {
@@ -219,6 +233,9 @@ impl TrustStore {
         if revoked_identity_serials.len() > MAX_REVOKED_IDENTITIES {
             return Err(Refusal::TooLarge);
         }
+        if !ascending(revoked_identity_serials.iter().copied()) {
+            return Err(Refusal::NonCanonical);
+        }
         let appliance_tls_root = match m.get(8) {
             Some(v) => {
                 let root = cbor::as_bytes(v)?;
@@ -246,6 +263,9 @@ impl TrustStore {
                 _ => Err(Refusal::Malformed),
             })
             .collect::<Result<Vec<_>, _>>()?;
+        if !ascending(revoked_devices.iter().map(|r| r.serial)) {
+            return Err(Refusal::NonCanonical);
+        }
         Ok(TrustStore {
             version: m.u64(1)?,
             fresh_until_ms: m.u64(2)?,
@@ -312,8 +332,26 @@ impl TrustStore {
         if next.version <= self.version {
             return Err(Refusal::NotNewer);
         }
+        if !self.revocation_grows_to(&next) {
+            return Err(Refusal::Malformed);
+        }
         Self::self_signed(signed_store, &next)?;
         Ok(next)
+    }
+
+    /// Whether `next` revokes everything this store revokes (spec 1.5). Both lists are
+    /// strictly ascending by serial, as `from_payload` requires.
+    fn revocation_grows_to(&self, next: &TrustStore) -> bool {
+        next.min_identity_serial >= self.min_identity_serial
+            && self.revoked_identity_serials.iter().all(|s| {
+                *s < next.min_identity_serial
+                    || next.revoked_identity_serials.binary_search(s).is_ok()
+            })
+            && self.revoked_devices.iter().all(|r| {
+                next.revoked_devices
+                    .binary_search_by_key(&r.serial, |n| n.serial)
+                    .is_ok_and(|i| next.revoked_devices[i].from_ms <= r.from_ms)
+            })
     }
 
     pub fn threshold(&self, role: Roles) -> usize {
@@ -341,4 +379,14 @@ impl TrustStore {
     pub fn log_keys(&self) -> impl Iterator<Item = &ReleaseKey> {
         self.release_keys.iter().filter(|k| k.roles == Roles::LOG)
     }
+}
+
+/// Strictly ascending, so neither out of order nor repeated.
+fn ascending(mut serials: impl Iterator<Item = u64>) -> bool {
+    let mut prev = None;
+    serials.all(|s| {
+        let ok = prev.is_none_or(|p| s > p);
+        prev = Some(s);
+        ok
+    })
 }

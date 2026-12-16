@@ -1,8 +1,10 @@
 mod common;
 
 use common::secret;
+use coset::cbor::value::Value;
+use proptest::prelude::*;
 use sha2::{Digest, Sha256};
-use sl_proto::v2::cbor::{self, map, uint};
+use sl_proto::v2::cbor::{self, bytes, map, uint};
 use sl_proto::v2::refusal::Refusal;
 use sl_proto::v2::release::{ReleaseSecret, Roles};
 use sl_proto::v2::trust::{DeviceRevocation, MAX_TRUST_STORE_BYTES, Thresholds, TrustStore};
@@ -211,4 +213,224 @@ fn freshness_and_revocation() {
     assert!(!s.device_ok(7, None));
     assert!(s.device_ok(8, None));
     assert_eq!(s.threshold(Roles::FIRMWARE), 1);
+}
+
+/// The store's payload with `edit` applied to its outer map, re-encoded as it stands.
+fn edited(s: &TrustStore, edit: impl FnOnce(&mut Vec<(Value, Value)>)) -> Vec<u8> {
+    let Ok(Value::Map(mut m)) = coset::cbor::de::from_reader(&s.to_payload()[..]) else {
+        panic!("a store's payload is a map");
+    };
+    edit(&mut m);
+    cbor::encode(&Value::Map(m))
+}
+
+/// `field` with `value` inserted, in key order, into the map of release key `index`.
+fn key_field(s: &TrustStore, index: usize, field: u64, value: u64) -> Vec<u8> {
+    edited(s, |m| {
+        let Value::Array(keys) = &mut m[2].1 else {
+            panic!("key 3 holds the release keys");
+        };
+        let Value::Map(k) = &mut keys[index] else {
+            panic!("a release key is a map");
+        };
+        let at = k
+            .iter()
+            .position(|(f, _)| {
+                f.as_integer()
+                    .is_some_and(|f| u64::try_from(f).unwrap() > field)
+            })
+            .unwrap_or(k.len());
+        k.insert(at, (uint(field), uint(value)));
+    })
+}
+
+#[test]
+fn an_explicit_valid_from_of_zero_is_non_canonical() {
+    // Leaving `valid_from` out means 0: writing it out is a second encoding of the same store.
+    let (a, log) = (secret(1), secret(9));
+    let mut s = store(1, &[&a]);
+    s.release_keys
+        .push(log.public(Roles::LOG).with_window(0, Some(20)));
+    assert_eq!(TrustStore::from_payload(&s.to_payload()), Ok(s.clone()));
+    assert_eq!(
+        TrustStore::from_payload(&key_field(&s, 1, 4, 0)),
+        Err(Refusal::NonCanonical)
+    );
+    // The edit itself is sound: a valid_from of 1 written the same way is the store with it.
+    let mut from_one = s.clone();
+    from_one.release_keys[1].valid_from_ms = 1;
+    assert_eq!(
+        TrustStore::from_payload(&key_field(&s, 1, 4, 1)),
+        Ok(from_one)
+    );
+}
+
+#[test]
+fn revoked_identity_serials_out_of_order_or_repeated_are_non_canonical() {
+    let a = secret(1);
+    let mut s = store(1, &[&a]);
+    for serials in [vec![9, 7], vec![7, 7], vec![3, 9, 7]] {
+        s.revoked_identity_serials = serials;
+        assert_eq!(
+            TrustStore::from_payload(&s.to_payload()),
+            Err(Refusal::NonCanonical)
+        );
+    }
+    s.revoked_identity_serials = vec![3, 7, 9];
+    assert_eq!(TrustStore::from_payload(&s.to_payload()), Ok(s));
+}
+
+#[test]
+fn revoked_devices_out_of_serial_order_or_repeated_are_non_canonical() {
+    let a = secret(1);
+    let mut s = store(1, &[&a]);
+    let r = |serial, from_ms| DeviceRevocation { serial, from_ms };
+    for devices in [
+        vec![r(9, 1), r(7, 2)],
+        vec![r(7, 1), r(7, 2)],
+        vec![r(7, 1), r(7, 1)],
+    ] {
+        s.revoked_devices = devices;
+        assert_eq!(
+            TrustStore::from_payload(&s.to_payload()),
+            Err(Refusal::NonCanonical)
+        );
+    }
+    // By serial only: from_ms needs no order across devices.
+    s.revoked_devices = vec![r(7, 2), r(9, 1)];
+    assert_eq!(TrustStore::from_payload(&s.to_payload()), Ok(s));
+}
+
+#[test]
+fn a_window_on_a_key_without_the_log_role_is_refused() {
+    // Windows bind only log-key checkpoints: on another key one would look binding and not be.
+    let (a, b) = (secret(1), secret(2));
+    for (from, until) in [(5, None), (0, Some(10)), (5, Some(10))] {
+        let mut s = store(1, &[&a, &b]);
+        s.release_keys[1] = b.public(Roles::FIRMWARE).with_window(from, until);
+        assert_eq!(
+            TrustStore::from_payload(&s.to_payload()),
+            Err(Refusal::Malformed),
+            "window {from}..{until:?}"
+        );
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(2000))]
+
+    /// One encoding (spec 1.5): every payload that decodes, extension keys aside (a decoder
+    /// ignores them), is exactly what its store encodes to.
+    #[test]
+    fn every_accepted_store_payload_is_its_stores_encoding(
+        keys in proptest::collection::vec(
+            (
+                prop::sample::select(vec![0u64, 1, 2, 31, 32, 33]),
+                prop::option::of(0u64..3),
+                prop::option::of(0u64..3),
+            ),
+            0..4,
+        ),
+        min_identity in 0u64..3,
+        identities in proptest::collection::vec(0u64..6, 0..4),
+        devices in proptest::collection::vec((0u64..6, 0u64..3), 0..4),
+        tls_root in prop::option::of(0usize..3),
+    ) {
+        // The first key holds every release role, so the thresholds of 1 can be met.
+        let release_keys = core::iter::once((31, None, None))
+            .chain(keys)
+            .enumerate()
+            .map(|(n, (roles, from, until))| {
+                let mut k = vec![
+                    (1, bytes(&[n as u8; 32])),
+                    (2, bytes(&[n as u8 + 100; 32])),
+                    (3, uint(roles)),
+                ];
+                k.extend(from.map(|v| (4, uint(v))));
+                k.extend(until.map(|v| (5, uint(v))));
+                map(k)
+            })
+            .collect();
+        let mut fields = vec![
+            (1, uint(1)),
+            (2, uint(2)),
+            (3, Value::Array(release_keys)),
+            (4, map((1..=5).map(|n| (n, uint(1))).collect())),
+            (5, uint(min_identity)),
+            (6, Value::Array(identities.into_iter().map(uint).collect())),
+            (7, uint(2)),
+            (
+                9,
+                Value::Array(
+                    devices
+                        .into_iter()
+                        .map(|(s, f)| Value::Array(vec![uint(s), uint(f)]))
+                        .collect(),
+                ),
+            ),
+        ];
+        fields.extend(tls_root.map(|n| (8, bytes(&vec![0x30; n]))));
+        let payload = cbor::encode(&map(fields));
+        if let Ok(store) = TrustStore::from_payload(&payload) {
+            prop_assert_eq!(store.to_payload(), payload);
+        }
+    }
+}
+
+#[test]
+fn min_identity_serial_never_falls() {
+    let a = secret(1);
+    let mut current = store(1, &[&a]);
+    current.min_identity_serial = 5;
+    current.revoked_identity_serials = vec![];
+    let mut next = store(2, &[&a]);
+    next.revoked_identity_serials = vec![];
+    next.min_identity_serial = 4;
+    assert_eq!(
+        current.accept_successor(&next.sign(&[&a])),
+        Err(Refusal::Malformed)
+    );
+    next.min_identity_serial = 5;
+    assert_eq!(current.accept_successor(&next.sign(&[&a])), Ok(next));
+}
+
+#[test]
+fn a_revoked_identity_serial_leaves_only_below_the_new_minimum() {
+    // Serial 7 is revoked by the list; dropping it from the list un-revokes it unless the
+    // minimum now covers it.
+    let a = secret(1);
+    let current = store(1, &[&a]);
+    let mut next = store(2, &[&a]);
+    next.revoked_identity_serials = vec![];
+    for min in [1, 7] {
+        next.min_identity_serial = min;
+        assert_eq!(
+            current.accept_successor(&next.sign(&[&a])),
+            Err(Refusal::Malformed),
+            "minimum {min}"
+        );
+    }
+    next.min_identity_serial = 8;
+    assert_eq!(current.accept_successor(&next.sign(&[&a])), Ok(next));
+}
+
+#[test]
+fn a_device_revocation_is_never_dropped_nor_moved_later() {
+    // Device 7 is revoked from 5,000 ms.
+    let a = secret(1);
+    let current = store(1, &[&a]);
+    let r = |serial, from_ms| DeviceRevocation { serial, from_ms };
+    let mut next = store(2, &[&a]);
+    for devices in [vec![], vec![r(8, 1)], vec![r(7, 5_001)]] {
+        next.revoked_devices = devices;
+        assert_eq!(
+            current.accept_successor(&next.sign(&[&a])),
+            Err(Refusal::Malformed),
+            "{:?}",
+            next.revoked_devices
+        );
+    }
+    // Revoking more, or from earlier, is growth.
+    next.revoked_devices = vec![r(3, 9), r(7, 4_000)];
+    assert_eq!(current.accept_successor(&next.sign(&[&a])), Ok(next));
 }
