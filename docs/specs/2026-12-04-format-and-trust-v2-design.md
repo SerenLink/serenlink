@@ -196,24 +196,27 @@ payload must fit):
 | `release_keys` | `[{ed25519_pub, slhdsa_pub, roles, valid_from?, valid_until?}]`, up to 6; roles: `trust`, `firmware`, `tables`, `config`, `identity`, `log`. A key holding `log` holds no other role: it is the online log key (section 3.5), never a release key. Only a log key carries a validity window (UTC ms), which bounds the checkpoints it may sign; a window on any other key is refused, since nothing would hold it. A `valid_from` of 0 is written by leaving the field out. No two keys share a half |
 | `thresholds` | per role, between 1 and the number of keys holding that role; 1 today |
 | `min_identity_serial`, `revoked_identity_serials` | identity certificate revocation, up to 64, strictly ascending |
-| `revoked_devices` | `[[serial, from_ms]]`, up to 256, strictly ascending by serial: device certificate revocation, effective from `from_ms`. Frames registered before it keep their standing, which only a receipted registration time can show; without one the device is refused |
+| `min_device_serial`, `revoked_devices` | device certificate revocation. A device certificate below `min_device_serial` is refused whatever its registration time; a `min_device_serial` of 0 is written by leaving the field out. `revoked_devices` is `[[serial, from_ms]]`, up to 256, strictly ascending by serial, each revocation effective from `from_ms`: frames registered before it keep their standing, which only a receipted registration time can show; without one the device is refused |
 | `min_full_version` | the oldest protocol version given full service (section 4.3) |
 | `appliance_tls_root` | DER, ECDSA P-256 (section 5.2); absent until the appliance exists |
 
 A store has one encoding: the same keys and the same set of revocations are written one way
-only. An explicit `valid_from` of 0, or a revocation list out of order or repeating a serial, is
-refused as non-canonical (section 7), so a store decoded and encoded again gives back the bytes
-received, extension keys aside.
+only. An explicit `valid_from` or `min_device_serial` of 0, or a revocation list out of order or
+repeating a serial, is refused as non-canonical (section 7), so a store decoded and encoded again
+gives back the bytes received, extension keys aside.
 
 A successor store is accepted only if it meets the current store's `trust` threshold **and** its
 own, as TUF requires of a new root, so a store cannot name keys that never signed it. Revocation
-only grows: a successor's `min_identity_serial` is never below the current store's, a serial
-leaves `revoked_identity_serials` only once it is below the successor's `min_identity_serial`,
-and a device revocation is never dropped nor its `from_ms` moved later. A device starts from the
-store in its firmware. A third party starts from a **pinned root**: the SHA-256 of SerenLink's
-first trust store, published out of band (on the public edge repository and the
-website, and given to insurers with the verifier), never taken from the evidence; it then
-follows each successor in turn.
+only grows: a successor's `min_identity_serial` and `min_device_serial` are never below the
+current store's, a serial leaves `revoked_identity_serials` only once it is below the successor's
+`min_identity_serial`, and a device revocation whose serial is not below the successor's
+`min_device_serial` is never dropped nor its `from_ms` moved later. So the lists' caps bound one
+store, not a fleet's lifetime: raising a minimum compacts the revocations below it, and revokes
+every certificate below it, revoked before or not. A device starts from the store in its
+firmware. A third party starts from a **pinned root**: the SHA-256 of SerenLink's first trust
+store, published out of band (on the public edge repository and the website, and given to
+insurers with the verifier), never taken from the evidence; it then follows each successor in
+turn.
 
 **Release manifest** (cap 10 KiB): kind, version, hardware id, size, SHA-256 of the body, the
 protocol versions the firmware speaks, `fresh_until` for tables and config. A version not above
@@ -518,8 +521,9 @@ its current trust and artifacts:
 - a validity window on a trust store key without the `log` role (section 1.5), refused as
   malformed;
 - a trust store successor that revokes less than the current store: a lower
-  `min_identity_serial`, a revoked identity serial dropped at or above its own minimum, or a
-  device revocation dropped or moved later (section 1.5), refused as malformed;
+  `min_identity_serial` or `min_device_serial`, a revoked identity serial dropped at or above its
+  own minimum, or a device revocation at or above its own minimum dropped or moved later
+  (section 1.5), refused as malformed;
 - a payload nested more than 16 levels deep (section 1.2), refused as malformed;
 - a tag 2 or 3 (a bignum) over anything but a byte string (section 1.2), refused as malformed;
 - a block define with a `scale` on a signal that is not F32 or F64, or beyond ±18 (section 3.1),
@@ -536,9 +540,9 @@ its current trust and artifacts:
 size, tree size or time not matching the checkpoint's protected header, a log key not in the
 trust store or holding another role, a checkpoint outside its log key's window, only one half of
 a hybrid log key, a registration after its checkpoint, a device certificate not receipted under
-the same checkpoint before the frame, a device revoked before the registration, or an anchor
-that is not a later checkpoint consistent with the evidence's: the evidence is refused, with the
-reason.
+the same checkpoint before the frame, a device revoked before the registration or below the
+store's `min_device_serial`, or an anchor that is not a later checkpoint consistent with the
+evidence's: the evidence is refused, with the reason.
 
 **Frames.** Bad device signature, broken chain, a block whose record count or boot does not match
 the header, unknown codec or compression id: the server
