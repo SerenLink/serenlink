@@ -205,6 +205,16 @@ class VerifyLocalCi(unittest.TestCase):
                 pr = self.pr_by(change, prepare=lambda: self.stage('l', link='a.txt'))
                 self.assertEqual(self.verify(*pr), 'attested=true')
 
+    def test_symlink_check_that_cannot_read_the_diff(self):
+        # A failing awk leaves no link found; that must not pass for "no symlink".
+        pr = self.pr_by(lambda: self.stage('l', link='/etc'))
+        bin = self.tmp / 'bin'
+        bin.mkdir()
+        (bin / 'awk').write_text('#!/bin/sh\nexit 2\n')
+        (bin / 'awk').chmod(0o755)
+        self.env['PATH'] = f'{bin}:{self.env["PATH"]}'
+        self.assertEqual(self.verify(*pr, why='could not read the diff'), 'attested=false')
+
     def test_unknown_revisions(self):
         base, head, merge = self.pr(self.ci_key)
         self.assertEqual(self.verify(base, head, '0' * 40, why='not found'), 'attested=false')
