@@ -186,17 +186,24 @@ payload must fit):
 |---|---|
 | `version` | strictly increasing |
 | `fresh_until` | UTC; a device treats the store as stale after it, and checks against time not supplied by the gateway (GNSS anchors), section 3.1 |
-| `release_keys` | `[{ed25519_pub, slhdsa_pub, roles, valid_from?, valid_until?}]`, up to 6; roles: `trust`, `firmware`, `tables`, `config`, `identity`, `log`. A key holding `log` holds no other role: it is the online log key (section 3.5), never a release key. The validity window (UTC ms) bounds the checkpoints a log key may sign. No two keys share a half |
+| `release_keys` | `[{ed25519_pub, slhdsa_pub, roles, valid_from?, valid_until?}]`, up to 6; roles: `trust`, `firmware`, `tables`, `config`, `identity`, `log`. A key holding `log` holds no other role: it is the online log key (section 3.5), never a release key. Only a log key carries a validity window (UTC ms), which bounds the checkpoints it may sign; a window on any other key is refused, since nothing would hold it. A `valid_from` of 0 is written by leaving the field out. No two keys share a half |
 | `thresholds` | per role, between 1 and the number of keys holding that role; 1 today |
-| `min_identity_serial`, `revoked_identity_serials` | identity certificate revocation, up to 64 |
-| `revoked_devices` | `[[serial, from_ms]]`, up to 256: device certificate revocation, effective from `from_ms`. Frames registered before it keep their standing, which only a receipted registration time can show; without one the device is refused |
+| `min_identity_serial`, `revoked_identity_serials` | identity certificate revocation, up to 64, strictly ascending |
+| `revoked_devices` | `[[serial, from_ms]]`, up to 256, strictly ascending by serial: device certificate revocation, effective from `from_ms`. Frames registered before it keep their standing, which only a receipted registration time can show; without one the device is refused |
 | `min_full_version` | the oldest protocol version given full service (section 4.3) |
 | `appliance_tls_root` | DER, ECDSA P-256 (section 5.2); absent until the appliance exists |
 
+A store has one encoding: an explicit `valid_from` of 0, or a revocation list out of order or
+repeating a serial, is refused as non-canonical (section 7), so a store decoded and encoded again
+gives back the bytes received, extension keys aside.
+
 A successor store is accepted only if it meets the current store's `trust` threshold **and** its
-own, as TUF requires of a new root, so a store cannot name keys that never signed it. A device
-starts from the store in its firmware. A third party starts from a **pinned root**: the SHA-256 of
-SerenLink's first trust store, published out of band (on the public edge repository and the
+own, as TUF requires of a new root, so a store cannot name keys that never signed it. Revocation
+only grows: a successor's `min_identity_serial` is never below the current store's, a serial
+leaves `revoked_identity_serials` only once it is below the successor's `min_identity_serial`,
+and a device revocation is never dropped nor its `from_ms` moved later. A device starts from the
+store in its firmware. A third party starts from a **pinned root**: the SHA-256 of SerenLink's
+first trust store, published out of band (on the public edge repository and the
 website, and given to insurers with the verifier), never taken from the evidence; it then
 follows each successor in turn.
 
@@ -494,12 +501,15 @@ its current trust and artifacts:
 - wrong hardware id;
 - stale `fresh_until`;
 - over a size cap;
+- a validity window on a trust store key without the `log` role;
+- a trust store successor that revokes less than the current store (section 1.5);
 - a payload nested more than 16 levels deep (section 1.2), refused as malformed;
 - version not newer;
 - non-empty unprotected header, the body's or a signer's (except an evidence statement's
   receipts and time);
 - a protected header or payload not in deterministic encoding, or a varint not in its shortest form,
-  or a bit-packed run not at its smallest width, or two adjacent columns of one signal written
+  or a bit-packed run not at its smallest width, or a trust store not in its one encoding
+  (section 1.5), or two adjacent columns of one signal written
   alike;
 - a trust store chain that does not start at the pinned root.
 
