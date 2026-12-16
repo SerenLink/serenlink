@@ -161,9 +161,30 @@ class VerifyLocalCi(unittest.TestCase):
                 self.assertEqual(self.verify(base, head, self.merge(base, head), why=why),
                                  'attested=false')
 
+    def test_pr_that_changes_uv_config(self):
+        # uv reads uv.toml, and [tool.uv] in pyproject.toml, from the directory it runs in and
+        # every one above it (index-url, override-dependencies), so any depth counts.
+        for path in ('uv.toml', 'pyproject.toml', 'tools/uv.toml', 'tools/pyproject.toml',
+                     'crates/x/sub/pyproject.toml'):
+            with self.subTest(path=path):
+                self.setUp()
+                files = {'b.txt': '2', path: '[tool.uv]\nindex-url = "http://example.invalid"\n'}
+                self.assertEqual(self.verify(*self.pr(self.ci_key, head_files=files),
+                                             why='changes uv config'), 'attested=false')
+
+    def test_pr_that_changes_uv_config_on_the_base(self):
+        # A change to a uv.toml or pyproject.toml already on the base counts as much as a new one.
+        for path in ('uv.toml', 'tools/pyproject.toml'):
+            with self.subTest(path=path):
+                self.setUp()
+                pr = self.pr_by(lambda: self.stage(path, 'changed'),
+                                prepare=lambda: self.stage(path, 'original'))
+                self.assertEqual(self.verify(*pr, why='changes uv config'), 'attested=false')
+
     def test_names_like_config_files_are_not_config(self):
         for path in ('notclippy.toml', 'clippy.toml.bak', '.cargofoo/config.toml', '.configfoo',
-                     'crates/x/rustfmt.toml.orig'):
+                     'crates/x/rustfmt.toml.orig', 'notuv.toml', 'uv.toml.bak',
+                     'tools/mypyproject.toml', 'pyproject.toml.orig', 'uv.lock'):
             with self.subTest(path=path):
                 self.setUp()
                 files = {'b.txt': '2', path: 'x'}

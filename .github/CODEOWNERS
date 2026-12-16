@@ -22,6 +22,9 @@ rustfmt.toml                 @serenlink/owners
 .rustfmt.toml                @serenlink/owners
 rust-toolchain               @serenlink/owners
 rust-toolchain.toml          @serenlink/owners
+# uv config, at any depth: ci-checks.sh runs uv with --no-config, but it is gated all the same.
+uv.toml                      @serenlink/owners
+pyproject.toml               @serenlink/owners
 /AGENTS.md                   @serenlink/owners
 /CLAUDE.md                   @serenlink/owners
 /flake.nix                   @serenlink/owners
