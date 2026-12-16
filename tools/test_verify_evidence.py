@@ -363,9 +363,22 @@ class Store(unittest.TestCase):
                 self.refuses(store([key(1)], extra={9: devices}), "revoked devices not strictly ascending")
         ve.parse_store(store([key(1)], extra={9: [[7, 2], [9, 1]]}))
 
+    def test_explicit_min_device_serial_zero(self):
+        # Leaving min_device_serial out means 0: writing it out is a second encoding (spec 1.5).
+        self.refuses(store([key(1)], extra={10: 0}), "min_device_serial of 0")
+        self.assertEqual(ve.parse_store(store([key(1)], extra={10: 1}))[0][10], 1)
 
-def parsed(version=2, min_identity=1, identities=(7,), devices=((7, 5000),)):
-    return ve.parse_store(store([key(1)], extra={1: version, 5: min_identity, 6: list(identities), 9: [list(d) for d in devices]}))[0]
+    def test_min_device_serial_not_a_uint(self):
+        for value in (-1, True, 1 << 64):
+            with self.subTest(value=value):
+                self.refuses(store([key(1)], extra={10: value}), "min_device_serial")
+
+
+def parsed(version=2, min_identity=1, identities=(7,), devices=((7, 5000),), min_device=0):
+    extra = {1: version, 5: min_identity, 6: list(identities), 9: [list(d) for d in devices]}
+    if min_device:
+        extra[10] = min_device
+    return ve.parse_store(store([key(1)], extra=extra))[0]
 
 
 class Successor(unittest.TestCase):
@@ -397,6 +410,39 @@ class Successor(unittest.TestCase):
         for devices in ((), ((8, 1),), ((7, 5001),)):
             with self.subTest(devices=devices):
                 self.refuses(parsed(devices=devices), "drops or delays a device revocation")
+
+    def test_min_device_serial_falls(self):
+        current = parsed(version=1, min_device=5)
+        for minimum in (0, 4):
+            with self.subTest(minimum=minimum):
+                raises(self, "min_device_serial falls", ve.check_successor, current, parsed(min_device=minimum))
+        ve.check_successor(current, parsed(min_device=5))
+
+    def test_a_device_revocation_leaves_only_below_the_new_minimum(self):
+        for minimum in (1, 7):
+            with self.subTest(minimum=minimum):
+                self.refuses(parsed(devices=(), min_device=minimum), "drops or delays a device revocation")
+        ve.check_successor(self.current, parsed(devices=(), min_device=8))
+        # Below the minimum the certificate is refused from 0, so a later from_ms revokes no less.
+        ve.check_successor(self.current, parsed(devices=((7, 6000),), min_device=8))
+
+
+class Device(unittest.TestCase):
+    """Spec 1.5: a device certificate below min_device_serial is refused whatever its
+    registration time; a revoked one only for frames registered from its from_ms."""
+
+    def test_below_the_minimum(self):
+        s = parsed(min_device=5)
+        self.assertFalse(ve.device_ok(s, 4, 0))
+        self.assertFalse(ve.device_ok(s, 0, 0))
+        self.assertTrue(ve.device_ok(s, 5, 10**12))
+
+    def test_revoked_from(self):
+        for s in (parsed(), parsed(min_device=5)):
+            with self.subTest(minimum=s.get(10, 0)):
+                self.assertTrue(ve.device_ok(s, 7, 4999))
+                self.assertFalse(ve.device_ok(s, 7, 5000))
+                self.assertTrue(ve.device_ok(s, 8, 10**12))
 
 
 def nested(levels, open_=b"\x81", leaf=b"\x00"):
