@@ -1205,6 +1205,10 @@ proptest! {
                 };
                 let runs = layout(&b);
                 prop_assert_eq!(back.columns.len(), runs.len());
+                for (got, run) in back.columns.iter().zip(&runs) {
+                    prop_assert_eq!((got.local_id, got.value_type), (run[0].local_id, run[0].value_type));
+                    prop_assert_eq!(got.scale, written_scale(run[0]));
+                }
                 prop_assert_eq!(samples(back.columns.iter().collect()), samples(runs.concat()));
                 let mut again = Vec::new();
                 back.encode(&mut again).unwrap();
