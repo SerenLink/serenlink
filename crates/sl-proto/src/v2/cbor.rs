@@ -167,11 +167,12 @@ fn more(dec: &mut Reader, len: &mut Option<usize>) -> Result<bool, Refusal> {
     }
 }
 
-/// The value ciborium gives a bignum: its magnitude without leading zeros, an integer if it
-/// fits in 64 bits. A byte string with leading zeros, or one that fits, so reads as a value
-/// that does not re-encode to its bytes: not deterministic (RFC 8949 §3.4.3, §4.2.1). Past
-/// `i128` (a negative bignum of 16 bytes, magnitude 2^127 or more, or any of over 16 bytes)
-/// it stays a tag over its bytes.
+/// A bignum's value: its magnitude without leading zeros, an integer if it fits in 64 bits,
+/// else a tag over that magnitude, whatever its size. So one with leading zeros, or one that
+/// fits, reads as a value that does not re-encode to its bytes: not deterministic (RFC 8949
+/// §3.4.3, §4.2.1). This is ciborium's value for a bignum of up to 16 bytes, except a negative
+/// one of magnitude 2^127 or more, which ciborium refuses (past `i128`); over 16 bytes ciborium
+/// keeps the bytes as read.
 fn bignum(tag: u64, bytes: &[u8]) -> Value {
     let start = bytes.iter().position(|b| *b != 0).unwrap_or(bytes.len());
     let magnitude = &bytes[start..];
@@ -355,6 +356,38 @@ mod tests {
     }
 
     fn leaf() -> impl Strategy<Value = Vec<u8>> {
+        prop_oneof![3 => other(), 1 => bignums()]
+    }
+
+    fn bignums() -> impl Strategy<Value = Vec<u8>> {
+        // Bignums of up to 20 bytes, leading zeros and 16-byte magnitudes past 2^127
+        // included, written whole or (`split`) as an indefinite-length byte string.
+        (
+            2u8..4,
+            prop::sample::select(vec![0u8, 1, 0x7f, 0x80, 0xff]),
+            prop::sample::select(vec![0usize, 1, 8, 9, 15, 16, 16, 16, 17, 20]),
+            any::<[u8; 20]>(),
+            0u8..3,
+            any::<bool>(),
+        )
+            .prop_map(|(t, first, len, bytes, w, split)| {
+                let mut c = bytes[..len].to_vec();
+                if let Some(c0) = c.first_mut() {
+                    *c0 = first;
+                }
+                let mut b = vec![0xc0 | t];
+                if split {
+                    b.push(0x5f);
+                    c.chunks(7).for_each(|part| b.extend(string(2, 0, part)));
+                    b.push(0xff);
+                } else {
+                    b.extend(string(2, w, &c));
+                }
+                b
+            })
+    }
+
+    fn other() -> impl Strategy<Value = Vec<u8>> {
         prop_oneof![
             (0u8..2, any::<u64>(), 0u8..5).prop_map(|(m, n, w)| head(m, n, w)),
             (0u8..2, 0u64..30, 0u8..5).prop_map(|(m, n, w)| head(m, n, w)),
@@ -380,20 +413,8 @@ mod tests {
             }),
             (0xe0u8..=0xf7).prop_map(|s| vec![s]),
             any::<u8>().prop_map(|s| vec![0xf8, s]),
-            // Any one byte, but not a tag head, which could make a bignum tag of the next item.
-            any::<u8>()
-                .prop_filter("a tag head", |b| !(0xc2..=0xc3).contains(b)
-                    && !(0xd8..=0xdb).contains(b))
-                .prop_map(|b| vec![b]),
-            // Bignums ciborium reads: up to 16 bytes, a negative one below 2^127.
-            (2u8..4, prop::collection::vec(any::<u8>(), 0..17)).prop_map(|(t, mut c)| {
-                if t == 3 && c.len() == 16 {
-                    c[0] &= 0x7f;
-                }
-                let mut b = vec![0xc0 | t];
-                b.extend(string(2, 0, &c));
-                b
-            }),
+            // Any one byte: a tag head among them makes a tag of the next item.
+            any::<u8>().prop_map(|b| vec![b]),
         ]
     }
 
@@ -426,7 +447,7 @@ mod tests {
                     b
                 }),
                 (
-                    prop::sample::select(vec![0u64, 1, 6, 24, 1000, 55799, u64::MAX]),
+                    prop::sample::select(vec![0u64, 1, 2, 3, 6, 24, 1000, 55799, u64::MAX]),
                     0u8..3,
                     inner
                 )
@@ -450,11 +471,84 @@ mod tests {
         })
     }
 
+    /// ciborium's value as `read` means it to be: `None` if it holds a tag 2 or 3 over anything
+    /// but a byte string, every bignum its value.
+    fn intended(v: Value) -> Option<Value> {
+        Some(match v {
+            // RFC 8949 §3.4.3, apart from `bignum`: n is the bytes' unsigned value, its
+            // preferred form a plain integer if it fits, else a byte string without leading zeros.
+            Value::Tag(t @ (tag::BIGPOS | tag::BIGNEG), inner) => match *inner {
+                Value::Bytes(b) => {
+                    let magnitude: Vec<u8> = b.iter().copied().skip_while(|x| *x == 0).collect();
+                    if magnitude.len() > 8 {
+                        Value::Tag(t, Box::new(Value::Bytes(magnitude)))
+                    } else {
+                        let n = magnitude.iter().fold(0i128, |n, x| n << 8 | i128::from(*x));
+                        let n = if t == tag::BIGPOS { n } else { -1 - n };
+                        Value::Integer(n.try_into().ok()?)
+                    }
+                }
+                _ => return None,
+            },
+            Value::Tag(t, inner) => Value::Tag(t, Box::new(intended(*inner)?)),
+            Value::Array(items) => {
+                Value::Array(items.into_iter().map(intended).collect::<Option<_>>()?)
+            }
+            Value::Map(entries) => Value::Map(
+                entries
+                    .into_iter()
+                    .map(|(k, v)| Some((intended(k)?, intended(v)?)))
+                    .collect::<Option<_>>()?,
+            ),
+            v => v,
+        })
+    }
+
+    /// Whether `v` holds a negative bignum of 16 bytes, magnitude 2^127 or more.
+    fn past_i128(v: &Value) -> bool {
+        match v {
+            Value::Tag(tag::BIGNEG, inner) => {
+                matches!(&**inner, Value::Bytes(b) if b.len() == 16 && b[0] >= 0x80)
+            }
+            Value::Tag(_, inner) => past_i128(inner),
+            Value::Array(items) => items.iter().any(past_i128),
+            Value::Map(entries) => entries.iter().any(|(k, v)| past_i128(k) || past_i128(v)),
+            _ => false,
+        }
+    }
+
+    #[test]
+    fn a_bignum_over_an_indefinite_length_byte_string_is_its_value() {
+        // 2(_ h'01'), 3(_ h'00', h'01'): a level, as ciborium counts it, then the integer.
+        let read_all = |b: &[u8]| {
+            let mut rest = b;
+            let v = read(&mut rest);
+            assert!(rest.is_empty());
+            v
+        };
+        assert_eq!(
+            read_all(&[0xc2, 0x5f, 0x41, 0x01, 0xff]),
+            Ok(Value::Integer(1.into()))
+        );
+        assert_eq!(
+            read_all(&[0xc3, 0x5f, 0x41, 0x00, 0x41, 0x01, 0xff]),
+            Ok(Value::Integer((-2).into()))
+        );
+        // Not deterministic: it re-encodes as the integer.
+        let payload = [0xa1, 0x19, 0x03, 0xe8, 0xc2, 0x5f, 0x41, 0x01, 0xff];
+        assert_eq!(
+            decode(&payload, 100, &[]).err(),
+            Some(Refusal::NonCanonical)
+        );
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(5000))]
 
-        /// Apart from the bignums ciborium refuses or keeps as tags, `read` decodes as
-        /// ciborium's own reader does, refusals, nesting bound and bytes left over included.
+        /// `read` decodes as ciborium's own reader does, refusals, nesting bound and bytes
+        /// left over included, but for bignums: a tag 2 or 3 over anything but a byte string is
+        /// refused, a bignum is its value (`bignum`) whatever its size, and the one thing `read`
+        /// accepts that ciborium refuses is a negative bignum of 16 bytes past `i128`.
         #[test]
         fn read_decodes_as_ciborium_does(b in deep(), cut in any::<prop::sample::Index>(), whole in any::<bool>()) {
             let b = if whole { &b[..] } else { &b[..cut.index(b.len() + 1)] };
@@ -462,12 +556,13 @@ mod tests {
             let read = read(&mut ours);
             let reference: Result<Value, _> =
                 coset::cbor::de::from_reader_with_recursion_limit(&mut theirs, MAX_DEPTH);
-            match (read, reference) {
-                (Ok(a), Ok(r)) => {
+            match (read, reference.map(intended)) {
+                (Ok(a), Ok(Some(r))) => {
                     prop_assert_eq!(format!("{a:?}"), format!("{r:?}"));
                     prop_assert_eq!(ours.len(), theirs.len());
                 }
-                (Err(e), Err(_)) => prop_assert_eq!(e, Refusal::Malformed),
+                (Err(e), Err(_) | Ok(None)) => prop_assert_eq!(e, Refusal::Malformed),
+                (Ok(a), Err(_)) => prop_assert!(past_i128(&a), "read {a:?}, ciborium refused"),
                 (a, r) => prop_assert!(false, "read {a:?}, ciborium {r:?}"),
             }
         }
