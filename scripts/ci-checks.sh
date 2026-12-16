@@ -21,8 +21,11 @@ rust() {
 }
 
 verifier() {
-  local deps=(--python 3.12 --with cbor2==6.3.0 --with cryptography==51.0.1 --with slh-dsa==0.2.5
-              --with zstandard==0.25.0)
+  # These pins and nothing else: --no-config reads no uv.toml or pyproject.toml ([tool.uv]:
+  # index-url, override-dependencies, ...) here or above, nor user or system uv config
+  # (~/.config/uv, /etc/uv), and --no-project syncs no project from a pyproject.toml.
+  local deps=(--no-config --no-project --python 3.12 --with cbor2==6.3.0
+              --with cryptography==51.0.1 --with slh-dsa==0.2.5 --with zstandard==0.25.0)
   local v=crates/sl-proto/vectors
   echo "[1/2] verify the committed vectors"
   uv run -q "${deps[@]}" python -I tools/verify_evidence.py "$v" "$(cat "$v/trust-store.pin")"
