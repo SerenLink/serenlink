@@ -84,6 +84,11 @@ jobs:
       - name: Verify the committed vectors, then run the verifier's tests
         if: steps.attest.outputs.attested != 'true'
         run: nix develop -c scripts/ci-checks.sh verifier
+      # The script tests again, in the dev shell: those that run the real uv against a planted
+      # .venv are skipped without it (as in agent-docs), and REQUIRE_UV makes that a failure here.
+      - name: Script tests, with the dev shell's uv
+        if: steps.attest.outputs.attested != 'true'
+        run: nix develop -c env REQUIRE_UV=1 python3 -m unittest discover -s scripts
 
   # Each committed payload vector against its rule in the CDDL, with the reference `cddl` tool
   # (ADR 0014) from the flake's pinned nixpkgs. It takes seconds, so it always runs here and is
