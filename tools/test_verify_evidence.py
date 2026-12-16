@@ -4,6 +4,7 @@ with REFUSED, never a traceback.
     uv run -q --with cbor2==6.3.0 --with cryptography==51.0.1 --with slh-dsa==0.2.5 \
         --with zstandard==0.25.0 python -I -m unittest discover -s tools
 """
+import hashlib
 import importlib.util
 import shutil
 import subprocess
@@ -496,6 +497,47 @@ class Bignums(unittest.TestCase):
                     zero = bytes([0xc0 | tag, 0x40 | size]) + bytes(size)
                     raises(self, "not deterministic", ve.payload_map, nested(1, leaf=zero), "x", ())
             ve.payload_map(nested(1, leaf=bignum(tag, 17)), "x", ())
+
+
+def longest_consistency_proof():
+    """RFC 9162 2.1.4.1's SUBPROOF(2^63 + 1, D[2^64 - 1], true), worked out from the tree's
+    shape: the leaf at 2^63, its right siblings of 1, 2, ..., 2^61 leaves, the 2^62 - 1 leaves
+    after them, then the first 2^63 leaves. Returns the proof and the roots it joins."""
+    proof = [bytes([i]) * 32 for i in range(65)]
+    quarter = proof[0]
+    for sibling in proof[1:63]:
+        quarter = ve.node(quarter, sibling)
+    old_root = ve.node(proof[64], proof[0])
+    new_root = ve.node(proof[64], ve.node(quarter, proof[63]))
+    return proof, old_root, new_root
+
+
+class Merkle(unittest.TestCase):
+    """RFC 9162 2.1.3 and 2.1.4, as the Rust side's merkle module checks them."""
+
+    def test_a_consistency_proof_may_hold_one_hash_more_than_an_inclusion_proof(self):
+        proof, old_root, new_root = longest_consistency_proof()
+        self.assertEqual(len(proof), ve.MAX_PATH + 1)
+        old, new = (1 << 63) + 1, (1 << 64) - 1
+        self.assertTrue(ve.consistent(old, old_root, new, new_root, proof))
+        self.assertFalse(ve.consistent(old, old_root, new, new_root, proof + [bytes(32)]))
+        # An anchor's path is bounded by the CDDL, at 64 hashes.
+        raises(self, "proof path", ve.proof_path, proof, 0)
+
+    def test_an_inclusion_proof_holds_at_most_64_hashes(self):
+        leaf, size = hashlib.sha256(b"\x00x").digest(), (1 << 64) - 1
+        path = [bytes([3]) * 32] * ve.MAX_PATH
+        ve.inclusion_root(leaf, 0, size, path)
+        raises(self, "proof path", ve.inclusion_root, leaf, 0, size, path + [bytes([3]) * 32])
+
+    def test_the_empty_tree_has_one_root(self):
+        empty, root = hashlib.sha256(b"").digest(), bytes([5]) * 32
+        self.assertTrue(ve.consistent(0, empty, 5, root, []))
+        self.assertFalse(ve.consistent(0, bytes(32), 5, root, []))
+        self.assertFalse(ve.consistent(0, root, 5, root, []))
+        self.assertFalse(ve.consistent(0, empty, 5, root, [root]))
+        self.assertTrue(ve.consistent(0, empty, 0, empty, []))
+        self.assertFalse(ve.consistent(0, bytes(32), 0, bytes(32), []))
 
 
 if __name__ == "__main__":
