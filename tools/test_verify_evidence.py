@@ -123,6 +123,21 @@ class Vectors(unittest.TestCase):
         (self.d / "trust-store.1.cose").write_bytes(b"\xd8\x62\x84\x40\xa0\x40\x80")
         self.refused()
 
+    def test_anchor_nesting(self):
+        # Spec 1.2: the anchor is held to the payload bound. {1: …, 2: …, 3: …} gains
+        # 1000: `levels - 1` one-element arrays around 0, so it is `levels` deep.
+        anchor = (self.d / "anchor.cbor").read_bytes()
+        self.assertEqual(anchor[0], 0xa3)
+
+        def with_extension(levels):
+            (self.d / "anchor.cbor").write_bytes(b"\xa4" + anchor[1:] + b"\x19\x03\xe8" + b"\x81" * (levels - 1) + b"\x00")
+
+        with_extension(16)
+        code, out, err = run(self.d)
+        self.assertEqual(code, 0, out + err)
+        with_extension(17)
+        self.refused("nested more than 16 levels")
+
     def test_no_traceback_on_any_one_bit_flip_of_a_receipt(self):
         data = (self.d / "device-cert.evidence.cose").read_bytes()
         for i in range(0, len(data), max(1, len(data) // 40)):
@@ -378,6 +393,13 @@ class Nesting(unittest.TestCase):
 
     def test_hostile_depth_is_refused_for_its_depth(self):
         self.refuses(nested(100_000))
+
+    def test_truncated_or_indefinite_is_refused_before_decoding(self):
+        raises(self, "truncated CBOR", ve.payload_map, b"\x82\x00", "x", ())
+        raises(self, "truncated CBOR", ve.payload_map, b"\xa1\x19\x03", "x", ())
+        raises(self, "truncated CBOR", ve.payload_map, b"\xa1\x19\x03\xe8\x45ab", "x", ())
+        raises(self, "indefinite length or reserved CBOR head", ve.payload_map, b"\x9f\x00\xff", "x", ())
+        raises(self, "indefinite length or reserved CBOR head", ve.payload_map, b"\xa1\x19\x03\xe8\x1c", "x", ())
 
     def test_a_trust_store_extension_counts_from_the_store_map(self):
         # The store's own map is level 1, so an extension holds 15 levels at most.
