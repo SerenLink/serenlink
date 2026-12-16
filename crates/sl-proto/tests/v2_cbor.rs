@@ -162,3 +162,135 @@ fn hostile_nesting_is_refused_without_recursing_through_it() {
     let b = nested(100_000, &[0x81]);
     assert_eq!(decode(&b, b.len(), &[]).err(), Some(Refusal::Malformed));
 }
+
+/// Like [`nested`], with `leaf` in place of 0 at the bottom: `depth` levels in all when the leaf
+/// is not itself a level.
+fn nested_over(depth: usize, open: &[u8], leaf: &[u8]) -> Vec<u8> {
+    let mut b = nested(depth, open);
+    b.pop();
+    b.extend_from_slice(leaf);
+    b
+}
+
+/// Tag 2 or 3 over a byte string of `size` bytes whose first byte is `first`.
+fn bignum(tag: u8, size: usize, first: u8) -> Vec<u8> {
+    let mut b = vec![0xc0 | tag];
+    if size < 24 {
+        b.push(0x40 | size as u8);
+    } else {
+        b.extend_from_slice(&[0x58, size as u8]);
+    }
+    b.push(first);
+    b.resize(b.len() + size - 1, 0);
+    b
+}
+
+/// `{1000: x}`
+fn extension(x: &[u8]) -> Vec<u8> {
+    nested_over(1, &[], x)
+}
+
+#[test]
+fn a_negative_bignum_of_16_bytes_is_accepted_whatever_its_magnitude() {
+    // Magnitude 2^127 + 1 and 2^128: past `i128`, still valid CBOR (spec 1.2).
+    for first in [0x80, 0xff] {
+        let b = extension(&bignum(3, 16, first));
+        assert!(decode(&b, 100, &[]).is_ok(), "{first:02x}");
+    }
+    // A positive one, and smaller negative ones, were always accepted.
+    assert!(decode(&extension(&bignum(2, 16, 0xff)), 100, &[]).is_ok());
+    assert!(decode(&extension(&bignum(3, 16, 0x7f)), 100, &[]).is_ok());
+    assert!(decode(&extension(&bignum(3, 9, 0x01)), 100, &[]).is_ok());
+}
+
+#[test]
+fn a_bignum_tag_over_anything_but_a_byte_string_is_malformed() {
+    for content in [
+        &[0x00][..],                              // 0
+        &[0x60],                                  // ""
+        &[0x80],                                  // []
+        &[0xa0],                                  // {}
+        &[0xd9, 0xd9, 0xf7, 0x41, 0x01],          // 55799(h'01')
+        &[0xc2, 0x49, 1, 0, 0, 0, 0, 0, 0, 0, 0], // 2(h'010000000000000000')
+    ] {
+        for tag in [0xc2, 0xc3] {
+            let mut x = vec![tag];
+            x.extend_from_slice(content);
+            assert_eq!(
+                decode(&extension(&x), 100, &[]).err(),
+                Some(Refusal::Malformed),
+                "{x:02x?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_bignum_is_deterministic_only_without_leading_zeros() {
+    for tag in [2, 3] {
+        // 16 bytes or fewer were always so; over 16 too (spec 1.1, RFC 8949 §3.4.3).
+        for size in [2, 16, 17, 20] {
+            let b = extension(&bignum(tag, size, 0x00));
+            assert_eq!(
+                decode(&b, 100, &[]).err(),
+                Some(Refusal::NonCanonical),
+                "tag {tag}, {size} bytes"
+            );
+        }
+        assert!(decode(&extension(&bignum(tag, 17, 0x01)), 100, &[]).is_ok());
+        // Small enough for a plain integer: not deterministic as a bignum.
+        assert_eq!(
+            decode(&extension(&bignum(tag, 8, 0xff)), 100, &[]).err(),
+            Some(Refusal::NonCanonical)
+        );
+    }
+}
+
+#[test]
+fn a_bignum_of_up_to_16_bytes_is_an_integer_not_a_level() {
+    // Spec 1.2: at the 17th position a bignum of 16 bytes or fewer passes, whatever its sign
+    // and magnitude; over 16 bytes it is a level, as any other tag is.
+    for open in [&[0x81][..], &[0xa1, 0x00], &[0xc6]] {
+        for tag in [2, 3] {
+            for (size, first) in [(9, 0x01), (16, 0x01), (16, 0x80), (16, 0xff)] {
+                let b = nested_over(cbor::MAX_DEPTH, open, &bignum(tag, size, first));
+                assert!(
+                    decode(&b, 1000, &[]).is_ok(),
+                    "{open:02x?} {tag} {size} {first}"
+                );
+            }
+            let b = nested_over(cbor::MAX_DEPTH - 1, open, &bignum(tag, 17, 0x01));
+            assert!(decode(&b, 1000, &[]).is_ok(), "{open:02x?} {tag}");
+            let b = nested_over(cbor::MAX_DEPTH, open, &bignum(tag, 17, 0x01));
+            assert_eq!(decode(&b, 1000, &[]).err(), Some(Refusal::Malformed));
+        }
+    }
+}
+
+#[test]
+fn map_keys_and_empty_containers_count() {
+    // {1000: {[[…[0]…]]: 0}}: 2 + arrays levels.
+    let keyed = |arrays: usize| {
+        let mut b = extension(&[0xa1]);
+        b.resize(b.len() + arrays, 0x81);
+        b.extend_from_slice(&[0x00, 0x00]);
+        b
+    };
+    assert!(decode(&keyed(cbor::MAX_DEPTH - 2), 1000, &[]).is_ok());
+    assert_eq!(
+        decode(&keyed(cbor::MAX_DEPTH - 1), 1000, &[]).err(),
+        Some(Refusal::Malformed)
+    );
+    assert!(
+        decode(
+            &nested_over(cbor::MAX_DEPTH - 1, &[0x81], &[0x80]),
+            1000,
+            &[]
+        )
+        .is_ok()
+    );
+    for empty in [0x80, 0xa0] {
+        let b = nested_over(cbor::MAX_DEPTH, &[0x81], &[empty]);
+        assert_eq!(decode(&b, 1000, &[]).err(), Some(Refusal::Malformed));
+    }
+}

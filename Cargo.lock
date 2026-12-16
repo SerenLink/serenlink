@@ -818,6 +818,7 @@ dependencies = [
 name = "sl-proto"
 version = "0.1.0"
 dependencies = [
+ "ciborium-ll",
  "coset",
  "ed25519-dalek",
  "proptest",

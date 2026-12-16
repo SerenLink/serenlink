@@ -17,6 +17,8 @@ sha2 = { version = "0.10", default-features = false }
 ed25519-dalek = { version = "2", default-features = false, features = ["zeroize"] }
 zstd = { version = "0.13", optional = true }
 coset = { version = "0.4", default-features = false }
+# coset's CBOR crate is ciborium 0.2; `cbor::read` decodes with its low-level half directly.
+ciborium-ll = "0.2.2"
 slh-dsa = { version = "0.2", default-features = false, features = ["zeroize"] }
 
 [dev-dependencies]
