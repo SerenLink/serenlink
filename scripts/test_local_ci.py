@@ -195,12 +195,24 @@ class VerifyLocalCi(unittest.TestCase):
                                              why='changes a virtual environment'), 'attested=false')
 
     def test_pr_that_changes_a_virtual_environment_on_the_base(self):
-        # A change to a .venv or pyvenv.cfg already on the base counts as much as a new one.
-        for path in ('.venv/bin/python', 'tools/pyvenv.cfg'):
-            with self.subTest(path=path):
+        # A change to a .venv or pyvenv.cfg already on the base counts as much as a new one: new
+        # content, the executable bit alone (a script interpreter becomes runnable), or a file
+        # moved in from elsewhere.
+        python, pth = '.venv/bin/python', '.venv/lib/python3.12/site-packages/x.pth'
+        cases = {
+            'changed': (lambda: self.stage(python, 'changed'), lambda: self.stage(python, 'x')),
+            'pyvenv.cfg changed': (lambda: self.stage('tools/pyvenv.cfg', 'changed'),
+                                   lambda: self.stage('tools/pyvenv.cfg', 'original')),
+            'made executable': (lambda: ((self.repo / python).chmod(0o755), self.git('add', python)),
+                                lambda: self.stage(python, '#!/bin/sh\n')),
+            'renamed into .venv': (lambda: (pathlib.Path(self.repo / pth).parent.mkdir(parents=True),
+                                            self.git('mv', 'x.pth', pth)),
+                                   lambda: self.stage('x.pth', 'import os')),
+        }
+        for name, (change, prepare) in cases.items():
+            with self.subTest(name):
                 self.setUp()
-                pr = self.pr_by(lambda: self.stage(path, 'changed'),
-                                prepare=lambda: self.stage(path, 'original'))
+                pr = self.pr_by(change, prepare)
                 self.assertEqual(self.verify(*pr, why='changes a virtual environment'),
                                  'attested=false')
 
