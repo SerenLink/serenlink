@@ -827,38 +827,73 @@ fn any_block() -> impl Strategy<Value = Block> {
         )
 }
 
-/// Whether `b` holds a value the decoder refuses, stated from the spec, not from the codec.
-fn holds_a_refused_value(b: &Block) -> bool {
+/// The error the decoder gives first for `b`, if `b` holds a value spec 3.1 refuses (a define's
+/// scale beyond `MAX_SCALE` or on a signal that is not a float, entry text or attachments over
+/// their caps, a blob over its cap) or more records than a `u32` counts. Worked out from the
+/// spec and the decoder's reading order (defines, anchors, gaps, entries, columns), not from
+/// the encoder's code.
+fn first_refusal(b: &Block) -> Option<DecodeError> {
+    let mut left = u64::from(u32::MAX);
+    let mut take = |n: usize| {
+        let n = n as u64;
+        if n > left {
+            return Err(DecodeError::TooManyRecords);
+        }
+        left -= n;
+        Ok(())
+    };
     let float = |t: ValueType| matches!(t, ValueType::F32 | ValueType::F64);
-    b.defines.iter().any(|d| {
-        d.scale
-            .is_some_and(|s| !(-MAX_SCALE..=MAX_SCALE).contains(&s) || !float(d.value_type))
-    }) || b
-        .entries
-        .iter()
-        .any(|e| e.text.len() > MAX_ENTRY_TEXT || e.attachments.len() > MAX_ATTACHMENTS)
-        || b.columns
+    let mut check = || -> Result<(), DecodeError> {
+        take(b.defines.len())?;
+        for d in &b.defines {
+            if let Some(s) = d.scale
+                && (!(-MAX_SCALE..=MAX_SCALE).contains(&s) || !float(d.value_type))
+            {
+                return Err(DecodeError::BadTag(s as u8));
+            }
+        }
+        take(b.anchors.len())?;
+        take(b.gaps.len())?;
+        take(b.entries.len())?;
+        if b.entries
             .iter()
-            .filter(|c| c.value_type == ValueType::Blob)
-            .flat_map(|c| &c.samples)
-            .any(|(_, v)| matches!(v, Value::Blob(x) if x.len() > MAX_BLOB))
+            .any(|e| e.text.len() > MAX_ENTRY_TEXT || e.attachments.len() > MAX_ATTACHMENTS)
+        {
+            return Err(DecodeError::BadLength);
+        }
+        // The encoder merges some columns, so the decoder takes their samples together; the
+        // generated blocks stay far below the allowance, where that cannot change the error.
+        for c in &b.columns {
+            take(c.samples.len())?;
+            let blob_over_cap = c.value_type == ValueType::Blob
+                && c.samples
+                    .iter()
+                    .any(|(_, v)| matches!(v, Value::Blob(x) if x.len() > MAX_BLOB));
+            if blob_over_cap {
+                return Err(DecodeError::BadLength);
+            }
+        }
+        Ok(())
+    };
+    check().err()
 }
 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(1000))]
 
-    /// The encoder refuses exactly the blocks holding a value the decoder refuses, writing
-    /// nothing; any other block decodes, keeps its records, and re-encodes to the same bytes.
+    /// The encoder refuses exactly the blocks the decoder would refuse, with the error the
+    /// decoder gives first, writing nothing; any other block decodes, keeps its records, and
+    /// re-encodes to the same bytes.
     #[test]
     fn the_encoder_refuses_exactly_what_the_decoder_refuses(b in any_block()) {
         let mut out = vec![7];
         match b.encode(&mut out) {
             Err(e) => {
-                prop_assert!(holds_a_refused_value(&b), "refused {:?}", e);
+                prop_assert_eq!(Some(e), first_refusal(&b));
                 prop_assert_eq!(out, [7]);
             }
             Ok(()) => {
-                prop_assert!(!holds_a_refused_value(&b));
+                prop_assert_eq!(first_refusal(&b), None);
                 prop_assert_eq!(out[0], 7);
                 let back = Block::decode_bounded(&out[1..], u32::MAX).unwrap();
                 prop_assert_eq!(back.record_count(), b.record_count());
