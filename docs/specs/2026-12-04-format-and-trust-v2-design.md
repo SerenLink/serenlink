@@ -517,6 +517,7 @@ its current trust and artifacts:
   `min_identity_serial`, a revoked identity serial dropped at or above its own minimum, or a
   device revocation dropped or moved later (section 1.5), refused as malformed;
 - a payload nested more than 16 levels deep (section 1.2), refused as malformed;
+- a tag 2 or 3 (a bignum) over anything but a byte string (section 1.2), refused as malformed;
 - a block define with a `scale` on a signal that is not F32 or F64, or beyond ±18 (section 3.1),
   refused as malformed;
 - version not newer;
