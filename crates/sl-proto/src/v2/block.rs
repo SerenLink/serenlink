@@ -13,8 +13,10 @@
 //!
 //! The encoder refuses whatever the decoder would refuse, with the error the decoder gives
 //! first for it, before writing anything (`Block::encode`): a define's scale, entry text and
-//! attachments over their caps, a blob over its cap, more records than a `u32` counts. Any
-//! other block is written so it decodes: a column scale it cannot write is written raw, and
+//! attachments over their caps, a blob over its cap, more records than a `u32` counts. It
+//! also refuses a sample whose value is not its column's type (spec 3.1: a column holds one
+//! value type), which no bytes can hold, as `BadTag` of the column's value type. Any other
+//! block is written so it decodes: a column scale it cannot write is written raw, and
 //! adjacent columns written alike are merged.
 use alloc::string::String;
 use alloc::vec;
@@ -300,7 +302,8 @@ impl Block {
     }
 
     /// Append to the last column of this signal if it has the same type and scale, else
-    /// start a new one. Columns that are still written alike are merged by `encode`.
+    /// start a new one. Columns that are still written alike are merged by `encode`. The
+    /// column's type is the value's, so a column built here only holds values of its type.
     pub fn push_sample(&mut self, local_id: u32, scale: Option<i8>, mono_ms: u64, value: Value) {
         let value_type = value.value_type();
         match self.columns.iter().rposition(|c| c.local_id == local_id) {
@@ -323,7 +326,10 @@ impl Block {
     /// [`MAX_SCALE`] (`-128` included, the byte for no scale) or on a signal that is not a
     /// float (`BadTag` of the scale byte), entry text over [`MAX_ENTRY_TEXT`] bytes, more
     /// than [`MAX_ATTACHMENTS`] attachments or a blob over [`MAX_BLOB`] (`BadLength`), more
-    /// than `u32::MAX` records (`TooManyRecords`). Adjacent columns of one signal written
+    /// than `u32::MAX` records (`TooManyRecords`). So is a sample whose value is not its
+    /// column's type, which `push_sample` never builds but a column built by hand can
+    /// (`BadTag` of the column's value type, in the decoder's order: at that column's
+    /// samples, in sample order). Adjacent columns of one signal written
     /// with the same value type and scale (built by hand, or kept apart by `push_sample` but
     /// both written raw) are written as one column, which decodes as their samples in order.
     pub fn encode(&self, out: &mut Vec<u8>) -> Result<(), DecodeError> {
@@ -409,7 +415,9 @@ impl Block {
 
     /// What `decode_bounded(.., max_records)` would refuse in this block as `encode` writes
     /// it (its columns as `runs`), in the order the decoder reads it, so the error is the
-    /// one the decoder gives first. Everything else `encode` writes decodes.
+    /// one the decoder gives first. Everything else `encode` writes decodes. A sample whose
+    /// value is not its column's type, which no bytes can hold, is refused where the decoder
+    /// would read it, as `BadTag` of the column's value type.
     fn check(&self, runs: &[Run<'_>], max_records: u64) -> Result<(), DecodeError> {
         let mut left = max_records;
         take_records(&mut left, self.defines.len() as u64)?;
@@ -431,12 +439,16 @@ impl Block {
         for run in runs {
             let samples = run.columns.iter().flat_map(|c| &c.samples);
             take_records(&mut left, samples.clone().count() as u64)?;
-            let blob_over_cap = run.columns[0].value_type == ValueType::Blob
-                && samples
-                    .into_iter()
-                    .any(|(_, v)| matches!(v, Value::Blob(b) if b.len() > MAX_BLOB));
-            if blob_over_cap {
-                return Err(DecodeError::BadLength);
+            // A run's columns share one value type. A value of another type cannot be
+            // written: `encode_raw` would write it as a zero of the column's type.
+            let value_type = run.columns[0].value_type;
+            for (_, v) in samples {
+                if v.value_type() != value_type {
+                    return Err(DecodeError::BadTag(value_type as u8));
+                }
+                if matches!(v, Value::Blob(b) if b.len() > MAX_BLOB) {
+                    return Err(DecodeError::BadLength);
+                }
             }
         }
         Ok(())
@@ -630,6 +642,8 @@ fn runs(columns: &[Column]) -> Vec<Run<'_>> {
     runs
 }
 
+/// `samples` raw, as `value_type`. `check` has refused any sample of another type; the
+/// fallbacks for one (a zero of the column's type) only keep this total.
 fn encode_raw<'a>(
     out: &mut Vec<u8>,
     value_type: ValueType,

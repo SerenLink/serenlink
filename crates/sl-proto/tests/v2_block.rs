@@ -624,6 +624,149 @@ fn encode_gives_the_refusal_the_decoder_reads_first() {
     assert_eq!(refused(&b), DecodeError::BadLength);
 }
 
+const VALUE_TYPES: [ValueType; 7] = [
+    ValueType::F32,
+    ValueType::F64,
+    ValueType::I64,
+    ValueType::Bool,
+    ValueType::Enum,
+    ValueType::Position,
+    ValueType::Blob,
+];
+
+/// A value of `value_type` that every column of that type can hold.
+fn a_value(value_type: ValueType) -> Value {
+    match value_type {
+        ValueType::F32 => Value::F32(1.5),
+        ValueType::F64 => Value::F64(1.5),
+        ValueType::I64 => Value::I64(-3),
+        ValueType::Bool => Value::Bool(true),
+        ValueType::Enum => Value::Enum(4),
+        ValueType::Position => Value::Position {
+            lat_e7: 503_000_000,
+            lon_e7: -12_000_000,
+        },
+        ValueType::Blob => Value::Blob(vec![0xab; 3]),
+    }
+}
+
+/// A column of `value_type` and `scale` holding a value of its type, then one of `other`.
+fn mismatched(value_type: ValueType, scale: Option<i8>, other: ValueType) -> Column {
+    Column {
+        local_id: 1,
+        value_type,
+        scale,
+        samples: vec![(0, a_value(value_type)), (1, a_value(other))],
+    }
+}
+
+#[test]
+fn encode_refuses_a_sample_of_another_type_than_its_column() {
+    for value_type in VALUE_TYPES {
+        for other in VALUE_TYPES.into_iter().filter(|t| *t != value_type) {
+            let b = block_of(vec![mismatched(value_type, None, other)]);
+            assert_eq!(
+                refused(&b),
+                DecodeError::BadTag(value_type as u8),
+                "{other:?} in a {value_type:?} column"
+            );
+        }
+    }
+    // A scaled float column too, an F32 in an F64 column (which `scaled` would read as if it
+    // were F64) and an F64 in an F32 one included.
+    for value_type in [ValueType::F32, ValueType::F64] {
+        for other in VALUE_TYPES.into_iter().filter(|t| *t != value_type) {
+            let b = block_of(vec![mismatched(value_type, Some(-2), other)]);
+            assert_eq!(
+                refused(&b),
+                DecodeError::BadTag(value_type as u8),
+                "{other:?} in a scaled {value_type:?} column"
+            );
+        }
+    }
+}
+
+#[test]
+fn push_sample_never_builds_a_column_holding_another_type() {
+    let mut b = Block::new(1, 1, 0);
+    for (t, value_type) in VALUE_TYPES.into_iter().cycle().take(21).enumerate() {
+        b.push_sample(1, None, t as u64, a_value(value_type));
+        b.push_sample(2, Some(-2), t as u64, a_value(value_type));
+    }
+    for c in &b.columns {
+        assert!(
+            c.samples
+                .iter()
+                .all(|(_, v)| v.value_type() == c.value_type)
+        );
+    }
+    // Signal 2's columns that are not floats are written raw, so they decode unscaled.
+    let samples = |b: &Block| -> Vec<(u32, u64, Value)> {
+        b.columns
+            .iter()
+            .flat_map(|c| c.samples.iter().map(|(t, v)| (c.local_id, *t, v.clone())))
+            .collect()
+    };
+    assert_eq!(samples(&round_trip(&b)), samples(&b));
+}
+
+#[test]
+fn a_sample_of_another_type_is_refused_where_the_decoder_reads_the_samples() {
+    let over_cap = || Column {
+        local_id: 2,
+        value_type: ValueType::Blob,
+        scale: None,
+        samples: vec![(0, Value::Blob(vec![0xab; MAX_BLOB + 1]))],
+    };
+    let wrong = || mismatched(ValueType::Blob, None, ValueType::I64);
+    // After defines and entries.
+    let mut b = block_of(vec![wrong()]);
+    b.entries = with_entry(String::new(), MAX_ATTACHMENTS + 1).entries;
+    assert_eq!(refused(&b), DecodeError::BadLength);
+    b.entries.clear();
+    b.defines.push(define(ValueType::I64, Some(3)));
+    assert_eq!(refused(&b), DecodeError::BadTag(3));
+    // In column order, and in sample order within a column.
+    let blob = ValueType::Blob as u8;
+    assert_eq!(
+        refused(&block_of(vec![wrong(), over_cap()])),
+        DecodeError::BadTag(blob)
+    );
+    assert_eq!(
+        refused(&block_of(vec![over_cap(), wrong()])),
+        DecodeError::BadLength
+    );
+    let mut c = wrong();
+    c.samples.push((2, Value::Blob(vec![0xab; MAX_BLOB + 1])));
+    assert_eq!(
+        refused(&block_of(vec![c.clone()])),
+        DecodeError::BadTag(blob)
+    );
+    c.samples.swap(1, 2);
+    assert_eq!(refused(&block_of(vec![c])), DecodeError::BadLength);
+}
+
+#[test]
+fn a_sample_of_another_type_is_refused_in_columns_the_encoder_merges() {
+    // Two adjacent raw I64 columns of one signal are written as one; a Bool in either is
+    // still refused, and without it they still merge.
+    let good = column(1, None, vec![(0, Value::I64(5)), (1, Value::I64(6))]);
+    let bad = mismatched(ValueType::I64, None, ValueType::Bool);
+    let i64_tag = DecodeError::BadTag(ValueType::I64 as u8);
+    assert_eq!(refused(&block_of(vec![good.clone(), bad.clone()])), i64_tag);
+    assert_eq!(refused(&block_of(vec![bad.clone(), good.clone()])), i64_tag);
+    // A scaled F64 column holding an F32 is refused, not written raw beside its neighbour.
+    let scaled = column(1, Some(-2), vec![(0, Value::F64(1.25))]);
+    let f32_in_it = mismatched(ValueType::F64, Some(-2), ValueType::F32);
+    assert_eq!(
+        refused(&block_of(vec![scaled, f32_in_it])),
+        DecodeError::BadTag(ValueType::F64 as u8)
+    );
+    let merged = round_trip(&block_of(vec![good.clone(), good]));
+    assert_eq!(merged.columns.len(), 1);
+    assert_eq!(merged.columns[0].samples.len(), 4);
+}
+
 fn value_type() -> impl Strategy<Value = ValueType> {
     prop::sample::select(vec![
         ValueType::F32,
@@ -669,16 +812,25 @@ fn value(value_type: ValueType) -> BoxedStrategy<Value> {
     }
 }
 
+/// Mostly a value of `value_type`, sometimes one of any type (spec 3.1: a column holds one).
+fn sample_value(column_type: ValueType) -> BoxedStrategy<Value> {
+    prop_oneof![
+        12 => value(column_type),
+        1 => value_type().prop_flat_map(value),
+    ]
+    .boxed()
+}
+
 fn any_column() -> impl Strategy<Value = Column> {
     (0u32..2, value_type(), scale()).prop_flat_map(|(local_id, value_type, scale)| {
-        prop::collection::vec((any::<u64>(), value(value_type)), 0..5).prop_map(move |samples| {
-            Column {
+        prop::collection::vec((any::<u64>(), sample_value(value_type)), 0..5).prop_map(
+            move |samples| Column {
                 local_id,
                 value_type,
                 scale,
                 samples,
-            }
-        })
+            },
+        )
     })
 }
 
@@ -830,8 +982,10 @@ fn any_block() -> impl Strategy<Value = Block> {
 /// The error the decoder gives first for `b`, if `b` holds a value spec 3.1 refuses (a define's
 /// scale beyond `MAX_SCALE` or on a signal that is not a float, entry text or attachments over
 /// their caps, a blob over its cap) or more records than a `u32` counts. Worked out from the
-/// spec and the decoder's reading order (defines, anchors, gaps, entries, columns), not from
-/// the encoder's code.
+/// spec and the decoder's reading order (defines, anchors, gaps, entries, columns, and a
+/// column's samples in order), not from the encoder's code. A sample whose value is not its
+/// column's type cannot be written: it is refused as `BadTag` of the column's value type, where
+/// the decoder would read it (owner's decision on #107).
 fn first_refusal(b: &Block) -> Option<DecodeError> {
     let mut left = u64::from(u32::MAX);
     let mut take = |n: usize| {
@@ -865,12 +1019,13 @@ fn first_refusal(b: &Block) -> Option<DecodeError> {
         // generated blocks stay far below the allowance, where that cannot change the error.
         for c in &b.columns {
             take(c.samples.len())?;
-            let blob_over_cap = c.value_type == ValueType::Blob
-                && c.samples
-                    .iter()
-                    .any(|(_, v)| matches!(v, Value::Blob(x) if x.len() > MAX_BLOB));
-            if blob_over_cap {
-                return Err(DecodeError::BadLength);
+            for (_, v) in &c.samples {
+                if v.value_type() != c.value_type {
+                    return Err(DecodeError::BadTag(c.value_type as u8));
+                }
+                if matches!(v, Value::Blob(x) if x.len() > MAX_BLOB) {
+                    return Err(DecodeError::BadLength);
+                }
             }
         }
         Ok(())
@@ -905,6 +1060,10 @@ proptest! {
                     b.columns.iter().flat_map(|c| c.samples.iter().map(|(t, _)| (c.local_id, *t))).collect()
                 };
                 prop_assert_eq!(times(&back), times(&b));
+                let types = |b: &Block| -> Vec<ValueType> {
+                    b.columns.iter().flat_map(|c| c.samples.iter().map(|(_, v)| v.value_type())).collect()
+                };
+                prop_assert_eq!(types(&back), types(&b));
                 let mut again = Vec::new();
                 back.encode(&mut again).unwrap();
                 prop_assert_eq!(&again[..], &out[1..]);
