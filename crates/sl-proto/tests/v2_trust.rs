@@ -320,7 +320,8 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(2000))]
 
     /// One encoding (spec 1.5): every payload that decodes, extension keys aside (a decoder
-    /// ignores them), is exactly what its store encodes to.
+    /// ignores them), is exactly what its store encodes to, with its revocation lists strictly
+    /// ascending by serial.
     #[test]
     fn every_accepted_store_payload_is_its_stores_encoding(
         keys in proptest::collection::vec(
@@ -373,6 +374,9 @@ proptest! {
         let payload = cbor::encode(&map(fields));
         if let Ok(store) = TrustStore::from_payload(&payload) {
             prop_assert_eq!(store.to_payload(), payload);
+            // The round trip alone keeps any order: one set of revocations, one order.
+            prop_assert!(store.revoked_identity_serials.windows(2).all(|w| w[0] < w[1]));
+            prop_assert!(store.revoked_devices.windows(2).all(|w| w[0].serial < w[1].serial));
         }
     }
 }
