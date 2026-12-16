@@ -1,6 +1,7 @@
 mod common;
 
 use common::secret;
+use proptest::prelude::*;
 use sl_proto::auth::{KeySigner, Signer as _};
 use sl_proto::compress::Compression;
 use sl_proto::ids::Class;
@@ -9,8 +10,8 @@ use sl_proto::v2::block::{Block, Leap, TimeAnchor};
 use sl_proto::v2::cbor::{self, bytes, map, uint};
 use sl_proto::v2::device_cert::DeviceCert;
 use sl_proto::v2::frame::{
-    FrameHeader, MAX_FRAME_RECORDS, SealedBlock, block_hash, chain_hash, open, seal, verify_chain,
-    verify_chain_at,
+    Frame, FrameHeader, MAX_FRAME_RECORDS, SealedBlock, Summary, block_hash, chain_hash, open,
+    seal, verify_chain, verify_chain_at,
 };
 use sl_proto::v2::identity::IdentityCert;
 use sl_proto::v2::refusal::Refusal;
@@ -458,4 +459,206 @@ fn a_sample_whose_utc_would_fall_outside_u64_counts_as_unanchored() {
     .unwrap();
     assert_eq!(f.summary.data_utc_ms, Some((1_500, u64::MAX - 50)));
     assert_eq!(f.summary.unanchored_samples, 2);
+}
+
+/// The summary as first written (Task 10): every sample scans every anchor, O(samples ×
+/// anchors). Kept as the reference the summary must equal, ties included.
+fn reference_summary(decoded: &[Block]) -> Summary {
+    fn to_utc(anchors: &[(u32, u64, u64)], boot: u32, mono: u64) -> Option<u64> {
+        let of_boot = anchors.iter().filter(|(b, _, _)| *b == boot);
+        let anchor = of_boot
+            .clone()
+            .filter(|(_, m, _)| *m <= mono)
+            .max_by_key(|(_, m, _)| *m)
+            .or_else(|| of_boot.min_by_key(|(_, m, _)| *m))?;
+        let (_, anchor_mono, anchor_utc) = *anchor;
+        if mono >= anchor_mono {
+            anchor_utc.checked_add(mono - anchor_mono)
+        } else {
+            anchor_utc.checked_sub(anchor_mono - mono)
+        }
+    }
+    let anchors: Vec<(u32, u64, u64)> = decoded
+        .iter()
+        .flat_map(|b| {
+            b.anchors
+                .iter()
+                .filter(|a| a.valid)
+                .map(move |a| (b.boot_id, a.mono_ms, a.utc_ms))
+        })
+        .collect();
+    let mut summary = Summary::default();
+    for b in decoded {
+        for (mono, _) in b.columns.iter().flat_map(|c| c.samples.iter()) {
+            match to_utc(&anchors, b.boot_id, *mono) {
+                Some(utc) => {
+                    let (lo, hi) = summary.data_utc_ms.unwrap_or((utc, utc));
+                    summary.data_utc_ms = Some((lo.min(utc), hi.max(utc)));
+                }
+                None => summary.unanchored_samples += 1,
+            }
+        }
+        summary.gaps.extend(b.gaps.iter().copied());
+        summary.entries.extend(b.entries.iter().cloned());
+    }
+    summary
+}
+
+fn anchor(mono_ms: u64, utc_ms: u64, valid: bool) -> TimeAnchor {
+    TimeAnchor {
+        mono_ms,
+        utc_ms,
+        source: AnchorSource::Gnss,
+        quality: 3,
+        valid,
+        leap: Leap::None,
+    }
+}
+
+/// Seal `bs` as consecutive blocks of one frame listing boots 1 to 3, and open it.
+fn opened(bs: &[Block]) -> Frame {
+    let device = KeySigner::from_seed([5; 32]);
+    let mut seq = 100;
+    let sealed: Vec<SealedBlock> = bs
+        .iter()
+        .map(|b| {
+            let mut encoded = Vec::new();
+            b.encode(&mut encoded).unwrap();
+            let s = SealedBlock {
+                first_seq: seq,
+                count: b.record_count(),
+                encoded,
+            };
+            seq += u64::from(s.count);
+            s
+        })
+        .collect();
+    let mut h = header(Compression::None);
+    h.boot_ids = vec![1, 2, 3];
+    open(&seal(&h, &sealed, &device).unwrap(), &device.public_key()).unwrap()
+}
+
+/// The frame's summary, checked against the reference over the blocks it carries.
+fn summary_and_reference(bs: &[Block]) -> (Summary, Summary) {
+    let f = opened(bs);
+    let decoded: Vec<Block> = f
+        .blocks
+        .iter()
+        .map(|s| Block::decode_bounded(&s.encoded, s.count).unwrap())
+        .collect();
+    (f.summary, reference_summary(&decoded))
+}
+
+#[test]
+fn anchors_tied_on_mono_resolve_in_frame_order() {
+    // Two valid anchors of boot 1 at mono 1 000, in two blocks: a sample at or after them
+    // takes the later one in the frame, a sample before both the earlier one.
+    let mut first = Block::new(1, 1, 0);
+    first.anchors.push(anchor(1_000, 50_000, true));
+    first.push_sample(1, None, 1_500, Value::I64(1));
+    let mut second = Block::new(1, 1, 0);
+    second.anchors.push(anchor(1_000, 70_000, true));
+    second.push_sample(1, None, 400, Value::I64(1));
+    let (summary, reference) = summary_and_reference(&[first, second]);
+    assert_eq!(summary.data_utc_ms, Some((49_400, 70_500)));
+    assert_eq!(summary, reference);
+}
+
+/// xorshift64: the same "random" frame on every run, with no dependency.
+fn next(state: &mut u64) -> u64 {
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    *state
+}
+
+#[test]
+fn the_summary_equals_the_reference_over_many_anchors_and_samples() {
+    let mut rng = 0x5e7e_11c0_ffee_u64;
+    // Three boots: boot 3 has only invalid anchors, so its samples are unanchored. Anchors
+    // come in no order, with repeats on mono, UTC near both ends of u64, and samples before,
+    // between, on and after them.
+    let bs: Vec<Block> = (0..24u64)
+        .map(|i| {
+            let boot = 1 + (i % 3) as u32;
+            let mut b = Block::new(boot, 1, 0);
+            for _ in 0..100 {
+                let mono = next(&mut rng) % 50_000;
+                let utc = match next(&mut rng) % 8 {
+                    0 => next(&mut rng) % 30_000,
+                    1 => u64::MAX - next(&mut rng) % 30_000,
+                    _ => 1_796_000_000_000 + next(&mut rng) % 1_000_000,
+                };
+                b.anchors.push(anchor(
+                    mono,
+                    utc,
+                    boot != 3 && !next(&mut rng).is_multiple_of(5),
+                ));
+            }
+            for _ in 0..1_000 {
+                b.push_sample(1, None, next(&mut rng) % 60_000, Value::I64(1));
+            }
+            b
+        })
+        .collect();
+    let (summary, reference) = summary_and_reference(&bs);
+    assert!(reference.unanchored_samples >= 8_000);
+    assert!(reference.data_utc_ms.is_some());
+    assert_eq!(summary, reference);
+}
+
+#[test]
+fn a_frame_at_its_record_cap_of_anchors_and_samples_is_summarised() {
+    // 16 384 anchors and 49 152 samples, 65 536 records: about 8 × 10^8 anchor visits for the
+    // reference, a binary search per sample for the summary. Anchors in reverse order.
+    let mut b = Block::new(1, 1, 0);
+    for i in (0..16_384u64).rev() {
+        b.anchors.push(anchor(4 * i, 1_000_000 + 4 * i, true));
+    }
+    for i in 0..16_384u64 {
+        for d in 1..4 {
+            b.push_sample(1, None, 4 * i + d, Value::I64(1));
+        }
+    }
+    assert_eq!(b.record_count(), MAX_FRAME_RECORDS);
+    let f = opened(&[b]);
+    assert_eq!(
+        f.summary.data_utc_ms,
+        Some((1_000_001, 1_000_000 + 4 * 16_383 + 3))
+    );
+    assert_eq!(f.summary.unanchored_samples, 0);
+}
+
+fn utc() -> impl Strategy<Value = u64> {
+    prop_oneof![0..64u64, (u64::MAX - 64)..=u64::MAX, any::<u64>()]
+}
+
+fn block() -> impl Strategy<Value = Block> {
+    (
+        1..=3u32,
+        proptest::collection::vec((0..24u64, utc(), any::<bool>()), 0..6),
+        proptest::collection::vec(0..24u64, 1..8),
+    )
+        .prop_map(|(boot, anchors, samples)| {
+            let mut b = Block::new(boot, 1, 0);
+            for (mono, utc, valid) in anchors {
+                b.anchors.push(anchor(mono, utc, valid));
+            }
+            for mono in samples {
+                b.push_sample(1, None, mono, Value::I64(1));
+            }
+            b
+        })
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(512))]
+
+    /// Small monos over few boots: ties, repeats, boots with no valid anchor, and UTC that
+    /// leaves u64, in any order.
+    #[test]
+    fn the_summary_equals_the_reference(bs in proptest::collection::vec(block(), 1..5)) {
+        let (summary, reference) = summary_and_reference(&bs);
+        prop_assert_eq!(summary, reference);
+    }
 }
