@@ -7,7 +7,9 @@ use sha2::{Digest, Sha256};
 use sl_proto::v2::cbor::{self, bytes, map, uint};
 use sl_proto::v2::refusal::Refusal;
 use sl_proto::v2::release::{ReleaseSecret, Roles};
-use sl_proto::v2::trust::{DeviceRevocation, MAX_TRUST_STORE_BYTES, Thresholds, TrustStore};
+use sl_proto::v2::trust::{
+    DeviceFloor, DeviceRevocation, MAX_TRUST_STORE_BYTES, Thresholds, TrustStore,
+};
 
 fn store(version: u64, keys: &[&ReleaseSecret]) -> TrustStore {
     TrustStore {
@@ -19,7 +21,7 @@ fn store(version: u64, keys: &[&ReleaseSecret]) -> TrustStore {
         revoked_identity_serials: vec![7],
         min_full_version: 2,
         appliance_tls_root: None,
-        min_device_serial: 0,
+        device_floor: None,
         revoked_devices: vec![DeviceRevocation {
             serial: 7,
             from_ms: 5_000,
@@ -115,7 +117,10 @@ fn a_full_store_signed_by_three_keys_fits_the_cap() {
             .with_window(1_000, Some(2_000_000_000_000))
     }));
     s.revoked_identity_serials = (100..164).collect();
-    s.min_device_serial = 1_000_000;
+    s.device_floor = Some(DeviceFloor {
+        serial: 1_000_000,
+        from_ms: 1_796_000_000_000,
+    });
     s.revoked_devices = (0..256)
         .map(|n| DeviceRevocation {
             serial: 1_000_000 + n,
@@ -224,17 +229,21 @@ fn freshness_and_revocation() {
 }
 
 #[test]
-fn a_device_certificate_below_min_device_serial_is_refused() {
+fn a_device_below_the_floor_is_refused_from_its_from_ms() {
     let a = secret(1);
     let mut s = store(1, &[&a]);
-    s.min_device_serial = 5;
+    s.device_floor = Some(DeviceFloor {
+        serial: 5,
+        from_ms: 3_000,
+    });
     assert_eq!(TrustStore::from_payload(&s.to_payload()), Ok(s.clone()));
-    // Below the minimum it is refused whatever its registration time, as if revoked from 0.
-    assert!(!s.device_ok(4, Some(0)));
+    // Below the floor's serial, data registered before its from_ms keeps its standing.
+    assert!(s.device_ok(4, Some(2_999)));
+    assert!(s.device_ok(0, Some(0)));
+    assert!(!s.device_ok(4, Some(3_000)));
     assert!(!s.device_ok(4, None));
-    assert!(!s.device_ok(0, Some(0)));
     assert!(s.device_ok(5, None));
-    // A revocation at or above it still applies from its from_ms.
+    // A revocation at or above it still applies from its own from_ms.
     assert!(s.device_ok(7, Some(4_999)));
     assert!(!s.device_ok(7, Some(5_000)));
 }
@@ -289,22 +298,99 @@ fn an_explicit_valid_from_of_zero_is_non_canonical() {
     );
 }
 
+/// The store's payload with key 10 set to `value`.
+fn with_floor(s: &TrustStore, value: Value) -> Vec<u8> {
+    edited(s, |m| m.push((uint(10), value)))
+}
+
+fn pair(serial: Value, from_ms: Value) -> Value {
+    Value::Array(vec![serial, from_ms])
+}
+
 #[test]
-fn an_explicit_min_device_serial_of_zero_is_non_canonical() {
-    // Leaving `min_device_serial` out means 0: writing it out is a second encoding.
+fn a_device_floor_at_serial_zero_is_non_canonical() {
+    // A floor at 0 covers no certificate: it is the store without one, written another way.
     let a = secret(1);
     let s = store(1, &[&a]);
-    let written = |value| edited(&s, |m| m.push((uint(10), uint(value))));
     assert_eq!(s.to_payload(), edited(&s, |_| {}));
     assert_eq!(
-        TrustStore::from_payload(&written(0)),
+        TrustStore::from_payload(&with_floor(&s, pair(uint(0), uint(5)))),
         Err(Refusal::NonCanonical)
     );
-    // The edit itself is sound: a minimum of 1 written the same way is the store with it.
-    let mut from_one = s.clone();
-    from_one.min_device_serial = 1;
-    assert_eq!(from_one.to_payload(), written(1));
-    assert_eq!(TrustStore::from_payload(&written(1)), Ok(from_one));
+    // The edit itself is sound: a floor at 1 written the same way is the store with it.
+    let mut at_one = s.clone();
+    at_one.device_floor = Some(DeviceFloor {
+        serial: 1,
+        from_ms: 5,
+    });
+    assert_eq!(at_one.to_payload(), with_floor(&s, pair(uint(1), uint(5))));
+    assert_eq!(
+        TrustStore::from_payload(&with_floor(&s, pair(uint(1), uint(5)))),
+        Ok(at_one)
+    );
+}
+
+#[test]
+fn a_device_floor_not_a_pair_of_uints_is_malformed() {
+    let a = secret(1);
+    let s = store(1, &[&a]);
+    let negative = Value::Integer((-1).into());
+    // 2^64, a bignum of 9 bytes.
+    let big = Value::Tag(2, Box::new(Value::Bytes(vec![1, 0, 0, 0, 0, 0, 0, 0, 0])));
+    for value in [
+        uint(5),
+        Value::Array(vec![uint(5)]),
+        Value::Array(vec![uint(5), uint(1), uint(2)]),
+        pair(negative.clone(), uint(0)),
+        pair(uint(5), negative),
+        pair(Value::Bool(true), uint(0)),
+        pair(uint(5), Value::Bool(true)),
+        pair(big.clone(), uint(0)),
+        pair(uint(5), big),
+    ] {
+        assert_eq!(
+            TrustStore::from_payload(&with_floor(&s, value.clone())),
+            Err(Refusal::Malformed),
+            "{value:?}"
+        );
+    }
+}
+
+#[test]
+fn a_revocation_the_store_already_covers_is_non_canonical() {
+    // Listing what the store's own minimum or floor revokes is a second encoding of it.
+    let a = secret(1);
+    let mut s = store(1, &[&a]);
+    s.min_identity_serial = 5;
+    s.revoked_identity_serials = vec![3, 7];
+    assert_eq!(
+        TrustStore::from_payload(&s.to_payload()),
+        Err(Refusal::NonCanonical)
+    );
+    s.revoked_identity_serials = vec![5, 7];
+    assert_eq!(TrustStore::from_payload(&s.to_payload()), Ok(s.clone()));
+
+    let r = |serial, from_ms| DeviceRevocation { serial, from_ms };
+    s.device_floor = Some(DeviceFloor {
+        serial: 8,
+        from_ms: 5_000,
+    });
+    for devices in [
+        vec![r(7, 5_000)],
+        vec![r(7, 6_000)],
+        vec![r(3, 9_000), r(8, 1)],
+    ] {
+        s.revoked_devices = devices;
+        assert_eq!(
+            TrustStore::from_payload(&s.to_payload()),
+            Err(Refusal::NonCanonical),
+            "{:?}",
+            s.revoked_devices
+        );
+    }
+    // Revoked from before the floor's from_ms, or at or above its serial: not covered.
+    s.revoked_devices = vec![r(7, 4_999), r(8, 1)];
+    assert_eq!(TrustStore::from_payload(&s.to_payload()), Ok(s));
 }
 
 #[test]
@@ -377,7 +463,7 @@ proptest! {
         min_identity in 0u64..3,
         identities in proptest::collection::vec(0u64..6, 0..4),
         devices in proptest::collection::vec((0u64..6, 0u64..3), 0..4),
-        min_device in prop::option::of(0u64..3),
+        floor in prop::option::of((0u64..4, 0u64..3)),
         tls_root in prop::option::of(0usize..3),
     ) {
         // The first key holds every release role, so the thresholds of 1 can be met.
@@ -414,13 +500,19 @@ proptest! {
             ),
         ];
         fields.extend(tls_root.map(|n| (8, bytes(&vec![0x30; n]))));
-        fields.extend(min_device.map(|n| (10, uint(n))));
+        fields.extend(floor.map(|(s, f)| (10, Value::Array(vec![uint(s), uint(f)]))));
         let payload = cbor::encode(&map(fields));
         if let Ok(store) = TrustStore::from_payload(&payload) {
             prop_assert_eq!(store.to_payload(), payload);
             // The round trip alone keeps any order: one set of revocations, one order.
             prop_assert!(store.revoked_identity_serials.windows(2).all(|w| w[0] < w[1]));
             prop_assert!(store.revoked_devices.windows(2).all(|w| w[0].serial < w[1].serial));
+            // Nor does it list what its own minimum or floor already revokes.
+            prop_assert!(store.revoked_identity_serials.iter().all(|s| *s >= store.min_identity_serial));
+            if let Some(f) = store.device_floor {
+                prop_assert!(f.serial > 0);
+                prop_assert!(store.revoked_devices.iter().all(|r| !f.covers(r)));
+            }
         }
     }
 }
@@ -493,49 +585,52 @@ fn a_device_revocation_is_never_dropped_nor_moved_later() {
 }
 
 #[test]
-fn min_device_serial_never_falls() {
+fn the_device_floor_never_falls_nor_moves_later() {
     let a = secret(1);
+    let floor = |serial, from_ms| Some(DeviceFloor { serial, from_ms });
     let mut current = store(1, &[&a]);
-    current.min_device_serial = 5;
+    current.device_floor = floor(5, 5_000);
     let mut next = store(2, &[&a]);
-    for min in [0, 4] {
-        next.min_device_serial = min;
+    for f in [None, floor(4, 5_000), floor(5, 5_001), floor(6, 5_001)] {
+        next.device_floor = f;
         assert_eq!(
             current.accept_successor(&next.sign(&[&a])),
             Err(Refusal::Malformed),
-            "minimum {min}"
+            "{f:?}"
         );
     }
-    next.min_device_serial = 5;
-    assert_eq!(current.accept_successor(&next.sign(&[&a])), Ok(next));
+    // Higher, or from earlier, is growth.
+    for f in [floor(5, 5_000), floor(6, 4_000)] {
+        next.device_floor = f;
+        assert_eq!(
+            current.accept_successor(&next.sign(&[&a])),
+            Ok(next.clone())
+        );
+    }
 }
 
 #[test]
-fn a_device_revocation_leaves_only_below_the_new_minimum() {
-    // Device 7 is revoked from 5,000 ms; dropping it un-revokes it unless the minimum now
-    // covers it.
+fn a_device_revocation_leaves_only_when_the_new_floor_covers_it() {
+    // Device 7 is revoked from 5,000 ms; dropping it un-revokes it unless the successor's
+    // floor revokes it from that time or earlier.
     let a = secret(1);
+    let floor = |serial, from_ms| Some(DeviceFloor { serial, from_ms });
     let current = store(1, &[&a]);
     let mut next = store(2, &[&a]);
     next.revoked_devices = vec![];
-    for min in [1, 7] {
-        next.min_device_serial = min;
+    for f in [None, floor(7, 0), floor(8, 5_001)] {
+        next.device_floor = f;
         assert_eq!(
             current.accept_successor(&next.sign(&[&a])),
             Err(Refusal::Malformed),
-            "minimum {min}"
+            "{f:?}"
         );
     }
-    next.min_device_serial = 8;
-    assert_eq!(
-        current.accept_successor(&next.sign(&[&a])),
-        Ok(next.clone())
-    );
-    // Below the minimum the certificate is refused from 0, so a later from_ms kept there
-    // revokes no less.
-    next.revoked_devices = vec![DeviceRevocation {
-        serial: 7,
-        from_ms: 6_000,
-    }];
-    assert_eq!(current.accept_successor(&next.sign(&[&a])), Ok(next));
+    for f in [floor(8, 5_000), floor(8, 1_000)] {
+        next.device_floor = f;
+        assert_eq!(
+            current.accept_successor(&next.sign(&[&a])),
+            Ok(next.clone())
+        );
+    }
 }
