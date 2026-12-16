@@ -473,3 +473,30 @@ class Nesting(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Bignums(unittest.TestCase):
+    """Spec 1.2: a value under an ignored key is any well-formed and valid CBOR. A bignum holds
+    a byte string, without leading zeros (spec 1.1), and its size is not limited."""
+
+    def test_a_negative_bignum_of_16_bytes_whatever_its_magnitude(self):
+        for content in (b"\x80" + bytes(15), b"\xff" * 16):
+            with self.subTest(content=content):
+                m = ve.payload_map(b"\xa1\x19\x03\xe8\xc3\x50" + content, "x", ())
+                self.assertEqual(m[1000], -1 - int.from_bytes(content, "big"))
+        # At the 17th position too: of 16 bytes, it is an integer, not a level.
+        ve.payload_map(nested(16, leaf=b"\xc3\x50" + b"\xff" * 16), "x", ())
+
+    def test_a_bignum_tag_over_anything_but_a_byte_string(self):
+        for content in (b"\x00", b"\x60", b"\x80", b"\xa0", b"\xc2\x41\x01"):
+            for tag in (b"\xc2", b"\xc3"):
+                with self.subTest(tag=tag, content=content), self.assertRaises(cbor2.CBORDecodeError):
+                    ve.payload_map(b"\xa1\x19\x03\xe8" + tag + content, "x", ())
+
+    def test_leading_zeros_are_not_deterministic(self):
+        for tag in (2, 3):
+            for size in (2, 16, 17, 20):
+                with self.subTest(tag=tag, size=size):
+                    zero = bytes([0xc0 | tag, 0x40 | size]) + bytes(size)
+                    raises(self, "not deterministic", ve.payload_map, nested(1, leaf=zero), "x", ())
+            ve.payload_map(nested(1, leaf=bignum(tag, 17)), "x", ())
