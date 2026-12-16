@@ -243,12 +243,18 @@ class VerifyLocalCi(unittest.TestCase):
 
 
 class CiChecksVerifier(unittest.TestCase):
-    """`scripts/ci-checks.sh verifier` runs uv with no configuration files: no uv.toml or
-    pyproject.toml in or above the checkout, nor user or system uv config, changes what it runs."""
+    """`scripts/ci-checks.sh verifier` runs uv with no configuration files and in an environment of
+    its own: no uv.toml or pyproject.toml in or above the checkout, nor user or system uv config,
+    nor a virtual environment's site-packages, changes what it runs."""
 
-    def test_every_uv_run_ignores_uv_config_and_projects(self):
+    def tmpdir(self):
         tmp = pathlib.Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, tmp)
+        return tmp
+
+    def uv_calls(self):
+        """The arguments of each uv call `ci-checks.sh verifier` makes, from a stand-in uv."""
+        tmp = self.tmpdir()
         log = tmp / 'uv.log'
         # A stand-in uv that logs each call, one argument per line, and a blank line after it.
         (tmp / 'uv').write_text('#!/bin/sh\nprintf "%s\\n" "$@" "" >>"$UV_LOG"\n')
@@ -258,13 +264,43 @@ class CiChecksVerifier(unittest.TestCase):
                        capture_output=True)
         calls = [c.split('\n') for c in log.read_text().split('\n\n') if c]
         self.assertEqual(len(calls), 2)
-        for args in calls:
+        return calls
+
+    def test_every_uv_run_ignores_uv_config_projects_and_virtual_environments(self):
+        for args in self.uv_calls():
             with self.subTest(args=args):
                 self.assertEqual(args[0], 'run')
                 # uv's own options come before the command it runs (`python ...`).
                 own = args[:args.index('python')]
                 self.assertIn('--no-config', own)
                 self.assertIn('--no-project', own)
+                self.assertIn('--isolated', own)
+
+    @unittest.skipUnless(shutil.which('uv'), 'needs uv (the dev shell has it)')
+    def test_a_virtual_environment_in_the_checkout_adds_no_modules(self):
+        # uv run --no-project runs in a virtual environment it finds in the directory it runs in
+        # or above, so a committed .venv's site-packages would be on the verifier's sys.path, even
+        # under python -I. Run the real uv with ci-checks.sh's options next to such a .venv: its
+        # module must not import. Without --isolated it does (so a broken setup cannot pass).
+        uv, tmp = shutil.which('uv'), self.tmpdir()
+        # An active environment would win over the .venv found in tmp.
+        env = {k: v for k, v in os.environ.items() if k not in ('VIRTUAL_ENV', 'CONDA_PREFIX')}
+        args = self.uv_calls()[0]
+        own = args[1:args.index('python')]
+        subprocess.run([uv, 'venv', '-q', '--no-config', '--python', '3.12', '.venv'], cwd=tmp,
+                       env=env, check=True, capture_output=True)
+        site, = (tmp / '.venv').glob('lib/python3.12/site-packages')
+        (site / 'planted.py').write_text('')
+
+        def imports(own):
+            r = subprocess.run([uv, 'run', *own, 'python', '-I', '-c', 'import planted'], cwd=tmp,
+                               env=env, capture_output=True, text=True)
+            self.assertIn(r.returncode, (0, 1), r.stderr)
+            return r.returncode == 0
+
+        self.assertTrue(imports([a for a in own if a != '--isolated']),
+                        'the .venv is not used even without --isolated: this test shows nothing')
+        self.assertFalse(imports(own))
 
 
 if __name__ == '__main__':
