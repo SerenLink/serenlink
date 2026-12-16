@@ -26,11 +26,13 @@ trust-store = {
   7 => u32,                         ; min_full_version
   ? 8 => bstr .size (1..2048),      ; appliance TLS root, DER
   9 => [0*256 device-revocation],
+  ? 10 => uint .ge 1,               ; min_device_serial; 0 is written by leaving it out
   extensions
 }
 
-; Device certificates have their own serial space. Frames registered before
-; from-ms keep their standing.
+; Device certificates have their own serial space: below min_device_serial they are
+; revoked whatever their registration time. Frames registered before from-ms keep
+; their standing.
 device-revocation = [serial: uint, from-ms: uint]
 
 release-key = {
