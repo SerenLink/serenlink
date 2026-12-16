@@ -169,6 +169,7 @@ fn a_third_party_checks_frame_device_identity_and_store() {
         revoked_identity_serials: vec![],
         min_full_version: 2,
         appliance_tls_root: None,
+        min_device_serial: 0,
         revoked_devices: vec![DeviceRevocation {
             serial: 13,
             from_ms: 5_000,

@@ -21,6 +21,7 @@ fn store_with(key: &ReleaseSecret, roles: Roles) -> TrustStore {
         revoked_identity_serials: vec![],
         min_full_version: 2,
         appliance_tls_root: None,
+        min_device_serial: 0,
         revoked_devices: vec![],
     }
 }

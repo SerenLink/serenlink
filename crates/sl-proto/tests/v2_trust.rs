@@ -19,6 +19,7 @@ fn store(version: u64, keys: &[&ReleaseSecret]) -> TrustStore {
         revoked_identity_serials: vec![7],
         min_full_version: 2,
         appliance_tls_root: None,
+        min_device_serial: 0,
         revoked_devices: vec![DeviceRevocation {
             serial: 7,
             from_ms: 5_000,
@@ -114,6 +115,7 @@ fn a_full_store_signed_by_three_keys_fits_the_cap() {
             .with_window(1_000, Some(2_000_000_000_000))
     }));
     s.revoked_identity_serials = (100..164).collect();
+    s.min_device_serial = 1_000_000;
     s.revoked_devices = (0..256)
         .map(|n| DeviceRevocation {
             serial: 1_000_000 + n,
@@ -221,6 +223,22 @@ fn freshness_and_revocation() {
     assert_eq!(s.threshold(Roles::FIRMWARE), 1);
 }
 
+#[test]
+fn a_device_certificate_below_min_device_serial_is_refused() {
+    let a = secret(1);
+    let mut s = store(1, &[&a]);
+    s.min_device_serial = 5;
+    assert_eq!(TrustStore::from_payload(&s.to_payload()), Ok(s.clone()));
+    // Below the minimum it is refused whatever its registration time, as if revoked from 0.
+    assert!(!s.device_ok(4, Some(0)));
+    assert!(!s.device_ok(4, None));
+    assert!(!s.device_ok(0, Some(0)));
+    assert!(s.device_ok(5, None));
+    // A revocation at or above it still applies from its from_ms.
+    assert!(s.device_ok(7, Some(4_999)));
+    assert!(!s.device_ok(7, Some(5_000)));
+}
+
 /// The store's payload with `edit` applied to its outer map, re-encoded as it stands.
 fn edited(s: &TrustStore, edit: impl FnOnce(&mut Vec<(Value, Value)>)) -> Vec<u8> {
     let Ok(Value::Map(mut m)) = coset::cbor::de::from_reader(&s.to_payload()[..]) else {
@@ -269,6 +287,24 @@ fn an_explicit_valid_from_of_zero_is_non_canonical() {
         TrustStore::from_payload(&key_field(&s, 1, 4, 1)),
         Ok(from_one)
     );
+}
+
+#[test]
+fn an_explicit_min_device_serial_of_zero_is_non_canonical() {
+    // Leaving `min_device_serial` out means 0: writing it out is a second encoding.
+    let a = secret(1);
+    let s = store(1, &[&a]);
+    let written = |value| edited(&s, |m| m.push((uint(10), uint(value))));
+    assert_eq!(s.to_payload(), edited(&s, |_| {}));
+    assert_eq!(
+        TrustStore::from_payload(&written(0)),
+        Err(Refusal::NonCanonical)
+    );
+    // The edit itself is sound: a minimum of 1 written the same way is the store with it.
+    let mut from_one = s.clone();
+    from_one.min_device_serial = 1;
+    assert_eq!(from_one.to_payload(), written(1));
+    assert_eq!(TrustStore::from_payload(&written(1)), Ok(from_one));
 }
 
 #[test]
@@ -341,6 +377,7 @@ proptest! {
         min_identity in 0u64..3,
         identities in proptest::collection::vec(0u64..6, 0..4),
         devices in proptest::collection::vec((0u64..6, 0u64..3), 0..4),
+        min_device in prop::option::of(0u64..3),
         tls_root in prop::option::of(0usize..3),
     ) {
         // The first key holds every release role, so the thresholds of 1 can be met.
@@ -377,6 +414,7 @@ proptest! {
             ),
         ];
         fields.extend(tls_root.map(|n| (8, bytes(&vec![0x30; n]))));
+        fields.extend(min_device.map(|n| (10, uint(n))));
         let payload = cbor::encode(&map(fields));
         if let Ok(store) = TrustStore::from_payload(&payload) {
             prop_assert_eq!(store.to_payload(), payload);
@@ -452,4 +490,52 @@ fn a_device_revocation_is_never_dropped_nor_moved_later() {
         current.accept_successor(&next.sign(&[&a]).unwrap()),
         Ok(next)
     );
+}
+
+#[test]
+fn min_device_serial_never_falls() {
+    let a = secret(1);
+    let mut current = store(1, &[&a]);
+    current.min_device_serial = 5;
+    let mut next = store(2, &[&a]);
+    for min in [0, 4] {
+        next.min_device_serial = min;
+        assert_eq!(
+            current.accept_successor(&next.sign(&[&a])),
+            Err(Refusal::Malformed),
+            "minimum {min}"
+        );
+    }
+    next.min_device_serial = 5;
+    assert_eq!(current.accept_successor(&next.sign(&[&a])), Ok(next));
+}
+
+#[test]
+fn a_device_revocation_leaves_only_below_the_new_minimum() {
+    // Device 7 is revoked from 5,000 ms; dropping it un-revokes it unless the minimum now
+    // covers it.
+    let a = secret(1);
+    let current = store(1, &[&a]);
+    let mut next = store(2, &[&a]);
+    next.revoked_devices = vec![];
+    for min in [1, 7] {
+        next.min_device_serial = min;
+        assert_eq!(
+            current.accept_successor(&next.sign(&[&a])),
+            Err(Refusal::Malformed),
+            "minimum {min}"
+        );
+    }
+    next.min_device_serial = 8;
+    assert_eq!(
+        current.accept_successor(&next.sign(&[&a])),
+        Ok(next.clone())
+    );
+    // Below the minimum the certificate is refused from 0, so a later from_ms kept there
+    // revokes no less.
+    next.revoked_devices = vec![DeviceRevocation {
+        serial: 7,
+        from_ms: 6_000,
+    }];
+    assert_eq!(current.accept_successor(&next.sign(&[&a])), Ok(next));
 }
