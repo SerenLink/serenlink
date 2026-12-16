@@ -18,6 +18,7 @@
 # - The PR leaves cargo, lint and toolchain config alone (.cargo, directory or symlink;
 #   clippy.toml, rustfmt.toml, rust-toolchain), at any depth.
 # - The PR leaves uv config alone (uv.toml, pyproject.toml), at any depth.
+# - The PR leaves virtual environments alone (.venv, pyvenv.cfg), at any depth.
 # - The PR adds or changes no symlink (whatever its target).
 set -uo pipefail
 
@@ -62,6 +63,15 @@ git diff --quiet "$base" "$head" -- ':(glob)**/.cargo' ':(glob)**/.cargo/**' \
 # should change nothing; a PR that changes them still does not attest itself.
 git diff --quiet "$base" "$head" -- ':(glob)**/uv.toml' ':(glob)**/pyproject.toml' 2>/dev/null \
   || no "the PR changes uv config"
+
+# uv run uses a virtual environment it finds in the directory it runs in or above: a .venv, or the
+# directory itself if it holds a pyvenv.cfg. ci-checks.sh runs it with --isolated, so its
+# site-packages (a .pth there runs code at start-up) are not on the verifier's path, but uv still
+# runs its interpreter to see which Python it is. `**/.venv` is a file or symlink in .venv's
+# place, `**/.venv/**` what is in the directory.
+git diff --quiet "$base" "$head" -- ':(glob)**/.venv' ':(glob)**/.venv/**' \
+  ':(glob)**/pyvenv.cfg' 2>/dev/null \
+  || no "the PR changes a virtual environment"
 
 # scripts/local-ci.sh exports HEAD with its symlinks as they are, so a link (to an absolute path,
 # or up out of the tree) can make the local run check files CI never sees. Any entry the PR leaves
