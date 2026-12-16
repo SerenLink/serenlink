@@ -172,37 +172,52 @@ fn varint(buf: &[u8], pos: &mut usize) -> Result<u64, Refusal> {
     get_varint(buf, pos).map_err(|_| Refusal::Malformed)
 }
 
-/// Map `mono` to UTC by the latest valid anchor of `boot` at or before it, else the earliest.
-/// A time that would fall outside `u64` has no UTC time: the sample counts as unanchored.
-fn to_utc(anchors: &[(u32, u64, u64)], boot: u32, mono: u64) -> Option<u64> {
-    let of_boot = anchors.iter().filter(|(b, _, _)| *b == boot);
-    let anchor = of_boot
-        .clone()
-        .filter(|(_, m, _)| *m <= mono)
-        .max_by_key(|(_, m, _)| *m)
-        .or_else(|| of_boot.min_by_key(|(_, m, _)| *m))?;
-    let (_, anchor_mono, anchor_utc) = *anchor;
-    if mono >= anchor_mono {
-        anchor_utc.checked_add(mono - anchor_mono)
-    } else {
-        anchor_utc.checked_sub(anchor_mono - mono)
+/// A frame's valid anchors as (boot, mono, UTC), sorted by boot then mono. The sort is
+/// stable, so anchors equal on both keep their order in the frame.
+struct Anchors(Vec<(u32, u64, u64)>);
+
+impl Anchors {
+    fn of(decoded: &[Block]) -> Self {
+        let mut anchors: Vec<(u32, u64, u64)> = decoded
+            .iter()
+            .flat_map(|b| {
+                b.anchors
+                    .iter()
+                    .filter(|a| a.valid)
+                    .map(move |a| (b.boot_id, a.mono_ms, a.utc_ms))
+            })
+            .collect();
+        anchors.sort_by_key(|(b, m, _)| (*b, *m));
+        Self(anchors)
+    }
+
+    /// Map `mono` to UTC by the latest valid anchor of `boot` at or before it, else the
+    /// earliest; of anchors tied on mono, the last in the frame, else the first. A time that
+    /// would fall outside `u64` has no UTC time: the sample counts as unanchored. One binary
+    /// search: the anchor at or before is the last one up to (boot, mono), the earliest the
+    /// first one after it.
+    fn to_utc(&self, boot: u32, mono: u64) -> Option<u64> {
+        let after = self.0.partition_point(|(b, m, _)| (*b, *m) <= (boot, mono));
+        let at_or_before = after.checked_sub(1).and_then(|i| self.0.get(i));
+        let &(_, anchor_mono, anchor_utc) = at_or_before
+            .filter(|(b, _, _)| *b == boot)
+            .or_else(|| self.0.get(after).filter(|(b, _, _)| *b == boot))?;
+        if mono >= anchor_mono {
+            anchor_utc.checked_add(mono - anchor_mono)
+        } else {
+            anchor_utc.checked_sub(anchor_mono - mono)
+        }
     }
 }
 
+/// O((anchors + samples) · log anchors): the anchors are sorted once, then each sample takes
+/// one binary search.
 fn summarise(decoded: &[Block]) -> Summary {
-    let anchors: Vec<(u32, u64, u64)> = decoded
-        .iter()
-        .flat_map(|b| {
-            b.anchors
-                .iter()
-                .filter(|a| a.valid)
-                .map(move |a| (b.boot_id, a.mono_ms, a.utc_ms))
-        })
-        .collect();
+    let anchors = Anchors::of(decoded);
     let mut summary = Summary::default();
     for b in decoded {
         for (mono, _) in b.columns.iter().flat_map(|c| c.samples.iter()) {
-            match to_utc(&anchors, b.boot_id, *mono) {
+            match anchors.to_utc(b.boot_id, *mono) {
                 Some(utc) => {
                     let (lo, hi) = summary.data_utc_ms.unwrap_or((utc, utc));
                     summary.data_utc_ms = Some((lo.min(utc), hi.max(utc)));
