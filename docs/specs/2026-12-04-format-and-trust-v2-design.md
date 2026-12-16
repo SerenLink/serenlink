@@ -275,9 +275,12 @@ width, zero-padded to a whole byte. The width must be the smallest that holds th
 width is refused.
 
 A **column** holds samples of one signal (its `local_id`) of one value type, written at one scale
-or raw. Two adjacent columns with the same `local_id`, value type and scale, as written, are
-refused: the encoder always merges them into one column, so samples written alike have one encoding.
-Adjacent columns of one signal that differ in value type or scale stay apart.
+or raw. A column with the same value type and scale, as written, as its signal's previous column
+(the last column before it with that `local_id`, adjacent or not) is refused: the encoder always
+merges it into that column, so samples of one signal written alike, with no column of that signal
+between them written otherwise, have one encoding. A column of a signal that differs in value type
+or scale from that signal's previous column stays apart, even when an earlier column of the signal
+is written like it: scale −2, raw, scale −2 is three columns.
 
 The codec study (`8-codec-study.md`) measured decimal scaling at −12 % on P1; delta-of-delta was
 not worth it and is not used.
@@ -525,8 +528,7 @@ its current trust and artifacts:
   receipts and time);
 - a protected header or payload not in deterministic encoding, or a varint not in its shortest form,
   or a bit-packed run not at its smallest width, or a trust store not in its one encoding
-  (section 1.5), or two adjacent columns of one signal written
-  alike;
+  (section 1.5), or a block column written like its signal's previous column (section 3.1);
 - a trust store chain that does not start at the pinned root.
 
 **Receipts.** Inclusion proof that does not reach the signed root, leaf index not below tree
