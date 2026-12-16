@@ -961,6 +961,8 @@ git commit -m "sl-proto: hybrid release keys, Ed25519 + SLH-DSA-SHA2-128s"
 
 > **Amended 2026-12-15 (#71).** coset parses with ciborium's default limit of 256 levels, then decodes each protected header on its own, and a counter signature's (label 7) in turn, one fresh decode per level: a chain of counter signatures nested in one another's header bytes overflows the stack. Every object is parsed with `from_tagged` instead of `from_tagged_slice`: it reads the object with `cbor::read` (bound `MAX_DEPTH`, the tag counted as one), then each protected header in it the same way, refuses a counter signature in any header as `Malformed` (no object of this format carries one, spec 1.2), and only then hands the value to coset. `canonical_protected` reads with `cbor::read` too, before its key-order check (`cbor::deterministic`, crate-internal from Task 2). The code below includes it; the tests are `a_cose_object_nested_beyond_the_bound_is_malformed`, `a_protected_header_nested_beyond_the_bound_is_malformed`, `a_counter_signature_is_refused_before_coset_recurses_into_it` and `a_counter_signature_in_a_signer_header_is_refused` in `v2_signed.rs` in the repository, with their helpers in `tests/common/mod.rs`.
 
+> **Amended 2026-12-16 (#90).** A COSE_Sign has one or more signers (spec 1.1; RFC 9052 §4.1 makes `signatures` `[+ COSE_Signature]`), but coset decodes an empty `signatures` array, and `parse_multi` did not check: `payload_unverified` returned the payload of an object no one signed, and `open_multi` refused it only on the threshold. `parse_multi` now refuses an empty array as `Malformed`, beside its other checks of the object's shape (a non-empty unprotected header, a detached payload), so every caller refuses it the same way: `payload_unverified`, `open_multi` at any threshold, and through them `TrustStore::{open_baseline, open_pinned, accept_successor}`, `Manifest::open` and `IdentityCert::open`. The Python verifier (Task 15) already refuses it. The code below includes it; the tests are `a_cose_sign_with_no_signatures_is_malformed` and `every_cose_sign_object_with_no_signatures_is_malformed` in `v2_signed.rs` in the repository.
+
 - [ ] **Step 1: Write the failing test**
 
 Create `crates/sl-proto/tests/v2_signed.rs`:
@@ -1446,7 +1448,9 @@ fn parse_multi(bytes: &[u8], kind: Kind, cap: usize) -> Result<CoseSign, Refusal
         prev = Some(place);
     }
     check_body(&s.protected.header, kind, &[], &[])?;
-    if !s.unprotected.is_empty() || s.payload.is_none() {
+    // One or more signers (spec 1.1, RFC 9052 §4.1): coset decodes an empty array without
+    // complaint, and `payload_unverified` must not hand out what no one signed.
+    if !s.unprotected.is_empty() || s.payload.is_none() || s.signatures.is_empty() {
         return Err(Refusal::Malformed);
     }
     Ok(s)
