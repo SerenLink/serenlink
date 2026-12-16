@@ -66,6 +66,31 @@ class VerifyLocalCi(unittest.TestCase):
             base = self.commit({'c.txt': '3'})
         return base, head, self.merge(base, head)
 
+    def stage(self, path, text=None, link=None):
+        """Stage `path` as a file holding `text`, or as a symlink to `link`, in place of whatever
+        is there."""
+        p = self.repo / path
+        p.parent.mkdir(parents=True, exist_ok=True)
+        if p.is_symlink() or p.exists():
+            p.unlink()
+        if link is None:
+            p.write_text(text)
+        else:
+            p.symlink_to(link)
+        self.git('add', path)
+
+    def pr_by(self, change, prepare=None):
+        """A PR signed by the CI key whose last commit is what `change()` stages, on a base that
+        also holds what `prepare()` staged."""
+        if prepare:
+            prepare()
+        base = self.commit({'a.txt': '1', SIGNERS: self.signers_line(self.ci_key)})
+        self.git('checkout', '-q', '-b', 'pr')
+        change()
+        head = self.commit({}, key=self.ci_key)
+        self.git('checkout', '-q', 'main')
+        return base, head, self.merge(base, head)
+
     def verify(self, base, head, merge, why=''):
         """The check's verdict; for `false`, `why` must be in the reason it gives."""
         r = subprocess.run([str(VERIFY), base, head, merge], cwd=self.repo, env=self.env,
@@ -144,6 +169,41 @@ class VerifyLocalCi(unittest.TestCase):
                 files = {'b.txt': '2', path: 'x'}
                 self.assertEqual(self.verify(*self.pr(self.ci_key, head_files=files)),
                                  'attested=true')
+
+    def test_pr_that_adds_or_changes_a_symlink(self):
+        # scripts/local-ci.sh exports HEAD with its symlinks as they are, so a link can make the
+        # local run check files CI never sees. Any added or changed link counts, whatever its target.
+        link = lambda target: lambda: self.stage('l', link=target)
+        cases = {
+            'in-tree target': (link('a.txt'), None),
+            'nested, in-tree target': (lambda: self.stage('crates/x/src', link='../../a.txt'), None),
+            'target outside the tree': (link('../../outside'), None),
+            'absolute target': (lambda: self.stage('l', link=str(self.tmp / 'outside')), None),
+            'retargeted': (link('b.txt'), lambda: (link('a.txt')(), self.stage('b.txt', '2'))),
+            'renamed': (lambda: self.git('mv', 'l', 'm'), link('a.txt')),
+            'file replaced by a symlink': (link('a.txt'), lambda: self.stage('l', 'x')),
+        }
+        for name, (change, prepare) in cases.items():
+            with self.subTest(name):
+                self.setUp()
+                pr = self.pr_by(change, prepare)
+                self.assertEqual(self.verify(*pr, why='symlink'), 'attested=false')
+
+    def test_pr_that_leaves_symlinks_alone_or_removes_one(self):
+        # Removing a link, or replacing one with a regular file, brings in nothing from outside the
+        # tree; a link already on the base was checked there. A submodule is not a symlink.
+        cases = {
+            'other file': lambda: self.stage('b.txt', '2'),
+            'removed': lambda: self.git('rm', '-q', 'l'),
+            'symlink replaced by a file': lambda: self.stage('l', 'x'),
+            'submodule': lambda: self.git('update-index', '--add', '--cacheinfo',
+                                          f'160000,{"1" * 40},sub'),
+        }
+        for name, change in cases.items():
+            with self.subTest(name):
+                self.setUp()
+                pr = self.pr_by(change, prepare=lambda: self.stage('l', link='a.txt'))
+                self.assertEqual(self.verify(*pr), 'attested=true')
 
     def test_unknown_revisions(self):
         base, head, merge = self.pr(self.ci_key)

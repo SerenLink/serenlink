@@ -17,6 +17,7 @@
 #   they would vouch for themselves).
 # - The PR leaves cargo, lint and toolchain config alone (.cargo, directory or symlink;
 #   clippy.toml, rustfmt.toml, rust-toolchain), at any depth.
+# - The PR adds or changes no symlink (whatever its target).
 set -uo pipefail
 
 no() { echo "local CI: $1; running the full checks" >&2; echo attested=false; exit 0; }
@@ -54,6 +55,16 @@ git diff --quiet "$base" "$head" -- ':(glob)**/.cargo' ':(glob)**/.cargo/**' \
   ':(glob)**/clippy.toml' ':(glob)**/.clippy.toml' ':(glob)**/rustfmt.toml' \
   ':(glob)**/.rustfmt.toml' ':(glob)**/rust-toolchain' ':(glob)**/rust-toolchain.toml' 2>/dev/null \
   || no "the PR changes cargo, lint or toolchain config"
+
+# scripts/local-ci.sh exports HEAD with its symlinks as they are, so a link (to an absolute path,
+# or up out of the tree) can make the local run check files CI never sees. Any entry the PR leaves
+# as a symlink (mode 120000) counts, whatever its target: added, retargeted, renamed or replacing a
+# file. Removing a link, or replacing one with a file, brings nothing in; submodules are 160000.
+# --no-renames so a rename shows as the add it is, whatever diff.renames says.
+raw=$(git diff --raw --no-renames "$base" "$head" 2>/dev/null) \
+  || no "git could not diff the PR"
+link=$(printf '%s\n' "$raw" | awk -F '\t' '$1 ~ /^:[0-7]+ 120000 / { print $2; exit }')
+[ -z "$link" ] || no "the PR adds or changes a symlink ($link)"
 
 echo "local CI: $(git rev-parse --short "$head") passed the checks locally; skipping them here" >&2
 echo attested=true
