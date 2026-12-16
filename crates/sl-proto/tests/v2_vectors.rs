@@ -2,7 +2,8 @@
 //! intended format change; the diff is then part of the review.
 mod common;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use common::{signed_frame, world};
 use sha2::{Digest, Sha256};
@@ -22,8 +23,33 @@ use sl_proto::value::{Value, ValueType};
 
 const T0: u64 = 1_796_000_000_000;
 
-fn dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("vectors")
+/// Whether a run rewrites the vectors: `SL_REGEN_VECTORS=1` only, so `0` does not.
+fn regen_from(var: Option<&str>) -> bool {
+    var == Some("1")
+}
+
+/// The vectors' directory. In regen mode its first caller in a process rewrites every vector,
+/// and the others wait for it: the tests run in parallel, and none may read a set half
+/// written. Under nextest each test is its own process and rewrites the set (with the same
+/// bytes), so each file is written aside and renamed into place, whole.
+fn dir() -> &'static Path {
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("vectors");
+        if regen_from(std::env::var("SL_REGEN_VECTORS").ok().as_deref()) {
+            std::fs::create_dir_all(&dir).unwrap();
+            for (name, bytes) in vectors() {
+                let aside = dir.join(format!(".{name}.{}", std::process::id()));
+                let written = std::fs::write(&aside, bytes)
+                    .and_then(|()| std::fs::rename(&aside, dir.join(name)));
+                if let Err(e) = written {
+                    let _ = std::fs::remove_file(&aside);
+                    panic!("{name}: {e}");
+                }
+            }
+        }
+        dir
+    })
 }
 
 fn payload_multi(cose: &[u8]) -> Vec<u8> {
@@ -224,15 +250,8 @@ fn vectors() -> Vec<(&'static str, Vec<u8>)> {
 
 #[test]
 fn committed_vectors_match() {
-    let regen = std::env::var_os("SL_REGEN_VECTORS").is_some();
     for (name, bytes) in vectors() {
-        let path = dir().join(name);
-        if regen {
-            std::fs::create_dir_all(dir()).unwrap();
-            std::fs::write(&path, &bytes).unwrap();
-            continue;
-        }
-        let committed = std::fs::read(&path)
+        let committed = std::fs::read(dir().join(name))
             .unwrap_or_else(|e| panic!("{name}: {e}; run with SL_REGEN_VECTORS=1"));
         assert!(
             committed == bytes,
@@ -267,4 +286,12 @@ fn the_evidence_vector_verifies_from_the_files_and_the_pin_alone() {
     assert_eq!(v.registered_ms, T0 + 1_000);
     assert_eq!(v.leaf_index, 2);
     assert_eq!(v.anchor.unwrap().checkpoint.tree_size, 4);
+}
+
+#[test]
+fn only_one_turns_regeneration_on() {
+    assert!(regen_from(Some("1")));
+    for off in [None, Some("0"), Some(""), Some("true")] {
+        assert!(!regen_from(off), "{off:?}");
+    }
 }
