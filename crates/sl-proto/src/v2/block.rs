@@ -108,7 +108,8 @@ pub struct Column {
     /// How the column is written, not the signal's resolution, which its define holds. A
     /// column asked to be scaled is written raw when a value is not finite or does not fit;
     /// it then decodes with `scale: None`, its values exact. A column written with the local
-    /// id, value type and scale of the column before it is written as part of that column.
+    /// id, value type and scale of the column before it is merged into that column by
+    /// `encode`.
     pub scale: Option<i8>,
     pub samples: Vec<(u64, Value)>,
 }
