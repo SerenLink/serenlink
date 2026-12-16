@@ -123,6 +123,13 @@ a rule that changes what a device must do (a threshold, `fresh_until`, a hardwar
 floor) can never be silently skipped by old firmware (the fix for A1), while an informational
 field can be added freely.
 
+**Ignored values.** A value under a key from 1000 may be any CBOR item that is well-formed and
+valid (RFC 8949 §5.3, `SEC/D54_RFC-8949-CBOR.md §21`), in deterministic encoding like the rest
+of the payload. A bignum (tag 2 or 3) holds a byte string (RFC 8949 §3.4.3,
+`SEC/D54_RFC-8949-CBOR.md §15`): a verifier refuses a tag 2 or 3 over anything else as malformed.
+A bignum's size is not limited beyond the payload's own cap: a negative bignum of 16 bytes is
+accepted whatever its magnitude, 2^127 and more included.
+
 **Nesting.** A payload nests at most 16 levels deep. Its depth is the largest number of arrays,
 maps and tags held one inside another, on any path down from the payload's own map, which counts,
 through map keys as well as values: `{1000: [[0]]}` is 3 deep. A bignum (tag 2 or 3 over a byte
