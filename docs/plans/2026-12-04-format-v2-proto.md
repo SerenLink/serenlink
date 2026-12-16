@@ -4323,6 +4323,8 @@ git commit -m "sl-proto: device-signed frames and the third-party verification c
 
 The algorithms are RFC 9162 §2.1 (`SEC/D63_RFC-9162-Certificate-Transparency-2.md` 2.1.1–2.1.4.2); the verification loops below follow its numbered steps exactly.
 
+> **Amended 2026-12-16 (#55, owner's decision of 2026-12-15, from the review of #13).** Two edge cases no real log reaches. `MAX_PROOF_HASHES` (64) bounds inclusion proofs, and its doc comment now says so; a consistency proof may hold one hash more, 65, as RFC 9162 2.1.4.2 allows (old size 2^63 + 1 to new size 2^64 − 1 needs 65), under a private `MAX_CONSISTENCY_HASHES`. With `old_size` 0, `verify_consistency` refuses an `old_root` other than `empty_root()`, equal sizes included (`0 → 0` needs both roots to be `empty_root()`); before, any old root passed with an empty proof. The interfaces are unchanged; the anchor's consistency path stays bounded at 64 hashes by the CDDL (`hashes` in `receipt.rs`). The code below does not include it; `merkle.rs` in the repository is the reference, and the tests are `a_consistency_proof_may_hold_one_hash_more_than_an_inclusion_proof` (a 65-hash proof for 2^63 + 1 → 2^64 − 1, its roots built from the tree's shape), `an_inclusion_proof_holds_at_most_64_hashes` and `the_empty_tree_has_one_root` in `v2_merkle.rs`. Task 15's verifier follows (its amendment of the same date).
+
 - [ ] **Step 1: Write the failing test**
 
 Create `crates/sl-proto/tests/v2_merkle.rs`:
@@ -6351,6 +6353,8 @@ It is written from the spec, not from the Rust: COSE Sig_structure (RFC 9052 §4
 > **Amended 2026-12-16 (#73).** The verifier holds trust stores to Task 5's #73 rules: `parse_store` refuses an explicit `valid_from` of 0, a window on a key without the `log` role, and revocation lists not strictly ascending by serial; `check_successor`, which `pinned_store` runs on each successor in DIR, refuses one that is not newer or revokes less (a falling `min_identity_serial`, a revoked identity serial dropped at or above the new minimum, a device revocation dropped or moved later). The tests are in `Store` and `Successor` in `tools/test_verify_evidence.py`; `Successor` calls `check_successor` on parsed stores, since a signed successor would need the release key's secret.
 
 > **Amended 2026-12-16 (#100, owner's decision).** Spec 1.2 now says a value under an ignored key is any well-formed and valid CBOR: a bignum holds a byte string, and its size is not limited. The verifier already read bignums so (cbor2 refuses a tag 2 or 3 over anything else, and reads any size), and Task 2's decoder now follows it; the verifier is unchanged. The tests are in `Bignums` in `tools/test_verify_evidence.py`.
+
+> **Amended 2026-12-16 (#55).** `consistent` follows Task 11's amendment of the same date: a proof of up to `MAX_PATH + 1` (65) hashes, and with first size 0 a first root of SHA-256 of nothing only (before, it refused size 0 outright). The anchor's path stays bounded at `MAX_PATH` by `proof_path`, as the CDDL says, and no evidence reaches size 0, so the command's results are unchanged. The tests are in `Merkle` in `tools/test_verify_evidence.py`, the same cases as `v2_merkle.rs`.
 
 - [ ] **Step 1: Write the verifier**
 
