@@ -253,9 +253,14 @@ def open_sign1(data, kind, public):
     return payload
 
 
+def ascending(serials):
+    return all(a < b for a, b in zip(serials, serials[1:]))
+
+
 def parse_store(signed):
-    """Spec 1.5: up to six keys, a log key holds no other role, no two keys share a half,
-    each threshold between 1 and the number of keys holding its role."""
+    """Spec 1.5: up to six keys, a log key holds no other role and only a log key carries a
+    window, no two keys share a half, each threshold between 1 and the number of keys holding
+    its role. One encoding: no explicit valid_from of 0, revocation lists strictly ascending."""
     need(len(signed) <= MAX_TRUST_STORE, "trust store over 32 KiB")
     s = payload_map(untag(signed, 98)[2], "trust store", (1, 2, 3, 4, 5, 6, 7, 9), (8,))
     uint(s[1], "version")
@@ -265,6 +270,7 @@ def parse_store(signed):
         fields(k, "release key", (1, 2, 3), (4, 5))
         roles = uint(k[3], "roles")
         need(1 <= roles <= 31 or roles == ROLE_LOG, "roles: a log key holds no other role")
+        need(roles == ROLE_LOG or (4 not in k and 5 not in k), "only a log key carries a validity window")
         key = {
             "ed": bstr(k[1], "Ed25519 key", 32),
             "slh": bstr(k[2], "SLH-DSA key", 32),
@@ -272,6 +278,7 @@ def parse_store(signed):
             "from": uint(k.get(4, 0), "valid from"),
             "until": None if 5 not in k else uint(k[5], "valid until"),
         }
+        need(4 not in k or key["from"] != 0, "an explicit valid_from of 0 is not the store's one encoding")
         need(key["until"] is None or key["until"] >= key["from"], "key window ends before it starts")
         need(all(o["ed"] != key["ed"] and o["slh"] != key["slh"] for o in keys), "two keys share a half")
         keys.append(key)
@@ -282,6 +289,7 @@ def parse_store(signed):
     uint(s[5], "min_identity_serial")
     for serial in array(s[6], "revoked identities", 0, 64):
         uint(serial, "revoked identity serial")
+    need(ascending(s[6]), "revoked identities not strictly ascending")
     uint(s[7], "min_full_version", U32)
     if 8 in s:
         need(1 <= len(bstr(s[8], "appliance TLS root")) <= 2048, "appliance TLS root size")
@@ -289,7 +297,21 @@ def parse_store(signed):
         serial, from_ms = array(revoked, "device revocation", 2, 2)
         uint(serial, "revoked device serial")
         uint(from_ms, "revoked from")
+    need(ascending([serial for serial, _ in s[9]]), "revoked devices not strictly ascending by serial")
     return s, keys
+
+
+def check_successor(store, new):
+    """Spec 1.5: a successor is newer, and revocation only grows: min_identity_serial never
+    falls, a serial leaves the revoked list only below the new minimum, and a device revocation
+    is never dropped nor its from_ms moved later. Both stores have been through parse_store."""
+    need(new[1] > store[1], "successor store is not newer")
+    need(new[5] >= store[5], "successor store: min_identity_serial falls")
+    need(all(serial < new[5] or serial in new[6] for serial in store[6]),
+         "successor store drops a revoked identity serial")
+    devices = {serial: from_ms for serial, from_ms in new[9]}
+    need(all(serial in devices and devices[serial] <= from_ms for serial, from_ms in store[9]),
+         "successor store drops or delays a device revocation")
 
 
 def open_store(signed, keys, threshold):
@@ -308,7 +330,7 @@ def pinned_store(d, pin):
         new_store, new_keys = parse_store(nxt)
         open_sign(nxt, "trust-store", keys, ROLE_TRUST, store[4][1])  # the old threshold
         open_sign(nxt, "trust-store", new_keys, ROLE_TRUST, new_store[4][1])  # and its own
-        need(new_store[1] > store[1], "successor store is not newer")
+        check_successor(store, new_store)
         store, keys = new_store, new_keys
         n += 1
     return store, keys
