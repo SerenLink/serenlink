@@ -252,7 +252,7 @@ width is refused.
 
 A **column** holds samples of one signal (its `local_id`) of one value type, written at one scale
 or raw. Two adjacent columns with the same `local_id`, value type and scale, as written, are
-refused: the encoder always merges them into one column, so the samples have one encoding.
+refused: the encoder always merges them into one column, so samples written alike have one encoding.
 Adjacent columns of one signal that differ in value type or scale stay apart.
 
 The codec study (`8-codec-study.md`) measured decimal scaling at −12 % on P1; delta-of-delta was
@@ -489,7 +489,8 @@ its current trust and artifacts:
 - non-empty unprotected header, the body's or a signer's (except an evidence statement's
   receipts and time);
 - a protected header or payload not in deterministic encoding, or a varint not in its shortest form,
-  or a bit-packed run not at its smallest width;
+  or a bit-packed run not at its smallest width, or two adjacent columns of one signal written
+  alike;
 - a trust store chain that does not start at the pinned root.
 
 **Receipts.** Inclusion proof that does not reach the signed root, leaf index not below tree
