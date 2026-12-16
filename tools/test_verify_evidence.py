@@ -471,10 +471,6 @@ class Nesting(unittest.TestCase):
         self.assertIn("nested more than 16 levels", str(e.exception))
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class Bignums(unittest.TestCase):
     """Spec 1.2: a value under an ignored key is any well-formed and valid CBOR. A bignum holds
     a byte string, without leading zeros (spec 1.1), and its size is not limited."""
@@ -500,3 +496,7 @@ class Bignums(unittest.TestCase):
                     zero = bytes([0xc0 | tag, 0x40 | size]) + bytes(size)
                     raises(self, "not deterministic", ve.payload_map, nested(1, leaf=zero), "x", ())
             ve.payload_map(nested(1, leaf=bignum(tag, 17)), "x", ())
+
+
+if __name__ == "__main__":
+    unittest.main()
