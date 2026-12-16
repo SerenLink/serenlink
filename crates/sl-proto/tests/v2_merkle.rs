@@ -1,5 +1,6 @@
 use sl_proto::v2::merkle::{
-    MemTree, empty_root, leaf_hash, node_hash, verify_consistency, verify_inclusion,
+    Hash, MAX_PROOF_HASHES, MemTree, empty_root, leaf_hash, node_hash, root_from_inclusion,
+    verify_consistency, verify_inclusion,
 };
 
 fn tree(n: u64) -> MemTree {
@@ -206,4 +207,53 @@ fn proofs_at_the_largest_sizes_are_refused_without_panic() {
     }
     assert!(!verify_inclusion(&leaf, 0, 2, &[[0; 32]; 65], &leaf));
     assert!(!verify_consistency(1, &leaf, 2, &leaf, &[[0; 32]; 65]));
+}
+
+/// RFC 9162 2.1.4.1's SUBPROOF(2^63 + 1, D[2^64 - 1], true), worked out from the tree's shape:
+/// the leaf at 2^63, its right siblings of 1, 2, ..., 2^61 leaves, the 2^62 - 1 leaves after
+/// them, then the first 2^63 leaves. Returns the proof and the old and new roots it joins.
+fn longest_consistency_proof() -> (Vec<Hash>, Hash, Hash) {
+    let proof: Vec<Hash> = (0..65u8).map(|i| [i; 32]).collect();
+    let first_half = proof[64];
+    let old_root = node_hash(&first_half, &proof[0]);
+    let quarter = proof[1..=62]
+        .iter()
+        .fold(proof[0], |acc, sibling| node_hash(&acc, sibling));
+    let new_root = node_hash(&first_half, &node_hash(&quarter, &proof[63]));
+    (proof, old_root, new_root)
+}
+
+#[test]
+fn a_consistency_proof_may_hold_one_hash_more_than_an_inclusion_proof() {
+    let (proof, old_root, new_root) = longest_consistency_proof();
+    assert_eq!(proof.len(), MAX_PROOF_HASHES + 1);
+    let (old, new) = ((1u64 << 63) + 1, u64::MAX);
+    assert!(verify_consistency(old, &old_root, new, &new_root, &proof));
+    let mut longer = proof.clone();
+    longer.push([7; 32]);
+    assert!(!verify_consistency(old, &old_root, new, &new_root, &longer));
+}
+
+#[test]
+fn an_inclusion_proof_holds_at_most_64_hashes() {
+    let leaf = leaf_hash(b"x");
+    let path = [[3u8; 32]; MAX_PROOF_HASHES];
+    let root = root_from_inclusion(&leaf, 0, u64::MAX, &path).unwrap();
+    assert!(verify_inclusion(&leaf, 0, u64::MAX, &path, &root));
+    let mut longer = path.to_vec();
+    longer.push([3; 32]);
+    assert!(root_from_inclusion(&leaf, 0, u64::MAX, &longer).is_none());
+    assert!(!verify_inclusion(&leaf, 0, u64::MAX, &longer, &root));
+}
+
+#[test]
+fn the_empty_tree_has_one_root() {
+    let t = tree(5);
+    let root = t.root();
+    assert!(verify_consistency(0, &empty_root(), 5, &root, &[]));
+    assert!(!verify_consistency(0, &[0; 32], 5, &root, &[]));
+    assert!(!verify_consistency(0, &root, 5, &root, &[]));
+    assert!(!verify_consistency(0, &empty_root(), 5, &root, &[root]));
+    assert!(verify_consistency(0, &empty_root(), 0, &empty_root(), &[]));
+    assert!(!verify_consistency(0, &[0; 32], 0, &[0; 32], &[]));
 }
