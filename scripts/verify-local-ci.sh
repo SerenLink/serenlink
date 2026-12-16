@@ -17,6 +17,7 @@
 #   they would vouch for themselves).
 # - The PR leaves cargo, lint and toolchain config alone (.cargo, directory or symlink;
 #   clippy.toml, rustfmt.toml, rust-toolchain), at any depth.
+# - The PR leaves uv config alone (uv.toml, pyproject.toml), at any depth.
 # - The PR adds or changes no symlink (whatever its target).
 set -uo pipefail
 
@@ -55,6 +56,12 @@ git diff --quiet "$base" "$head" -- ':(glob)**/.cargo' ':(glob)**/.cargo/**' \
   ':(glob)**/clippy.toml' ':(glob)**/.clippy.toml' ':(glob)**/rustfmt.toml' \
   ':(glob)**/.rustfmt.toml' ':(glob)**/rust-toolchain' ':(glob)**/rust-toolchain.toml' 2>/dev/null \
   || no "the PR changes cargo, lint or toolchain config"
+
+# uv reads uv.toml, and [tool.uv] in pyproject.toml (index-url, override-dependencies, ...), from
+# the directory it runs in and every one above. ci-checks.sh runs it with --no-config, so they
+# should change nothing; a PR that changes them still does not attest itself.
+git diff --quiet "$base" "$head" -- ':(glob)**/uv.toml' ':(glob)**/pyproject.toml' 2>/dev/null \
+  || no "the PR changes uv config"
 
 # scripts/local-ci.sh exports HEAD with its symlinks as they are, so a link (to an absolute path,
 # or up out of the tree) can make the local run check files CI never sees. Any entry the PR leaves
