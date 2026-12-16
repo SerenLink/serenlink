@@ -1575,6 +1575,8 @@ git commit -m "sl-proto: COSE envelope with crit, format and hybrid thresholds"
 
 > **Amended 2026-12-17 (#111, owner's decision).** `TrustStore::sign` returns `Result<Vec<u8>, Refusal>`, `seal_multi`'s result (Task 4's #111 amendment): an empty signer list is `Malformed`. The code below returns `Vec<u8>`, and its tests take the bytes without unwrapping; `trust.rs` in the repository is the reference, and `v2_trust.rs` unwraps them.
 
+> **Amended 2026-12-16 (#109, owner's decision).** Device revocations compact as identity revocations do, so the 256 entries of `revoked_devices` bound one store, not a fleet's lifetime (owner's decision of 2026-12-16, from the review of #106; spec 1.5 and 7 now state it). `TrustStore` gains `min_device_serial: u64`, payload key 10. It is optional: 0 is written by leaving the key out and an explicit 0 is `NonCanonical`, so the committed trust-store vector, which has none, is unchanged. `device_ok` refuses a serial below it whatever the registration time. `accept_successor` refuses, as `Malformed`, a successor whose `min_device_serial` is below the current store's, or that drops a device revocation, or moves its `from_ms` later, whose serial is not below the successor's `min_device_serial`; a revocation below it may leave or change, since that certificate is refused from 0 anyway. Every `TrustStore` literal in this plan's tests (Tasks 5, 6, 7, 10 and 12) gains `min_device_serial: 0`. The code below does not include it; `trust.rs` and `v2_trust.rs` in the repository are the reference, and the tests are `a_device_certificate_below_min_device_serial_is_refused`, `an_explicit_min_device_serial_of_zero_is_non_canonical`, `min_device_serial_never_falls`, `a_device_revocation_leaves_only_below_the_new_minimum` and the property test `every_accepted_store_payload_is_its_stores_encoding`, which now writes key 10 too.
+
 - [ ] **Step 1: Write the failing test**
 
 Create `crates/sl-proto/tests/v2_trust.rs`:
@@ -5534,6 +5536,8 @@ git commit -m "sl-proto: log checkpoints, COSE receipts and evidence verificatio
 
 > **Amended 2026-12-17 (#111, owner's decision).** `TrustStore::sign` and `Manifest::sign` return a `Result` (Task 4's #111 amendment); the code below takes their bytes without unwrapping, and `v2_vectors.rs` in the repository unwraps them. The vectors' bytes are unchanged.
 
+> **Amended 2026-12-16 (#109, owner's decision).** The `trust-store` rule gains `? 10 => uint .ge 1`, `min_device_serial` (Task 5's #109 amendment): optional, since 0 is written by leaving it out, so the committed vectors are unchanged. The schema below does not include it; `serenlink-v2.cddl` in the repository is the reference.
+
 - [ ] **Step 1: Write the schema**
 
 Create `crates/sl-proto/cddl/serenlink-v2.cddl`:
@@ -6371,6 +6375,8 @@ It is written from the spec, not from the Rust: COSE Sig_structure (RFC 9052 §4
 > **Amended 2026-12-16 (#100, owner's decision).** Spec 1.2 now says a value under an ignored key is any well-formed and valid CBOR: a bignum holds a byte string, and its size is not limited. The verifier already read bignums so (cbor2 refuses a tag 2 or 3 over anything else, and reads any size), and Task 2's decoder now follows it; the verifier is unchanged. The tests are in `Bignums` in `tools/test_verify_evidence.py`.
 
 > **Amended 2026-12-16 (#55).** `consistent` follows Task 11's amendment of the same date: a proof of up to `MAX_PATH + 1` (65) hashes, and with first size 0 a first root of SHA-256 of nothing only (before, it refused size 0 outright). The anchor's path stays bounded at `MAX_PATH` by `proof_path`, as the CDDL says, and no evidence reaches size 0, so the command's results are unchanged. The tests are in `Merkle` in `tools/test_verify_evidence.py`, the same cases as `v2_merkle.rs`.
+
+> **Amended 2026-12-16 (#109, owner's decision).** The verifier follows Task 5's #109 rule: `parse_store` takes the optional key 10, `min_device_serial`, and refuses an explicit 0 or a value that is not a `uint`; `check_successor` refuses a successor whose `min_device_serial` falls, or that drops or delays a device revocation not below its own `min_device_serial`; and the new `device_ok(store, serial, registered)`, which `main` now uses, refuses a certificate below the minimum whatever its registration time. The tests are `test_explicit_min_device_serial_zero` and `test_min_device_serial_not_a_uint` in `Store`, `test_min_device_serial_falls` and `test_a_device_revocation_leaves_only_below_the_new_minimum` in `Successor`, and `Device`, in `tools/test_verify_evidence.py`.
 
 - [ ] **Step 1: Write the verifier**
 
