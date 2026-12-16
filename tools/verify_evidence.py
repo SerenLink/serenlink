@@ -260,9 +260,10 @@ def ascending(serials):
 def parse_store(signed):
     """Spec 1.5: up to six keys, a log key holds no other role and only a log key carries a
     window, no two keys share a half, each threshold between 1 and the number of keys holding
-    its role. One encoding: no explicit valid_from of 0, revocation lists strictly ascending."""
+    its role. One encoding: no explicit valid_from or min_device_serial of 0, revocation lists
+    strictly ascending."""
     need(len(signed) <= MAX_TRUST_STORE, "trust store over 32 KiB")
-    s = payload_map(untag(signed, 98)[2], "trust store", (1, 2, 3, 4, 5, 6, 7, 9), (8,))
+    s = payload_map(untag(signed, 98)[2], "trust store", (1, 2, 3, 4, 5, 6, 7, 9), (8, 10))
     uint(s[1], "version")
     uint(s[2], "fresh_until")
     keys = []
@@ -298,20 +299,30 @@ def parse_store(signed):
         uint(serial, "revoked device serial")
         uint(from_ms, "revoked from")
     need(ascending([serial for serial, _ in s[9]]), "revoked devices not strictly ascending by serial")
+    need(10 not in s or uint(s[10], "min_device_serial") != 0, "an explicit min_device_serial of 0 is not the store's one encoding")
     return s, keys
 
 
 def check_successor(store, new):
-    """Spec 1.5: a successor is newer, and revocation only grows: min_identity_serial never
-    falls, a serial leaves the revoked list only below the new minimum, and a device revocation
-    is never dropped nor its from_ms moved later. Both stores have been through parse_store."""
+    """Spec 1.5: a successor is newer, and revocation only grows: neither minimum serial
+    falls, an identity serial leaves the revoked list only below the new min_identity_serial,
+    and a device revocation not below the new min_device_serial is never dropped nor its
+    from_ms moved later. Both stores have been through parse_store."""
     need(new[1] > store[1], "successor store is not newer")
     need(new[5] >= store[5], "successor store: min_identity_serial falls")
     need(all(serial < new[5] or serial in new[6] for serial in store[6]),
          "successor store drops a revoked identity serial")
+    min_device = new.get(10, 0)
+    need(min_device >= store.get(10, 0), "successor store: min_device_serial falls")
     devices = {serial: from_ms for serial, from_ms in new[9]}
-    need(all(serial in devices and devices[serial] <= from_ms for serial, from_ms in store[9]),
+    need(all(serial < min_device or (serial in devices and devices[serial] <= from_ms) for serial, from_ms in store[9]),
          "successor store drops or delays a device revocation")
+
+
+def device_ok(store, serial, registered):
+    """Spec 1.5: a device certificate below min_device_serial never stands; a revoked one
+    stands only for frames registered before its from_ms."""
+    return serial >= store.get(10, 0) and all(registered < from_ms for s, from_ms in store[9] if s == serial)
 
 
 def open_store(signed, keys, threshold):
@@ -537,8 +548,7 @@ def main(d, pin):
     need(frame[1] == device[2], "frame from another device")
     check_chain(frame)
     need(cert_cp == cp and cert_ms <= registered and cert_index < index, "device certificate not logged before the frame")
-    for serial, from_ms in store[9]:
-        need(serial != device[4] or registered < from_ms, "device certificate revoked")
+    need(device_ok(store, device[4], registered), "device certificate revoked")
 
     anchored = "none: times are SerenLink's claim"
     if (d / "anchor.cbor").exists():
