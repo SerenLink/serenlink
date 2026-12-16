@@ -337,6 +337,66 @@ class Store(unittest.TestCase):
         k[4], k[5] = 10, 5
         self.refuses(store([key(1), k]), "window")
 
+    def test_explicit_valid_from_zero(self):
+        # Leaving valid_from out means 0: writing it out is a second encoding (spec 1.5).
+        k = key(2, 32)
+        k[4] = 0
+        self.refuses(store([key(1), k]), "valid_from of 0")
+        k[4] = 1
+        ve.parse_store(store([key(1), k]))
+
+    def test_window_on_a_key_without_the_log_role(self):
+        for window in ({4: 5}, {5: 10}, {4: 5, 5: 10}):
+            with self.subTest(window=window):
+                self.refuses(store([key(1), {**key(2, 2), **window}]), "only a log key")
+
+    def test_revoked_identities_out_of_order_or_repeated(self):
+        for serials in ([9, 7], [7, 7], [3, 9, 7]):
+            with self.subTest(serials=serials):
+                self.refuses(store([key(1)], extra={6: serials}), "revoked identities not strictly ascending")
+        ve.parse_store(store([key(1)], extra={6: [3, 7, 9]}))
+
+    def test_revoked_devices_out_of_order_or_repeated(self):
+        for devices in ([[9, 1], [7, 2]], [[7, 1], [7, 2]], [[7, 1], [7, 1]]):
+            with self.subTest(devices=devices):
+                self.refuses(store([key(1)], extra={9: devices}), "revoked devices not strictly ascending")
+        ve.parse_store(store([key(1)], extra={9: [[7, 2], [9, 1]]}))
+
+
+def parsed(version=2, min_identity=1, identities=(7,), devices=((7, 5000),)):
+    return ve.parse_store(store([key(1)], extra={1: version, 5: min_identity, 6: list(identities), 9: [list(d) for d in devices]}))[0]
+
+
+class Successor(unittest.TestCase):
+    """Spec 1.5: a successor is newer, and revocation only grows."""
+
+    current = parsed(version=1)
+
+    def refuses(self, new, why):
+        raises(self, why, ve.check_successor, self.current, new)
+
+    def test_growth_is_accepted(self):
+        ve.check_successor(self.current, parsed())
+        ve.check_successor(self.current, parsed(min_identity=8, identities=(), devices=((3, 9), (7, 4000))))
+
+    def test_not_newer(self):
+        self.refuses(parsed(version=1), "not newer")
+
+    def test_min_identity_serial_falls(self):
+        current = parsed(version=1, min_identity=5, identities=())
+        raises(self, "min_identity_serial falls", ve.check_successor, current, parsed(min_identity=4, identities=()))
+        ve.check_successor(current, parsed(min_identity=5, identities=()))
+
+    def test_a_revoked_serial_dropped_at_or_above_the_new_minimum(self):
+        for minimum in (1, 7):
+            with self.subTest(minimum=minimum):
+                self.refuses(parsed(min_identity=minimum, identities=()), "drops a revoked identity")
+
+    def test_a_device_revocation_dropped_or_moved_later(self):
+        for devices in ((), ((8, 1),), ((7, 5001),)):
+            with self.subTest(devices=devices):
+                self.refuses(parsed(devices=devices), "drops or delays a device revocation")
+
 
 def nested(levels, open_=b"\x81", leaf=b"\x00"):
     """`{1000: x}`, x being `levels - 1` containers opened by `open_` (a one-element array, a
