@@ -6,10 +6,16 @@
 //! written raw (XOR with the previous value, as v1). Varints must be in their shortest form,
 //! so a block has exactly one encoding. For the same reason two adjacent columns of one signal
 //! are never written with the same value type and scale: the encoder merges them into one, and
-//! the decoder refuses them. A blob holds at most [`MAX_BLOB`] bytes; the encoder and the
-//! decoder both refuse a longer one. Defines carry `scale` and `heartbeat_ms` (spec 3.2);
-//! anchors carry validity and leap flags. Section 5 holds logbook entries (ADR 0015): service,
-//! crew, laid-up periods, incidents and notes, signed and receipted like instrument data.
+//! the decoder refuses them. A blob holds at most [`MAX_BLOB`] bytes. Defines carry `scale`
+//! (only on a float signal, within [`MAX_SCALE`]) and `heartbeat_ms` (spec 3.2); anchors carry
+//! validity and leap flags. Section 5 holds logbook entries (ADR 0015): service, crew,
+//! laid-up periods, incidents and notes, signed and receipted like instrument data.
+//!
+//! The encoder refuses whatever the decoder would refuse, with the error the decoder gives
+//! first for it, before writing anything (`Block::encode`): a define's scale, entry text and
+//! attachments over their caps, a blob over its cap, more records than a `u32` counts. Any
+//! other block is written so it decodes: a column scale it cannot write is written raw, and
+//! adjacent columns written alike are merged.
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -182,14 +188,26 @@ fn from_units_exact(q: i64, scale: i8, value_type: ValueType) -> Option<Value> {
     (back == Some(q)).then_some(value)
 }
 
+/// Whether a define or a column of `value_type` may carry `scale`: a float, within
+/// `MAX_SCALE`. The decoder refuses any other scale as `BadTag` of its byte.
+fn scale_fits(scale: i8, value_type: ValueType) -> bool {
+    (-MAX_SCALE..=MAX_SCALE).contains(&scale)
+        && matches!(value_type, ValueType::F32 | ValueType::F64)
+}
+
+/// Take `n` records from what a block may still hold, as the decoder does for each count it
+/// reads.
+fn take_records(left: &mut u64, n: u64) -> Result<usize, DecodeError> {
+    if n > *left {
+        return Err(DecodeError::TooManyRecords);
+    }
+    *left -= n;
+    Ok(n as usize)
+}
+
 /// The column as scaled integers, if it declares a scale and every value fits.
 fn scaled(c: &Column) -> Option<(i8, Vec<i64>)> {
-    let scale = c.scale?;
-    if !(-MAX_SCALE..=MAX_SCALE).contains(&scale)
-        || !matches!(c.value_type, ValueType::F32 | ValueType::F64)
-    {
-        return None;
-    }
+    let scale = c.scale.filter(|s| scale_fits(*s, c.value_type))?;
     let units = c
         .samples
         .iter()
@@ -264,10 +282,21 @@ impl Block {
         }
     }
 
+    /// Defines, anchors, gaps, entries and samples. `encode` refuses a block of more than
+    /// `u32::MAX`, so the count saturates there rather than wrap.
     pub fn record_count(&self) -> u32 {
-        let samples: usize = self.columns.iter().map(|c| c.samples.len()).sum();
-        (self.defines.len() + self.anchors.len() + self.gaps.len() + self.entries.len() + samples)
-            as u32
+        let samples = self.columns.iter().map(|c| c.samples.len() as u64);
+        let total = [
+            self.defines.len(),
+            self.anchors.len(),
+            self.gaps.len(),
+            self.entries.len(),
+        ]
+        .map(|n| n as u64)
+        .into_iter()
+        .chain(samples)
+        .fold(0u64, u64::saturating_add);
+        u32::try_from(total).unwrap_or(u32::MAX)
     }
 
     /// Append to the last column of this signal if it has the same type and scale, else
@@ -289,21 +318,17 @@ impl Block {
         }
     }
 
-    /// Append the block to `out`. A blob longer than [`MAX_BLOB`] is refused with
-    /// `BadLength`, the error the decoder gives for it, and `out` is left as it was. Adjacent
-    /// columns of one signal written with the same value type and scale (built by hand, or
-    /// kept apart by `push_sample` but both written raw) are written as one column, which
-    /// decodes as their samples in order.
+    /// Append the block to `out`. What `decode_bounded` would refuse is refused with the
+    /// error it would give first, and `out` is left as it was: a define's scale beyond
+    /// [`MAX_SCALE`] (`-128` included, the byte for no scale) or on a signal that is not a
+    /// float (`BadTag` of the scale byte), entry text over [`MAX_ENTRY_TEXT`] bytes, more
+    /// than [`MAX_ATTACHMENTS`] attachments or a blob over [`MAX_BLOB`] (`BadLength`), more
+    /// than `u32::MAX` records (`TooManyRecords`). Adjacent columns of one signal written
+    /// with the same value type and scale (built by hand, or kept apart by `push_sample` but
+    /// both written raw) are written as one column, which decodes as their samples in order.
     pub fn encode(&self, out: &mut Vec<u8>) -> Result<(), DecodeError> {
-        let blob_over_cap = self
-            .columns
-            .iter()
-            .filter(|c| c.value_type == ValueType::Blob)
-            .flat_map(|c| &c.samples)
-            .any(|(_, v)| matches!(v, Value::Blob(b) if b.len() > MAX_BLOB));
-        if blob_over_cap {
-            return Err(DecodeError::BadLength);
-        }
+        let runs = runs(&self.columns);
+        self.check(&runs, u64::from(u32::MAX))?;
 
         out.push(BLOCK_VERSION);
         put_u64(out, u64::from(self.boot_id));
@@ -319,7 +344,7 @@ impl Block {
             out.push(d.value_type as u8);
             put_str(out, &d.unit);
             out.push(d.kind as u8);
-            out.push(d.scale.map_or(NO_SCALE, |s| s as u8));
+            out.push(d.scale.map_or(NO_SCALE, |s| s as u8)); // checked by `check`
             put_u64(out, u64::from(d.heartbeat_ms));
         }
 
@@ -356,7 +381,6 @@ impl Block {
             }
         }
 
-        let runs = runs(&self.columns);
         put_u64(out, runs.len() as u64);
         for run in &runs {
             let first = &run.columns[0];
@@ -383,6 +407,41 @@ impl Block {
         Ok(())
     }
 
+    /// What `decode_bounded(.., max_records)` would refuse in this block as `encode` writes
+    /// it (its columns as `runs`), in the order the decoder reads it, so the error is the
+    /// one the decoder gives first. Everything else `encode` writes decodes.
+    fn check(&self, runs: &[Run<'_>], max_records: u64) -> Result<(), DecodeError> {
+        let mut left = max_records;
+        take_records(&mut left, self.defines.len() as u64)?;
+        for d in &self.defines {
+            if let Some(s) = d.scale
+                && !scale_fits(s, d.value_type)
+            {
+                return Err(DecodeError::BadTag(s as u8));
+            }
+        }
+        take_records(&mut left, self.anchors.len() as u64)?;
+        take_records(&mut left, self.gaps.len() as u64)?;
+        take_records(&mut left, self.entries.len() as u64)?;
+        for e in &self.entries {
+            if e.text.len() > MAX_ENTRY_TEXT || e.attachments.len() > MAX_ATTACHMENTS {
+                return Err(DecodeError::BadLength);
+            }
+        }
+        for run in runs {
+            let samples = run.columns.iter().flat_map(|c| &c.samples);
+            take_records(&mut left, samples.clone().count() as u64)?;
+            let blob_over_cap = run.columns[0].value_type == ValueType::Blob
+                && samples
+                    .into_iter()
+                    .any(|(_, v)| matches!(v, Value::Blob(b) if b.len() > MAX_BLOB));
+            if blob_over_cap {
+                return Err(DecodeError::BadLength);
+            }
+        }
+        Ok(())
+    }
+
     pub fn decode_bounded(buf: &[u8], max_records: u32) -> Result<Block, DecodeError> {
         let mut r = Reader {
             buf,
@@ -400,7 +459,7 @@ impl Block {
             let unit = r.string()?;
             let kind = r.u8()?;
             let kind = Kind::from_u8(kind).ok_or(DecodeError::BadTag(kind))?;
-            let scale = r.scale_byte()?;
+            let scale = r.scale_byte(value_type)?;
             let heartbeat_ms = r.u32()?;
             block.defines.push(Define {
                 local_id,
@@ -492,9 +551,7 @@ impl Block {
                 0 => None,
                 1 => {
                     let s = r.u8()? as i8;
-                    if !(-MAX_SCALE..=MAX_SCALE).contains(&s)
-                        || !matches!(value_type, ValueType::F32 | ValueType::F64)
-                    {
+                    if !scale_fits(s, value_type) {
                         return Err(DecodeError::BadTag(s as u8));
                     }
                     Some(s)
@@ -779,13 +836,9 @@ impl<'a> Reader<'a> {
     /// A count of records, also held against the block's record allowance.
     fn records(&mut self) -> Result<usize, DecodeError> {
         let n = self.u64()?;
-        if n > self.records_left {
-            return Err(DecodeError::TooManyRecords);
-        }
         // A packed column of zeros takes one byte for any count, so the allowance, not the
         // input length, bounds what is allocated.
-        self.records_left -= n;
-        Ok(n as usize)
+        take_records(&mut self.records_left, n)
     }
 
     fn bytes(&mut self, n: usize) -> Result<&'a [u8], DecodeError> {
@@ -809,15 +862,52 @@ impl<'a> Reader<'a> {
         ValueType::from_u8(tag).ok_or(DecodeError::BadTag(tag))
     }
 
-    fn scale_byte(&mut self) -> Result<Option<i8>, DecodeError> {
+    /// A define's scale: `NO_SCALE`, or one a signal of `value_type` may carry.
+    fn scale_byte(&mut self, value_type: ValueType) -> Result<Option<i8>, DecodeError> {
         let b = self.u8()?;
         if b == NO_SCALE {
             return Ok(None);
         }
-        let s = b as i8;
-        if !(-MAX_SCALE..=MAX_SCALE).contains(&s) {
+        if !scale_fits(b as i8, value_type) {
             return Err(DecodeError::BadTag(b));
         }
-        Ok(Some(s))
+        Ok(Some(b as i8))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// No test can hold `u32::MAX` records in memory, so the encoder's record check is run
+    /// here against a smaller allowance, as `decode_bounded` is.
+    #[test]
+    fn the_encoder_holds_a_block_to_the_decoders_record_allowance() {
+        let mut b = Block::new(1, 1, 0);
+        b.gaps.push(Gap {
+            reason: GapReason::PowerOff,
+            lost_class: 0,
+            from_boot: 0,
+            from_mono_ms: 0,
+            to_mono_ms: 0,
+            lost_first_seq: 0,
+            lost_records: 0,
+        });
+        for t in 0..4 {
+            b.push_sample(1, None, t, Value::I64(0));
+            b.push_sample(2, None, t, Value::Bool(true));
+        }
+        let mut buf = Vec::new();
+        b.encode(&mut buf).unwrap();
+        let runs = runs(&b.columns);
+        assert_eq!(b.check(&runs, 9), Ok(()));
+        assert_eq!(Block::decode_bounded(&buf, 9).map(|_| ()), Ok(()));
+        for max in [0, 1, 4, 8] {
+            assert_eq!(b.check(&runs, max), Err(DecodeError::TooManyRecords));
+            assert_eq!(
+                Block::decode_bounded(&buf, max as u32),
+                Err(DecodeError::TooManyRecords)
+            );
+        }
     }
 }

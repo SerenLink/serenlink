@@ -1,6 +1,10 @@
+use proptest::prelude::*;
 use sl_proto::error::DecodeError;
 use sl_proto::record::{AnchorSource, Gap, GapReason, Kind};
-use sl_proto::v2::block::{Block, Column, Define, Entry, EntryKind, Leap, MAX_BLOB, TimeAnchor};
+use sl_proto::v2::block::{
+    Block, Column, Define, Entry, EntryKind, Leap, MAX_ATTACHMENTS, MAX_BLOB, MAX_ENTRY_TEXT,
+    MAX_SCALE, TimeAnchor,
+};
 use sl_proto::value::{Value, ValueType};
 
 fn encoded(b: &Block) -> Vec<u8> {
@@ -130,34 +134,6 @@ fn defines_anchors_and_gaps_round_trip() {
     });
     assert_eq!(round_trip(&b), b);
     assert_eq!(b.record_count(), 5);
-}
-
-#[test]
-fn entry_limits_are_enforced() {
-    let mut b = Block::new(1, 1, 0);
-    b.entries.push(Entry {
-        mono_ms: 0,
-        utc_ms: 0,
-        kind: EntryKind::Note,
-        text: "x".repeat(1025),
-        attachments: vec![],
-    });
-    assert_eq!(
-        Block::decode_bounded(&encoded(&b), u32::MAX),
-        Err(DecodeError::BadLength)
-    );
-    let mut b = Block::new(1, 1, 0);
-    b.entries.push(Entry {
-        mono_ms: 0,
-        utc_ms: 0,
-        kind: EntryKind::Note,
-        text: String::new(),
-        attachments: vec![[0; 32]; 9],
-    });
-    assert_eq!(
-        Block::decode_bounded(&encoded(&b), u32::MAX),
-        Err(DecodeError::BadLength)
-    );
 }
 
 #[test]
@@ -475,4 +451,429 @@ fn columns_written_raw_merge_with_a_raw_neighbour_of_their_signal() {
         assert_eq!(format!("{:?}", got.samples), format!("{want:?}"));
     }
     assert_eq!(encoded(&back), once);
+}
+
+/// `encode`'s refusal of `b`, checked to leave `out` as it was.
+fn refused(b: &Block) -> DecodeError {
+    let mut out = vec![7];
+    let e = b.encode(&mut out).unwrap_err();
+    assert_eq!(out, [7], "encode wrote before refusing");
+    e
+}
+
+fn define(value_type: ValueType, scale: Option<i8>) -> Define {
+    Define {
+        local_id: 1,
+        stable_key: 2,
+        path: "a.b".into(),
+        source: 3,
+        value_type,
+        unit: "m".into(),
+        kind: Kind::Linear,
+        scale,
+        heartbeat_ms: 60_000,
+    }
+}
+
+fn with_define(d: Define) -> Block {
+    let mut b = Block::new(1, 1, 0);
+    b.defines.push(d);
+    b
+}
+
+/// Where a block with a define of no scale is written with the define's scale byte.
+fn define_scale_at() -> usize {
+    let none = encoded(&with_define(define(ValueType::F64, None)));
+    let zero = encoded(&with_define(define(ValueType::F64, Some(0))));
+    let at: Vec<usize> = (0..none.len()).filter(|i| none[*i] != zero[*i]).collect();
+    assert_eq!(at.len(), 1);
+    assert_eq!(none[at[0]], 0x80);
+    at[0]
+}
+
+#[test]
+fn a_define_scale_beyond_max_scale_is_refused_by_the_encoder_and_the_decoder() {
+    let at = define_scale_at();
+    let none = encoded(&with_define(define(ValueType::F64, None)));
+    for s in [-MAX_SCALE - 1, MAX_SCALE + 1, i8::MAX, -100] {
+        assert_eq!(
+            refused(&with_define(define(ValueType::F64, Some(s)))),
+            DecodeError::BadTag(s as u8),
+            "encode, scale {s}"
+        );
+        let mut buf = none.clone();
+        buf[at] = s as u8;
+        assert_eq!(
+            Block::decode_bounded(&buf, u32::MAX),
+            Err(DecodeError::BadTag(s as u8)),
+            "decode, scale {s}"
+        );
+    }
+    for s in [-MAX_SCALE, MAX_SCALE] {
+        let b = with_define(define(ValueType::F64, Some(s)));
+        assert_eq!(round_trip(&b), b, "scale {s}");
+    }
+}
+
+#[test]
+fn a_define_scale_of_minus_128_is_refused_not_written_as_no_scale() {
+    // -128 is the byte that means no scale: written, it would decode as `None`.
+    let none = with_define(define(ValueType::F64, None));
+    assert_eq!(encoded(&none)[define_scale_at()], i8::MIN as u8);
+    assert_eq!(
+        refused(&with_define(define(ValueType::F64, Some(i8::MIN)))),
+        DecodeError::BadTag(0x80)
+    );
+}
+
+#[test]
+fn a_scale_on_a_define_that_is_not_a_float_is_refused_by_the_encoder_and_the_decoder() {
+    let at = define_scale_at();
+    for value_type in [
+        ValueType::I64,
+        ValueType::Bool,
+        ValueType::Enum,
+        ValueType::Position,
+        ValueType::Blob,
+    ] {
+        assert_eq!(
+            refused(&with_define(define(value_type, Some(-2)))),
+            DecodeError::BadTag(-2i8 as u8),
+            "encode, {value_type:?}"
+        );
+        let unscaled = with_define(define(value_type, None));
+        assert_eq!(round_trip(&unscaled), unscaled);
+        let mut buf = encoded(&unscaled);
+        buf[at] = -2i8 as u8;
+        assert_eq!(
+            Block::decode_bounded(&buf, u32::MAX),
+            Err(DecodeError::BadTag(-2i8 as u8)),
+            "decode, {value_type:?}"
+        );
+    }
+    for value_type in [ValueType::F32, ValueType::F64] {
+        let b = with_define(define(value_type, Some(-2)));
+        assert_eq!(round_trip(&b), b);
+    }
+}
+
+fn with_entry(text: String, attachments: usize) -> Block {
+    let mut b = Block::new(1, 1, 0);
+    b.entries.push(Entry {
+        mono_ms: 0,
+        utc_ms: 0,
+        kind: EntryKind::Note,
+        text,
+        attachments: vec![[0xab; 32]; attachments],
+    });
+    b
+}
+
+#[test]
+fn entry_text_over_the_cap_is_refused_by_the_encoder_and_the_decoder() {
+    // The cap counts bytes, not characters: 512 two-byte characters fill it.
+    let at_cap = with_entry("é".repeat(MAX_ENTRY_TEXT / 2), 0);
+    assert_eq!(round_trip(&at_cap), at_cap);
+    for text in [
+        "x".repeat(MAX_ENTRY_TEXT + 1),
+        "é".repeat(MAX_ENTRY_TEXT / 2) + "x",
+    ] {
+        assert_eq!(refused(&with_entry(text, 0)), DecodeError::BadLength);
+    }
+    // The text ends the block but for its attachment count and the column count, both 0.
+    let mut buf = encoded(&with_entry("x".repeat(MAX_ENTRY_TEXT), 0));
+    let len_at = buf.len() - 2 - MAX_ENTRY_TEXT - 2;
+    assert_eq!(buf[len_at..len_at + 2], [0x80, 0x08]);
+    buf[len_at] = 0x81;
+    buf.insert(len_at + 2, b'x');
+    assert_eq!(
+        Block::decode_bounded(&buf, u32::MAX),
+        Err(DecodeError::BadLength)
+    );
+}
+
+#[test]
+fn attachments_over_the_cap_are_refused_by_the_encoder_and_the_decoder() {
+    let at_cap = with_entry(String::new(), MAX_ATTACHMENTS);
+    assert_eq!(round_trip(&at_cap), at_cap);
+    assert_eq!(
+        refused(&with_entry(String::new(), MAX_ATTACHMENTS + 1)),
+        DecodeError::BadLength
+    );
+    // The attachments end the block but for the column count, 0.
+    let mut buf = encoded(&at_cap);
+    let n_at = buf.len() - 1 - 32 * MAX_ATTACHMENTS - 1;
+    assert_eq!(buf[n_at], MAX_ATTACHMENTS as u8);
+    buf[n_at] += 1;
+    let end = buf.len() - 1;
+    buf.splice(end..end, [0xab; 32]);
+    assert_eq!(
+        Block::decode_bounded(&buf, u32::MAX),
+        Err(DecodeError::BadLength)
+    );
+}
+
+#[test]
+fn encode_gives_the_refusal_the_decoder_reads_first() {
+    // Defines come before entries, and entries before columns.
+    let mut b = one_blob(MAX_BLOB + 1);
+    b.entries = with_entry(String::new(), MAX_ATTACHMENTS + 1).entries;
+    b.defines.push(define(ValueType::I64, Some(3)));
+    assert_eq!(refused(&b), DecodeError::BadTag(3));
+    b.defines.clear();
+    assert_eq!(refused(&b), DecodeError::BadLength);
+}
+
+fn value_type() -> impl Strategy<Value = ValueType> {
+    prop::sample::select(vec![
+        ValueType::F32,
+        ValueType::F64,
+        ValueType::I64,
+        ValueType::Bool,
+        ValueType::Enum,
+        ValueType::Position,
+        ValueType::Blob,
+    ])
+}
+
+/// No scale, a scale in or just beyond range, or any `i8`.
+fn scale() -> impl Strategy<Value = Option<i8>> {
+    prop_oneof![
+        Just(None),
+        (-MAX_SCALE - 2..=MAX_SCALE + 2).prop_map(Some),
+        any::<i8>().prop_map(Some),
+    ]
+}
+
+fn value(value_type: ValueType) -> BoxedStrategy<Value> {
+    match value_type {
+        ValueType::F32 => prop_oneof![any::<f32>(), -1.0e3f32..1.0e3]
+            .prop_map(Value::F32)
+            .boxed(),
+        ValueType::F64 => prop_oneof![any::<f64>(), -1.0e6f64..1.0e6]
+            .prop_map(Value::F64)
+            .boxed(),
+        ValueType::I64 => any::<i64>().prop_map(Value::I64).boxed(),
+        ValueType::Bool => any::<bool>().prop_map(Value::Bool).boxed(),
+        ValueType::Enum => any::<u32>().prop_map(Value::Enum).boxed(),
+        ValueType::Position => (any::<i32>(), any::<i32>())
+            .prop_map(|(lat_e7, lon_e7)| Value::Position { lat_e7, lon_e7 })
+            .boxed(),
+        // Mostly short, sometimes at the cap or one over it.
+        ValueType::Blob => prop_oneof![
+            8 => prop::collection::vec(any::<u8>(), 0..4),
+            1 => (MAX_BLOB..=MAX_BLOB + 1).prop_map(|n| vec![0xab; n]),
+        ]
+        .prop_map(Value::Blob)
+        .boxed(),
+    }
+}
+
+fn any_column() -> impl Strategy<Value = Column> {
+    (0u32..2, value_type(), scale()).prop_flat_map(|(local_id, value_type, scale)| {
+        prop::collection::vec((any::<u64>(), value(value_type)), 0..5).prop_map(move |samples| {
+            Column {
+                local_id,
+                value_type,
+                scale,
+                samples,
+            }
+        })
+    })
+}
+
+fn any_define() -> impl Strategy<Value = Define> {
+    (
+        (any::<u32>(), any::<u64>(), "\\PC{0,6}", any::<u64>()),
+        (
+            value_type(),
+            "\\PC{0,3}",
+            prop::sample::select(vec![
+                Kind::Linear,
+                Kind::WrappingAngle,
+                Kind::SignedAngle,
+                Kind::Enum,
+                Kind::Bitfield,
+                Kind::Counter,
+            ]),
+        ),
+        (scale(), any::<u32>()),
+    )
+        .prop_map(
+            |(
+                (local_id, stable_key, path, source),
+                (value_type, unit, kind),
+                (scale, heartbeat_ms),
+            )| {
+                Define {
+                    local_id,
+                    stable_key,
+                    path,
+                    source,
+                    value_type,
+                    unit,
+                    kind,
+                    scale,
+                    heartbeat_ms,
+                }
+            },
+        )
+}
+
+fn anchor() -> impl Strategy<Value = TimeAnchor> {
+    (
+        any::<u64>(),
+        any::<u64>(),
+        prop::sample::select(vec![
+            AnchorSource::Gnss,
+            AnchorSource::N2k,
+            AnchorSource::Nmea0183,
+            AnchorSource::Ntp,
+            AnchorSource::Server,
+            AnchorSource::Rtc,
+        ]),
+        any::<u8>(),
+        any::<bool>(),
+        prop::sample::select(vec![Leap::None, Leap::Insert, Leap::Delete]),
+    )
+        .prop_map(
+            |(mono_ms, utc_ms, source, quality, valid, leap)| TimeAnchor {
+                mono_ms,
+                utc_ms,
+                source,
+                quality,
+                valid,
+                leap,
+            },
+        )
+}
+
+fn gap() -> impl Strategy<Value = Gap> {
+    (
+        prop::sample::select(vec![
+            GapReason::PowerOff,
+            GapReason::BufferEvicted,
+            GapReason::SourceSilent,
+            GapReason::OverQuotaDrop,
+            GapReason::UpdateReboot,
+            GapReason::Corrupt,
+            GapReason::Quarantined,
+            GapReason::HardwareSwap,
+        ]),
+        any::<u8>(),
+        any::<u32>(),
+        any::<[u64; 4]>(),
+    )
+        .prop_map(|(reason, lost_class, from_boot, [a, b, c, d])| Gap {
+            reason,
+            lost_class,
+            from_boot,
+            from_mono_ms: a,
+            to_mono_ms: b,
+            lost_first_seq: c,
+            lost_records: d,
+        })
+}
+
+fn entry() -> impl Strategy<Value = Entry> {
+    (
+        any::<u64>(),
+        any::<u64>(),
+        prop::sample::select(vec![
+            EntryKind::Note,
+            EntryKind::Service,
+            EntryKind::Crew,
+            EntryKind::LaidUpStart,
+            EntryKind::LaidUpEnd,
+            EntryKind::Incident,
+        ]),
+        prop_oneof![
+            "\\PC{0,8}",
+            (MAX_ENTRY_TEXT - 1..=MAX_ENTRY_TEXT + 1).prop_map(|n| "x".repeat(n)),
+        ],
+        prop::collection::vec(any::<[u8; 32]>(), 0..=MAX_ATTACHMENTS + 1),
+    )
+        .prop_map(|(mono_ms, utc_ms, kind, text, attachments)| Entry {
+            mono_ms,
+            utc_ms,
+            kind,
+            text,
+            attachments,
+        })
+}
+
+fn any_block() -> impl Strategy<Value = Block> {
+    (
+        (any::<u32>(), any::<u32>(), any::<u64>()),
+        prop::collection::vec(any_define(), 0..3),
+        prop::collection::vec(anchor(), 0..3),
+        prop::collection::vec(gap(), 0..2),
+        prop::collection::vec(entry(), 0..3),
+        prop::collection::vec(any_column(), 0..6),
+    )
+        .prop_map(
+            |((boot_id, table_version, base_mono_ms), defines, anchors, gaps, entries, columns)| {
+                Block {
+                    boot_id,
+                    table_version,
+                    base_mono_ms,
+                    defines,
+                    anchors,
+                    gaps,
+                    entries,
+                    columns,
+                }
+            },
+        )
+}
+
+/// Whether `b` holds a value the decoder refuses, stated from the spec, not from the codec.
+fn holds_a_refused_value(b: &Block) -> bool {
+    let float = |t: ValueType| matches!(t, ValueType::F32 | ValueType::F64);
+    b.defines.iter().any(|d| {
+        d.scale
+            .is_some_and(|s| !(-MAX_SCALE..=MAX_SCALE).contains(&s) || !float(d.value_type))
+    }) || b
+        .entries
+        .iter()
+        .any(|e| e.text.len() > MAX_ENTRY_TEXT || e.attachments.len() > MAX_ATTACHMENTS)
+        || b.columns
+            .iter()
+            .filter(|c| c.value_type == ValueType::Blob)
+            .flat_map(|c| &c.samples)
+            .any(|(_, v)| matches!(v, Value::Blob(x) if x.len() > MAX_BLOB))
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(1000))]
+
+    /// The encoder refuses exactly the blocks holding a value the decoder refuses, writing
+    /// nothing; any other block decodes, keeps its records, and re-encodes to the same bytes.
+    #[test]
+    fn the_encoder_refuses_exactly_what_the_decoder_refuses(b in any_block()) {
+        let mut out = vec![7];
+        match b.encode(&mut out) {
+            Err(e) => {
+                prop_assert!(holds_a_refused_value(&b), "refused {:?}", e);
+                prop_assert_eq!(out, [7]);
+            }
+            Ok(()) => {
+                prop_assert!(!holds_a_refused_value(&b));
+                prop_assert_eq!(out[0], 7);
+                let back = Block::decode_bounded(&out[1..], u32::MAX).unwrap();
+                prop_assert_eq!(back.record_count(), b.record_count());
+                prop_assert_eq!(&back.defines, &b.defines);
+                prop_assert_eq!(&back.anchors, &b.anchors);
+                prop_assert_eq!(&back.gaps, &b.gaps);
+                prop_assert_eq!(&back.entries, &b.entries);
+                let times = |b: &Block| -> Vec<(u32, u64)> {
+                    b.columns.iter().flat_map(|c| c.samples.iter().map(|(t, _)| (c.local_id, *t))).collect()
+                };
+                prop_assert_eq!(times(&back), times(&b));
+                let mut again = Vec::new();
+                back.encode(&mut again).unwrap();
+                prop_assert_eq!(&again[..], &out[1..]);
+            }
+        }
+    }
 }
