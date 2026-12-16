@@ -7,6 +7,7 @@
 //! differs is refused, so nothing is ever re-encoded before verifying.
 //!
 //! Each object has exactly one encoding. Every protected header is in deterministic CBOR order.
+//! A COSE_Sign has at least one signer: one with none is refused, by `payload_unverified` too.
 //! The header of each signer of a COSE_Sign holds exactly a known `alg` and a 16-byte `kid`,
 //! whether or not the verifier knows the key. The signatures are in strictly ascending order
 //! by `kid` (bytewise), then by `alg` in the bytewise order of its CBOR label (Ed25519, −19,
@@ -307,7 +308,9 @@ fn parse_multi(bytes: &[u8], kind: Kind, cap: usize) -> Result<CoseSign, Refusal
         prev = Some(place);
     }
     check_body(&s.protected.header, kind, &[], &[])?;
-    if !s.unprotected.is_empty() || s.payload.is_none() {
+    // One or more signers (spec 1.1, RFC 9052 §4.1): coset decodes an empty array without
+    // complaint, and `payload_unverified` must not hand out what no one signed.
+    if !s.unprotected.is_empty() || s.payload.is_none() || s.signatures.is_empty() {
         return Err(Refusal::Malformed);
     }
     Ok(s)

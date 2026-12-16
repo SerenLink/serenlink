@@ -1,6 +1,8 @@
 mod common;
 
 use common::{countersigned, deep, secret, under_1000, with_unprotected};
+use sha2::{Digest, Sha256};
+use sl_proto::artifact::ArtifactKind;
 use sl_proto::auth::{KeySigner, Signer as _};
 use sl_proto::v2::alg::{self, Alg};
 use sl_proto::v2::cbor::MAX_DEPTH;
@@ -9,11 +11,14 @@ use sl_proto::v2::coset::{
     CoseSign, CoseSign1, CoseSign1Builder, CoseSignBuilder, CoseSignatureBuilder, Header,
     HeaderBuilder, Label, RegisteredLabelWithPrivate, TaggedCborSerializable,
 };
+use sl_proto::v2::identity::IdentityCert;
+use sl_proto::v2::manifest::Manifest;
 use sl_proto::v2::refusal::Refusal;
 use sl_proto::v2::release::{ReleaseSecret, Roles};
 use sl_proto::v2::signed::{
     FORMAT_LABEL, Kind, open_multi, open_one, payload_unverified, seal_multi, seal_one,
 };
+use sl_proto::v2::trust::TrustStore;
 
 const CAP: usize = 64 * 1024;
 
@@ -647,4 +652,79 @@ fn a_counter_signature_in_a_signer_header_is_refused() {
     let [_, opened, unverified] = open_all(&one, &s.to_tagged_vec().unwrap());
     assert_eq!(opened, Some(Refusal::Malformed));
     assert_eq!(unverified, Some(Refusal::Malformed));
+}
+
+/// `bytes` with every signature removed: a COSE_Sign no one signed (spec 1.1: one or more
+/// signers; RFC 9052 §4.1: `[+ COSE_Signature]`).
+fn unsigned(bytes: &[u8]) -> Vec<u8> {
+    let mut s = CoseSign::from_tagged_slice(bytes).unwrap();
+    s.signatures.clear();
+    s.to_tagged_vec().unwrap()
+}
+
+#[test]
+fn a_cose_sign_with_no_signatures_is_malformed() {
+    let (one, multi) = sealed();
+    let opened = open_all(&one, &unsigned(&multi));
+    assert_eq!(
+        opened,
+        [None, Some(Refusal::Malformed), Some(Refusal::Malformed)]
+    );
+    // Not even a threshold of none lets it through.
+    let keys = [secret(1).public(Roles::ALL)];
+    assert_eq!(
+        open_multi(
+            &unsigned(&multi),
+            Kind::TrustStore,
+            CAP,
+            &keys,
+            Roles::TRUST,
+            0
+        ),
+        Err(Refusal::Malformed)
+    );
+}
+
+#[test]
+fn every_cose_sign_object_with_no_signatures_is_malformed() {
+    let w = common::world();
+    let store = unsigned(&w.store.sign(&[&w.release]));
+    assert_eq!(TrustStore::open_baseline(&store), Err(Refusal::Malformed));
+    let pin: [u8; 32] = Sha256::digest(&store).into();
+    assert_eq!(
+        TrustStore::open_pinned(&[&store], &pin),
+        Err(Refusal::Malformed)
+    );
+    let next = TrustStore {
+        version: 2,
+        ..w.store.clone()
+    };
+    assert_eq!(
+        w.store
+            .accept_successor(&unsigned(&next.sign(&[&w.release]))),
+        Err(Refusal::Malformed)
+    );
+    let manifest = Manifest {
+        kind: ArtifactKind::Firmware,
+        version: 5,
+        hardware_id: "pi-linux-arm64".into(),
+        size: 5,
+        sha256: Sha256::digest(b"image").into(),
+        protocol_versions: vec![2],
+        fresh_until_ms: None,
+    };
+    assert_eq!(
+        Manifest::open(
+            &unsigned(&manifest.sign(&[&w.release])),
+            &w.store,
+            "pi-linux-arm64",
+            None,
+            None
+        ),
+        Err(Refusal::Malformed)
+    );
+    assert_eq!(
+        IdentityCert::open(&unsigned(&w.identity_cert), &w.store, None, None),
+        Err(Refusal::Malformed)
+    );
 }
