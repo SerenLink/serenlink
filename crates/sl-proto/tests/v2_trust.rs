@@ -8,7 +8,8 @@ use sl_proto::v2::cbor::{self, bytes, map, uint};
 use sl_proto::v2::refusal::Refusal;
 use sl_proto::v2::release::{ReleaseSecret, Roles};
 use sl_proto::v2::trust::{
-    DeviceRevocation, FloorStep, MAX_FLOOR_STEPS, MAX_TRUST_STORE_BYTES, Thresholds, TrustStore,
+    DeviceRevocation, FloorStep, MAX_FLOOR_STEPS, MAX_REVOKED_DEVICES, MAX_REVOKED_IDENTITIES,
+    MAX_TLS_ROOT_BYTES, MAX_TRUST_STORE_BYTES, Thresholds, TrustStore,
 };
 
 /// A device floor of `(serial, from_ms)` steps.
@@ -117,28 +118,37 @@ fn a_verifier_starts_from_a_pinned_root() {
 
 #[test]
 fn a_full_store_signed_by_three_keys_fits_the_cap() {
+    // The worst case: every list at its cap, every integer 9 bytes wide (2^32 and up, or a
+    // u32 at its widest), a full TLS root, six keys and three hybrid signatures. It comes to
+    // 32,666 bytes of the 32,768.
+    const WIDE: u64 = 1 << 32;
     let (a, b, c) = (secret(1), secret(2), secret(3));
-    let mut s = store(1, &[&a, &b, &c]);
+    let mut s = store(u64::MAX, &[&a, &b, &c]);
+    s.fresh_until_ms = u64::MAX;
     s.release_keys.extend([7, 8, 9].map(|n| {
         secret(n)
             .public(Roles::LOG)
-            .with_window(1_000, Some(2_000_000_000_000))
+            .with_window(WIDE, Some(u64::MAX))
     }));
-    s.revoked_identity_serials = (100..164).collect();
+    s.min_identity_serial = WIDE;
+    s.revoked_identity_serials = (0..MAX_REVOKED_IDENTITIES as u64)
+        .map(|n| WIDE + n)
+        .collect();
+    s.min_full_version = u32::MAX;
     // A full floor, below the listed revocations.
     s.device_floor = (1..=MAX_FLOOR_STEPS as u64)
         .map(|n| FloorStep {
-            serial: n * 30_000,
-            from_ms: 1_700_000_000_000 + n * 31_536_000_000,
+            serial: WIDE + n,
+            from_ms: WIDE + n,
         })
         .collect();
-    s.revoked_devices = (0..256)
+    s.revoked_devices = (0..MAX_REVOKED_DEVICES as u64)
         .map(|n| DeviceRevocation {
-            serial: 1_000_000 + n,
-            from_ms: 1_796_000_000_000,
+            serial: 2 * WIDE + n,
+            from_ms: u64::MAX,
         })
         .collect();
-    s.appliance_tls_root = Some(vec![0x30; 2048]);
+    s.appliance_tls_root = Some(vec![0x30; MAX_TLS_ROOT_BYTES]);
     s.thresholds = Thresholds {
         trust: 3,
         firmware: 3,
@@ -376,7 +386,8 @@ fn a_device_floor_empty_or_at_serial_zero_is_non_canonical() {
 
 #[test]
 fn floor_steps_not_strictly_ascending_in_serial_and_time_are_non_canonical() {
-    // A lower step whose from_ms is not earlier than a higher step's adds nothing.
+    // A lower step whose from_ms is not earlier than a higher step's would revoke lower serials
+    // later than higher ones: only ascending steps read the same as first step or any step.
     let a = secret(1);
     let mut s = store(1, &[&a]);
     s.revoked_devices = vec![];
@@ -550,6 +561,40 @@ fn a_window_on_a_key_without_the_log_role_is_refused() {
     }
 }
 
+/// Device floor steps for the property test: ascending in serial and in time from positive
+/// deltas (the first serial sometimes 0), half the time perturbed so that the order breaks, or
+/// emptied.
+fn floor_steps() -> impl Strategy<Value = Vec<(u64, u64)>> {
+    (
+        proptest::collection::vec((1u64..6, 1u64..4), 1..5),
+        prop::option::of((0usize..4, 0u8..5)),
+    )
+        .prop_map(|(deltas, perturb)| {
+            let (mut serial, mut from_ms) = (0, 0);
+            let mut steps: Vec<(u64, u64)> = deltas
+                .into_iter()
+                .map(|(ds, dt)| {
+                    serial += ds;
+                    from_ms += dt;
+                    (serial - 1, from_ms - 1)
+                })
+                .collect();
+            if let Some((i, kind)) = perturb {
+                let n = steps.len();
+                let j = i % n.saturating_sub(1).max(1);
+                match kind {
+                    4 => steps.clear(),
+                    _ if n < 2 => {}
+                    0 => steps.swap(j, j + 1),
+                    1 => steps[j + 1].0 = steps[j].0,
+                    2 => steps[j + 1].1 = steps[j].1,
+                    _ => steps[j + 1].1 = steps[j].1.saturating_sub(1),
+                }
+            }
+            steps
+        })
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(2000))]
 
@@ -568,8 +613,8 @@ proptest! {
         ),
         min_identity in 0u64..3,
         identities in proptest::collection::vec(0u64..6, 0..4),
-        devices in proptest::collection::vec((0u64..6, 0u64..3), 0..4),
-        floor in prop::option::of(proptest::collection::vec((0u64..6, 0u64..4), 0..4)),
+        devices in proptest::collection::vec((0u64..12, 0u64..10), 0..4),
+        floor in prop::option::of(floor_steps()),
         tls_root in prop::option::of(0usize..3),
     ) {
         // The first key holds every release role, so the thresholds of 1 can be met.

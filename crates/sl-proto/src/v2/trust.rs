@@ -335,8 +335,9 @@ impl TrustStore {
             }
             None => vec![],
         };
-        // A step at 0 revokes nothing, and a lower step from no earlier than a higher one adds
-        // nothing: each would be a second encoding.
+        // A step at 0 revokes nothing: a second encoding of the floor without it. A lower step
+        // from no earlier than a higher one would revoke lower serials later than higher ones,
+        // and only on steps ascending in both do the first-step and any-step readings agree.
         if device_floor.first().is_some_and(|f| f.serial == 0)
             || !device_floor
                 .windows(2)
@@ -504,4 +505,109 @@ fn ascending(mut serials: impl Iterator<Item = u64>) -> bool {
         prev = Some(s);
         ok
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+    use proptest::prelude::*;
+
+    /// Floor steps ascending in serial and in time, from positive deltas; empty is no floor.
+    fn floor() -> impl Strategy<Value = Vec<FloorStep>> {
+        proptest::collection::vec((1u64..4, 1u64..4), 0..5).prop_map(|deltas| {
+            let (mut serial, mut from_ms) = (0, 0);
+            deltas
+                .into_iter()
+                .map(|(ds, dt)| {
+                    serial += ds;
+                    from_ms += dt;
+                    FloorStep { serial, from_ms }
+                })
+                .collect()
+        })
+    }
+
+    /// Device revocations strictly ascending by serial, over the floors' serials and times.
+    fn revocations() -> impl Strategy<Value = Vec<DeviceRevocation>> {
+        proptest::collection::btree_map(0u64..16, 0u64..16, 0..5).prop_map(|m| {
+            m.into_iter()
+                .map(|(serial, from_ms)| DeviceRevocation { serial, from_ms })
+                .collect()
+        })
+    }
+
+    fn store(device_floor: Vec<FloorStep>, revoked_devices: Vec<DeviceRevocation>) -> TrustStore {
+        TrustStore {
+            version: 1,
+            fresh_until_ms: 0,
+            release_keys: vec![],
+            thresholds: Thresholds::ONE,
+            min_identity_serial: 0,
+            revoked_identity_serials: vec![],
+            min_full_version: 2,
+            appliance_tls_root: None,
+            device_floor,
+            revoked_devices,
+        }
+    }
+
+    /// Whether `new`'s floor revokes every serial `old`'s does, from the same time or
+    /// earlier, checked serial by serial up to one past the highest step.
+    fn floor_pointwise(old: &TrustStore, new: &TrustStore) -> bool {
+        let top = old
+            .device_floor
+            .iter()
+            .chain(&new.device_floor)
+            .map(|f| f.serial)
+            .max()
+            .unwrap_or(0);
+        (0..=top + 1).all(|s| match old.floor_from(s) {
+            None => true,
+            Some(t) => new.floor_from(s).is_some_and(|n| n <= t),
+        })
+    }
+
+    /// The earliest time `store` revokes device `serial` from, by its floor or its list.
+    fn revoked_from(store: &TrustStore, serial: u64) -> Option<u64> {
+        let listed = store
+            .revoked_devices
+            .iter()
+            .find(|r| r.serial == serial)
+            .map(|r| r.from_ms);
+        [store.floor_from(serial), listed]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(2000))]
+
+        /// The successor's floor check, made only at the top serial of each current step,
+        /// is the pointwise rule: every serial revoked no later than before.
+        #[test]
+        fn the_floor_check_is_pointwise(old in floor(), new in floor()) {
+            let (old, new) = (store(old, vec![]), store(new, vec![]));
+            prop_assert_eq!(old.revocation_grows_to(&new), floor_pointwise(&old, &new));
+        }
+
+        /// With listed revocations too: each one leaves only where the successor, by its
+        /// floor or its list, still revokes that serial from the same time or earlier.
+        #[test]
+        fn a_revocation_leaves_only_where_it_is_revoked_as_early(
+            old_floor in floor(),
+            new_floor in floor(),
+            old_list in revocations(),
+            new_list in revocations(),
+        ) {
+            let (old, new) = (store(old_floor, old_list), store(new_floor, new_list));
+            let pointwise = floor_pointwise(&old, &new)
+                && old
+                    .revoked_devices
+                    .iter()
+                    .all(|r| revoked_from(&new, r.serial).is_some_and(|t| t <= r.from_ms));
+            prop_assert_eq!(old.revocation_grows_to(&new), pointwise);
+        }
+    }
 }
