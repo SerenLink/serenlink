@@ -43,13 +43,23 @@ for entry in "${checks[@]}"; do
 done
 [[ $uncovered == 0 ]] || exit 1
 
+# On failure the tool's output is shown without what does not describe the vector: the "Unused
+# rule" list (each run picks one root, so every other rule is unused; CDDL_UNUSED_OK is the
+# tool's own switch for it) and Ruby's and Bundler's warnings about the gem environment.
+# Everything the tool says about the vector stays, its parse errors included.
+export CDDL_UNUSED_OK=1
 check() {
   local rule=$1 file=$2
   { printf 'root = %s\n\n' "$rule"; cat "$here/serenlink-v2.cddl"; } > "$tmp/schema.cddl"
   if cddl "$tmp/schema.cddl" validate "$vectors/$file" > "$tmp/out" 2>&1; then
     echo "ok    $file ($rule)"
   else
-    echo "FAIL  $file ($rule)"; cat "$tmp/out"; exit 1
+    echo "FAIL  $file ($rule)"
+    sed -e '/^Source locally installed gems is ignoring #<Bundler::StubSpecification /d' \
+        -e '/: warning: base64 was loaded from the standard library, /d' \
+        -e '/^You can add base64 to your Gemfile or gemspec to silence this warning\.$/d' \
+        "$tmp/out"
+    exit 1
   fi
 }
 
