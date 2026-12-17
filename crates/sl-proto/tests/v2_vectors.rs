@@ -209,13 +209,13 @@ fn vectors() -> Vec<(&'static str, Vec<u8>)> {
             b"placeholder b, not an RFC 3161 token".to_vec(),
         ],
     );
-    let trust_store = w.store.sign(&[&w.release]);
+    let trust_store = w.store.sign(&[&w.release]).unwrap();
     let pin = Sha256::digest(&trust_store)
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect::<String>()
         + "\n";
-    let release_manifest = manifest.sign(&[&w.release]);
+    let release_manifest = manifest.sign(&[&w.release]).unwrap();
     let checkpoint = cp.sign(&w.log, Alg::Ed25519);
     vec![
         ("trust-store.payload.cbor", payload_multi(&trust_store)),

@@ -36,7 +36,7 @@ fn an_identity_certificate_opens_for_its_host_and_scope() {
     let k = secret(1);
     let store = store_with(&k);
     let cert = identity(2, vec!["pi-linux-arm64".into()]);
-    let signed = cert.sign(&[&k]);
+    let signed = cert.sign(&[&k]).unwrap();
     assert_eq!(
         IdentityCert::open(
             &signed,
@@ -59,14 +59,14 @@ fn an_identity_certificate_opens_for_its_host_and_scope() {
 #[test]
 fn an_unscoped_identity_serves_any_hardware() {
     let k = secret(1);
-    let signed = identity(2, vec![]).sign(&[&k]);
+    let signed = identity(2, vec![]).sign(&[&k]).unwrap();
     assert!(IdentityCert::open(&signed, &store_with(&k), None, Some("esp32s3-v1")).is_ok());
 }
 
 #[test]
 fn a_revoked_identity_is_refused() {
     let k = secret(1);
-    let signed = identity(4, vec![]).sign(&[&k]);
+    let signed = identity(4, vec![]).sign(&[&k]).unwrap();
     assert_eq!(
         IdentityCert::open(&signed, &store_with(&k), None, None),
         Err(Refusal::Revoked)
@@ -76,7 +76,7 @@ fn a_revoked_identity_is_refused() {
 #[test]
 fn an_identity_signed_by_a_stranger_is_refused() {
     let (k, stranger) = (secret(1), secret(2));
-    let signed = identity(2, vec![]).sign(&[&stranger]);
+    let signed = identity(2, vec![]).sign(&[&stranger]).unwrap();
     assert_eq!(
         IdentityCert::open(&signed, &store_with(&k), None, None),
         Err(Refusal::ThresholdNotMet)

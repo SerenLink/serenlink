@@ -183,6 +183,7 @@ fn a_third_party_checks_frame_device_identity_and_store() {
             hardware_ids,
         }
         .sign(&[&release])
+        .unwrap()
     };
     let any = identity_cert(vec![]);
     let device = KeySigner::from_seed([5; 32]);
