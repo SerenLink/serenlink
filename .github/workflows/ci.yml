@@ -54,8 +54,15 @@ jobs:
           echo "$r" >> "$GITHUB_OUTPUT"
       - if: steps.attest.outputs.attested != 'true'
         uses: cachix/install-nix-action@v32
+      # rust-cache hashes the members' Cargo.toml but not the root's (a virtual manifest), so a
+      # change to [profile.*] would keep restoring a cache built under the old settings, and with
+      # a full key match never save a new one (#82). Hashing the root manifest into `key` starts
+      # a new cache on any change to it; `key` is also in the restore key, so that first run
+      # builds the dependencies cold.
       - if: steps.attest.outputs.attested != 'true'
         uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ hashFiles('Cargo.toml') }}
       - name: Format, clippy, tests (with zstd), no_std
         if: steps.attest.outputs.attested != 'true'
         run: nix develop -c scripts/ci-checks.sh rust
