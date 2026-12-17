@@ -289,6 +289,8 @@ pub fn seal_multi(
             builder = builder.add_created_signature(sig, b"", |tbs| signer.sign(a, tbs));
         }
     }
+    // Cannot fail: `body_header` puts one label in `rest` and a signer's header none, so no
+    // `DuplicateMapKey`, and writing into a `Vec` does not fail.
     Ok(builder
         .build()
         .to_tagged_vec()
