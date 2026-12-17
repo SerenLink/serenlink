@@ -366,13 +366,29 @@ class Store(unittest.TestCase):
                 self.refuses(store([key(1)], extra={9: devices}), "revoked devices not strictly ascending")
         ve.parse_store(store([key(1)], extra={9: [[7, 2], [9, 1]]}))
 
-    def test_device_floor_at_serial_zero(self):
-        # A floor at 0 covers no certificate: it is the store without one, written another way.
-        self.refuses(store([key(1)], extra={10: [0, 5]}), "device floor at serial 0")
-        self.assertEqual(ve.parse_store(store([key(1)], extra={10: [1, 5]}))[0][10], [1, 5])
+    def test_device_floor_empty_or_at_serial_zero(self):
+        # An empty floor, or a step at 0, revokes nothing: the store without it, another way.
+        self.refuses(store([key(1)], extra={10: []}), "empty device floor")
+        for floor in ([[0, 5]], [[0, 5], [3, 6]]):
+            with self.subTest(floor=floor):
+                self.refuses(store([key(1)], extra={10: floor}), "device floor step at serial 0")
+        self.assertEqual(ve.parse_store(store([key(1)], extra={10: [[1, 5]]}))[0][10], [[1, 5]])
 
-    def test_device_floor_not_a_pair_of_uints(self):
-        for value in (5, [5], [5, 1, 2], [-1, 0], [5, -1], [True, 0], [5, True], [1 << 64, 0], [5, 1 << 64]):
+    def test_device_floor_steps_not_ascending_in_serial_and_time(self):
+        # A lower step whose from_ms is not earlier than a higher step's adds nothing.
+        for floor in ([[5, 3000], [5, 6000]], [[5, 3000], [9, 3000]], [[5, 6000], [9, 3000]],
+                      [[9, 3000], [5, 1000]], [[9, 6000], [5, 3000]]):
+            with self.subTest(floor=floor):
+                self.refuses(store([key(1)], extra={10: floor}), "device floor steps not strictly ascending")
+        ve.parse_store(store([key(1)], extra={10: [[5, 3000], [9, 6000]]}))
+
+    def test_device_floor_over_the_cap(self):
+        ve.parse_store(store([key(1)], extra={10: [[i, i] for i in range(1, 33)]}))
+        self.refuses(store([key(1)], extra={10: [[i, i] for i in range(1, 34)]}), "device floor")
+
+    def test_device_floor_not_a_list_of_pairs_of_uints(self):
+        for value in (5, [5, 0], [5], [[5]], [[5, 1, 2]], [[-1, 0]], [[5, -1]], [[True, 0]], [[5, True]],
+                      [[1 << 64, 0]], [[5, 1 << 64]]):
             with self.subTest(value=value):
                 self.refuses(store([key(1)], extra={10: value}), "device floor")
 
@@ -380,17 +396,21 @@ class Store(unittest.TestCase):
         # Listing what the store's own minimum or floor revokes is a second encoding of it.
         self.refuses(store([key(1)], extra={5: 5, 6: [3, 7]}), "revoked identity below min_identity_serial")
         ve.parse_store(store([key(1)], extra={5: 5, 6: [5, 7]}))
-        for devices in ([[7, 5000]], [[7, 6000]], [[3, 9000], [8, 1]]):
-            with self.subTest(devices=devices):
-                self.refuses(store([key(1)], extra={9: devices, 10: [8, 5000]}), "covered by the device floor")
-        # Revoked from before the floor's from_ms, or at or above its serial: not covered.
-        ve.parse_store(store([key(1)], extra={9: [[7, 4999], [8, 1]], 10: [8, 5000]}))
+        for floor, devices in (([[8, 5000]], [[7, 5000]]), ([[8, 5000]], [[7, 6000]]), ([[8, 5000]], [[3, 9000], [8, 1]]),
+                               ([[5, 3000], [9, 6000]], [[4, 3000]]), ([[5, 3000], [9, 6000]], [[5, 6000]]),
+                               ([[5, 3000], [9, 6000]], [[8, 7000]])):
+            with self.subTest(floor=floor, devices=devices):
+                self.refuses(store([key(1)], extra={9: devices, 10: floor}), "covered by the device floor")
+        # Revoked from before its step's from_ms, or above the last step: not covered.
+        ve.parse_store(store([key(1)], extra={9: [[7, 4999], [8, 1]], 10: [[8, 5000]]}))
+        ve.parse_store(store([key(1)], extra={9: [[4, 2999], [5, 5999], [9, 0]], 10: [[5, 3000], [9, 6000]]}))
 
 
-def parsed(version=2, min_identity=1, identities=(7,), devices=((7, 5000),), floor=None):
+def parsed(version=2, min_identity=1, identities=(7,), devices=((7, 5000),), floor=()):
+    """A parsed store; `floor` holds the device floor's (serial, from_ms) steps."""
     extra = {1: version, 5: min_identity, 6: list(identities), 9: [list(d) for d in devices]}
     if floor:
-        extra[10] = list(floor)
+        extra[10] = [list(step) for step in floor]
     return ve.parse_store(store([key(1)], extra=extra))[0]
 
 
@@ -425,37 +445,62 @@ class Successor(unittest.TestCase):
                 self.refuses(parsed(devices=devices), "drops or delays a device revocation")
 
     def test_device_floor_falls_or_moves_later(self):
-        current = parsed(version=1, floor=(5, 5000))
-        for floor in (None, (4, 5000), (5, 5001), (6, 5001)):
+        current = parsed(version=1, floor=((5, 5000),))
+        for floor in ((), ((4, 5000),), ((5, 5001),), ((6, 5001),)):
             with self.subTest(floor=floor):
                 raises(self, "device floor falls or moves later", ve.check_successor, current, parsed(floor=floor))
         # Higher, or from earlier, is growth.
-        for floor in ((5, 5000), (6, 4000)):
+        for floor in (((5, 5000),), ((6, 4000),)):
             ve.check_successor(current, parsed(floor=floor))
+
+    def test_each_old_steps_range_is_revoked_no_later(self):
+        # Serials below 5 are revoked from 3,000 ms, 5 to 8 from 6,000 ms.
+        current = parsed(version=1, devices=(), floor=((5, 3000), (9, 6000)))
+        for floor in ((), ((5, 3000),), ((9, 6000),), ((5, 3000), (8, 6000)), ((4, 3000), (9, 6000)),
+                      ((5, 3001), (9, 6000)), ((5, 3000), (9, 6001)), ((5, 3000), (7, 6000), (9, 7000))):
+            with self.subTest(floor=floor):
+                raises(self, "device floor falls or moves later", ve.check_successor, current,
+                       parsed(devices=(), floor=floor))
+        # Unchanged, a step added above, a serial raised, a step inserted below; two steps
+        # merged into the higher serial at the lower time, as at the cap.
+        for floor in (((5, 3000), (9, 6000)), ((5, 3000), (9, 6000), (12, 8000)), ((6, 3000), (9, 6000)),
+                      ((5, 2000), (7, 3000), (9, 6000)), ((9, 3000),), ((9, 3000), (12, 8000))):
+            with self.subTest(floor=floor):
+                ve.check_successor(current, parsed(devices=(), floor=floor))
 
     def test_a_device_revocation_leaves_only_when_the_new_floor_covers_it(self):
         # Device 7 is revoked from 5,000 ms; dropping it un-revokes it unless the successor's
         # floor revokes it from that time or earlier.
-        for floor in (None, (7, 0), (8, 5001)):
+        for floor in ((), ((7, 0),), ((8, 5001),), ((5, 1000), (8, 5001)), ((7, 1000), (9, 6000))):
             with self.subTest(floor=floor):
                 self.refuses(parsed(devices=(), floor=floor), "drops or delays a device revocation")
-        for floor in ((8, 5000), (8, 1000)):
+        for floor in (((8, 5000),), ((8, 1000),), ((5, 1000), (8, 5000))):
             ve.check_successor(self.current, parsed(devices=(), floor=floor))
 
 
 class Device(unittest.TestCase):
-    """Spec 1.5: a device certificate below the floor's serial, or revoked, stands only for
-    frames registered before the floor's or the revocation's from_ms."""
+    """Spec 1.5: a device certificate below a floor step's serial, or revoked, stands only for
+    frames registered before the first such step's, or the revocation's, from_ms."""
 
     def test_below_the_floor(self):
-        s = parsed(floor=(5, 3000))
+        s = parsed(floor=((5, 3000),))
         self.assertTrue(ve.device_ok(s, 4, 2999))
         self.assertTrue(ve.device_ok(s, 0, 0))
         self.assertFalse(ve.device_ok(s, 4, 3000))
         self.assertTrue(ve.device_ok(s, 5, 10**12))
 
+    def test_each_serial_from_the_first_step_above_it(self):
+        s = parsed(devices=(), floor=((5, 3000), (9, 6000)))
+        for serial in (0, 4):
+            self.assertTrue(ve.device_ok(s, serial, 2999))
+            self.assertFalse(ve.device_ok(s, serial, 3000))
+        for serial in (5, 8):
+            self.assertTrue(ve.device_ok(s, serial, 5999))
+            self.assertFalse(ve.device_ok(s, serial, 6000))
+        self.assertTrue(ve.device_ok(s, 9, 10**12))
+
     def test_revoked_from(self):
-        for s in (parsed(), parsed(floor=(5, 3000))):
+        for s in (parsed(), parsed(floor=((5, 3000),))):
             with self.subTest(floor=s.get(10)):
                 self.assertTrue(ve.device_ok(s, 7, 4999))
                 self.assertFalse(ve.device_ok(s, 7, 5000))
@@ -464,31 +509,36 @@ class Device(unittest.TestCase):
 
 class Floor(unittest.TestCase):
     """The committed evidence (device serial 3, registered at 1796000001000 ms) through `main`,
-    under its store with a device floor at serial 4 added: refused from the floor's from_ms,
-    kept for a frame registered before it."""
+    under its store with a device floor added: refused from its step's from_ms, kept for a frame
+    registered before it."""
 
     REGISTERED = 1796000001000
 
-    def verify(self, from_ms):
+    def verify(self, *steps):
         original = ve.pinned_store
 
         def floored(d, pin):
             s, keys = original(d, pin)
-            return {**s, 10: [4, from_ms]}, keys
+            return {**s, 10: [list(step) for step in steps]}, keys
 
         with mock.patch.object(ve, "pinned_store", floored), contextlib.redirect_stdout(io.StringIO()) as out:
             ve.main(VECTORS, PIN)
         return out.getvalue()
 
     def test_registered_at_or_after_the_floor(self):
-        for from_ms in (self.REGISTERED, self.REGISTERED - 1, 0):
+        # Serial 3 is floored by the first step above it, (4, from_ms).
+        for from_ms in (self.REGISTERED, self.REGISTERED - 1, 1):
             with self.subTest(from_ms=from_ms):
-                raises(self, "device certificate revoked", self.verify, from_ms)
+                raises(self, "device certificate revoked", self.verify, (4, from_ms))
+                raises(self, "device certificate revoked", self.verify, (2, 0), (4, from_ms))
 
     def test_registered_before_the_floor(self):
-        out = self.verify(self.REGISTERED + 1)
-        self.assertIn(f"registered   {self.REGISTERED} ms", out)
-        self.assertTrue(out.endswith("OK\n"))
+        # A step at or below serial 3, from 0, does not reach it.
+        for steps in (((4, self.REGISTERED + 1),), ((2, 0), (4, self.REGISTERED + 1)), ((3, 0),)):
+            with self.subTest(steps=steps):
+                out = self.verify(*steps)
+                self.assertIn(f"registered   {self.REGISTERED} ms", out)
+                self.assertTrue(out.endswith("OK\n"))
 
 
 def nested(levels, open_=b"\x81", leaf=b"\x00"):
