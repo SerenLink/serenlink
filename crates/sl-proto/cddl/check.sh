@@ -1,11 +1,46 @@
 #!/usr/bin/env bash
-# Validate each committed payload vector against its rule in serenlink-v2.cddl with the
+# Validate each committed CBOR vector against its rule in serenlink-v2.cddl with the
 # reference `cddl` tool (RFC 8610). Run: nix-shell -p cddl --run crates/sl-proto/cddl/check.sh
+# Every vectors/*.cbor file needs a line in `checks` below; one without fails the run.
 set -euo pipefail
+shopt -s nullglob
 here="$(cd "$(dirname "$0")" && pwd)"
 vectors="$here/../vectors"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
+
+# "<rule> <vector file>"
+checks=(
+  "trust-store trust-store.payload.cbor"
+  "release-manifest release-manifest.payload.cbor"
+  "identity-cert identity-cert.payload.cbor"
+  "device-cert device-cert.payload.cbor"
+  "frame frame.payload.cbor"
+  "log-entry log-entry.frame.cbor"
+  "log-entry log-entry.device-cert.cbor"
+  "inclusion-proof inclusion-proof.cbor"
+  "checkpoint-protected checkpoint.protected.cbor"
+  "anchor anchor.cbor"
+)
+
+# Coverage first: a vector without a check, or a check without its vector, fails the run before
+# anything is validated.
+listed=" "
+for entry in "${checks[@]}"; do listed+="${entry#* } "; done
+uncovered=0
+for path in "$vectors"/*.cbor; do
+  file="${path##*/}"
+  if [[ $listed != *" $file "* ]]; then
+    echo "FAIL  $file has no check: add it to \`checks\` in $0"; uncovered=1
+  fi
+done
+for entry in "${checks[@]}"; do
+  file="${entry#* }"
+  if [[ ! -f "$vectors/$file" ]]; then
+    echo "FAIL  $file is in \`checks\` but not in vectors/"; uncovered=1
+  fi
+done
+[[ $uncovered == 0 ]] || exit 1
 
 check() {
   local rule=$1 file=$2
@@ -17,13 +52,7 @@ check() {
   fi
 }
 
-check trust-store trust-store.payload.cbor
-check release-manifest release-manifest.payload.cbor
-check identity-cert identity-cert.payload.cbor
-check device-cert device-cert.payload.cbor
-check frame frame.payload.cbor
-check log-entry log-entry.frame.cbor
-check log-entry log-entry.device-cert.cbor
-check inclusion-proof inclusion-proof.cbor
-check checkpoint-protected checkpoint.protected.cbor
-check anchor anchor.cbor
+for entry in "${checks[@]}"; do
+  read -r rule file <<< "$entry"
+  check "$rule" "$file"
+done
