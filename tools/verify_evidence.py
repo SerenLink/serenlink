@@ -369,7 +369,8 @@ def inclusion_root(leaf, index, size, path):
 def consistent(first, first_hash, second, second_hash, path):
     """RFC 9162 2.1.4.2. A consistency proof may hold one hash more than an inclusion path
     (sizes 2^63 + 1 to 2^64 - 1 need it). Equal sizes need equal roots and an empty proof; the
-    empty tree, whose root is SHA-256 of nothing, is consistent with every tree."""
+    empty tree is consistent with every tree, given SHA-256 of nothing as its root and an empty
+    proof."""
     if first > second or len(path) > MAX_PATH + 1:
         return False
     if first == 0 and first_hash != hashlib.sha256(b"").digest():

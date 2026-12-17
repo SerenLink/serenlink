@@ -512,6 +512,16 @@ def longest_consistency_proof():
     return proof, old_root, new_root
 
 
+class Unreadable(list):
+    """A proof whose length can be read, and nothing else."""
+
+    def __getitem__(self, i):
+        raise AssertionError("a hash was read")
+
+    def __iter__(self):
+        raise AssertionError("a hash was read")
+
+
 class Merkle(unittest.TestCase):
     """RFC 9162 2.1.3 and 2.1.4, as the Rust side's merkle module checks them."""
 
@@ -521,13 +531,22 @@ class Merkle(unittest.TestCase):
         old, new = (1 << 63) + 1, (1 << 64) - 1
         self.assertTrue(ve.consistent(old, old_root, new, new_root, proof))
         self.assertFalse(ve.consistent(old, old_root, new, new_root, proof + [bytes(32)]))
+        # No size lets a proof over 65 hashes past step 6's `sn == 0`, so the result cannot tell
+        # the cap from the loop: a proof that fails on any read shows the cap refuses it first.
+        unread = Unreadable(proof + [bytes(32)] * 935)
+        self.assertFalse(ve.consistent(old, old_root, new, new_root, unread))
+        self.assertFalse(ve.consistent(old, old_root, new, new_root, proof + [bytes(32)] * 935))
         # An anchor's path is bounded by the CDDL, at 64 hashes.
         raises(self, "proof path", ve.proof_path, proof, 0)
 
     def test_an_inclusion_proof_holds_at_most_64_hashes(self):
         leaf, size = hashlib.sha256(b"\x00x").digest(), (1 << 64) - 1
         path = [bytes([3]) * 32] * ve.MAX_PATH
-        ve.inclusion_root(leaf, 0, size, path)
+        # Leaf 0's siblings are all to its right: 1, 2, ..., 2^62 leaves, then the last 2^63 - 1.
+        folded = leaf
+        for p in path:
+            folded = ve.node(folded, p)
+        self.assertEqual(ve.inclusion_root(leaf, 0, size, path), folded)
         raises(self, "proof path", ve.inclusion_root, leaf, 0, size, path + [bytes([3]) * 32])
 
     def test_the_empty_tree_has_one_root(self):
