@@ -42,7 +42,7 @@ fn a_manifest_opens_for_its_hardware_and_matches_its_body() {
     let k = secret(1);
     let m = firmware(b"image");
     let opened = Manifest::open(
-        &m.sign(&[&k]),
+        &m.sign(&[&k]).unwrap(),
         &store_with(&k, Roles::ALL),
         "pi-linux-arm64",
         None,
@@ -57,7 +57,7 @@ fn a_manifest_opens_for_its_hardware_and_matches_its_body() {
 #[test]
 fn another_hardware_is_refused() {
     let k = secret(1);
-    let signed = firmware(b"image").sign(&[&k]);
+    let signed = firmware(b"image").sign(&[&k]).unwrap();
     assert_eq!(
         Manifest::open(
             &signed,
@@ -73,7 +73,7 @@ fn another_hardware_is_refused() {
 #[test]
 fn a_key_without_the_firmware_role_cannot_sign_firmware() {
     let k = secret(1);
-    let signed = firmware(b"image").sign(&[&k]);
+    let signed = firmware(b"image").sign(&[&k]).unwrap();
     assert_eq!(
         Manifest::open(
             &signed,
@@ -92,7 +92,7 @@ fn a_stale_manifest_is_refused_only_when_time_is_known() {
     let mut m = firmware(b"image");
     m.kind = ArtifactKind::Tables;
     m.fresh_until_ms = Some(1_000);
-    let signed = m.sign(&[&k]);
+    let signed = m.sign(&[&k]).unwrap();
     let s = store_with(&k, Roles::ALL);
     assert_eq!(
         Manifest::open(&signed, &s, "pi-linux-arm64", None, Some(1_001)),
@@ -105,7 +105,7 @@ fn a_stale_manifest_is_refused_only_when_time_is_known() {
 #[test]
 fn an_older_or_equal_version_is_not_installed_again() {
     let k = secret(1);
-    let signed = firmware(b"image").sign(&[&k]);
+    let signed = firmware(b"image").sign(&[&k]).unwrap();
     let s = store_with(&k, Roles::ALL);
     assert!(Manifest::open(&signed, &s, "pi-linux-arm64", Some(4), None).is_ok());
     assert_eq!(
@@ -122,7 +122,7 @@ fn a_v2_trust_store_fits_a_trust_manifest() {
     m.size = 24 * 1024;
     assert!(
         Manifest::open(
-            &m.sign(&[&k]),
+            &m.sign(&[&k]).unwrap(),
             &store_with(&k, Roles::ALL),
             "pi-linux-arm64",
             None,
@@ -141,7 +141,7 @@ fn a_body_over_its_kind_limit_is_refused() {
     m.size = 64 * 1024 + 1;
     assert_eq!(
         Manifest::open(
-            &m.sign(&[&k]),
+            &m.sign(&[&k]).unwrap(),
             &store_with(&k, Roles::ALL),
             "pi-linux-arm64",
             None,
@@ -199,11 +199,11 @@ fn tables_and_config_manifests_must_carry_fresh_until() {
             Err(Refusal::Malformed)
         );
         assert_eq!(
-            Manifest::open(&m.sign(&[&k]), &s, "pi-linux-arm64", None, None),
+            Manifest::open(&m.sign(&[&k]).unwrap(), &s, "pi-linux-arm64", None, None),
             Err(Refusal::Malformed)
         );
         m.fresh_until_ms = Some(1_000);
-        assert!(Manifest::open(&m.sign(&[&k]), &s, "pi-linux-arm64", None, None).is_ok());
+        assert!(Manifest::open(&m.sign(&[&k]).unwrap(), &s, "pi-linux-arm64", None, None).is_ok());
     }
 }
 
@@ -228,7 +228,7 @@ fn an_empty_body_is_refused() {
     );
     assert_eq!(
         Manifest::open(
-            &m.sign(&[&k]),
+            &m.sign(&[&k]).unwrap(),
             &store_with(&k, Roles::ALL),
             "pi-linux-arm64",
             None,
@@ -323,7 +323,7 @@ fn a_threshold_of_two_is_not_met_by_one_key() {
     s.thresholds.firmware = 2;
     let m = firmware(b"image");
     assert_eq!(
-        Manifest::open(&m.sign(&[&a]), &s, "pi-linux-arm64", None, None),
+        Manifest::open(&m.sign(&[&a]).unwrap(), &s, "pi-linux-arm64", None, None),
         Err(Refusal::ThresholdNotMet)
     );
 }
@@ -331,7 +331,7 @@ fn a_threshold_of_two_is_not_met_by_one_key() {
 #[test]
 fn a_bad_signature_is_refused() {
     let k = secret(1);
-    let mut signed = firmware(b"image").sign(&[&k]);
+    let mut signed = firmware(b"image").sign(&[&k]).unwrap();
     // The last byte is the last byte of the SLH-DSA signature.
     *signed.last_mut().unwrap() ^= 1;
     assert_eq!(
@@ -349,7 +349,8 @@ fn a_bad_signature_is_refused() {
 #[test]
 fn a_manifest_sealed_as_another_kind_is_refused() {
     let k = secret(1);
-    let signed = signed::seal_multi(Kind::TrustStore, firmware(b"image").to_payload(), &[&k]);
+    let signed =
+        signed::seal_multi(Kind::TrustStore, firmware(b"image").to_payload(), &[&k]).unwrap();
     assert_eq!(
         Manifest::open(
             &signed,

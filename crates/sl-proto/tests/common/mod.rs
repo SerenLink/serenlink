@@ -50,7 +50,8 @@ pub fn world() -> World {
         serial: 2,
         hardware_ids: vec![],
     }
-    .sign(&[&release]);
+    .sign(&[&release])
+    .unwrap();
     let device = KeySigner::from_seed([5; 32]);
     let device_cert = DeviceCert {
         public_key: device.public_key(),

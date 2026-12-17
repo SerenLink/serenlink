@@ -7,7 +7,8 @@
 //! differs is refused, so nothing is ever re-encoded before verifying.
 //!
 //! Each object has exactly one encoding. Every protected header is in deterministic CBOR order.
-//! A COSE_Sign has at least one signer: one with none is refused, by `payload_unverified` too.
+//! A COSE_Sign has at least one signer: one with none is refused, by `payload_unverified` too,
+//! and [`seal_multi`] refuses to write one.
 //! The header of each signer of a COSE_Sign holds exactly a known `alg` and a 16-byte `kid`,
 //! whether or not the verifier knows the key. The signatures are in strictly ascending order
 //! by `kid` (bytewise), then by `alg` in the bytewise order of its CBOR label (Ed25519, −19,
@@ -265,8 +266,15 @@ fn signer(h: &Header) -> Result<([u8; 16], Alg), Refusal> {
 }
 
 /// Sign `payload` with both halves of every signer, in `kid` order; a signer given twice
-/// signs once.
-pub fn seal_multi(kind: Kind, payload: Vec<u8>, signers: &[&ReleaseSecret]) -> Vec<u8> {
+/// signs once. No signer at all is `Malformed`, as every reader would refuse the object.
+pub fn seal_multi(
+    kind: Kind,
+    payload: Vec<u8>,
+    signers: &[&ReleaseSecret],
+) -> Result<Vec<u8>, Refusal> {
+    if signers.is_empty() {
+        return Err(Refusal::Malformed);
+    }
     let mut signers = signers.to_vec();
     signers.sort_by_key(|s| s.kid());
     signers.dedup_by_key(|s| s.kid());
@@ -281,10 +289,10 @@ pub fn seal_multi(kind: Kind, payload: Vec<u8>, signers: &[&ReleaseSecret]) -> V
             builder = builder.add_created_signature(sig, b"", |tbs| signer.sign(a, tbs));
         }
     }
-    builder
+    Ok(builder
         .build()
         .to_tagged_vec()
-        .expect("encoding a COSE_Sign cannot fail")
+        .expect("encoding a COSE_Sign cannot fail"))
 }
 
 fn parse_multi(bytes: &[u8], kind: Kind, cap: usize) -> Result<CoseSign, Refusal> {

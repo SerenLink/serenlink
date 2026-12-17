@@ -77,7 +77,8 @@ impl IdentityCert {
         })
     }
 
-    pub fn sign(&self, signers: &[&ReleaseSecret]) -> Vec<u8> {
+    /// No signer at all is `Malformed` (see [`signed::seal_multi`]).
+    pub fn sign(&self, signers: &[&ReleaseSecret]) -> Result<Vec<u8>, Refusal> {
         signed::seal_multi(Kind::IdentityCert, self.to_payload(), signers)
     }
 

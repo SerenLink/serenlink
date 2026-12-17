@@ -44,9 +44,12 @@ fn the_payload_round_trips_with_and_without_a_tls_root() {
 fn a_baseline_must_be_signed_by_its_own_keys() {
     let (a, b) = (secret(1), secret(2));
     let s = store(1, &[&a]);
-    assert_eq!(TrustStore::open_baseline(&s.sign(&[&a])), Ok(s.clone()));
     assert_eq!(
-        TrustStore::open_baseline(&s.sign(&[&b])),
+        TrustStore::open_baseline(&s.sign(&[&a]).unwrap()),
+        Ok(s.clone())
+    );
+    assert_eq!(
+        TrustStore::open_baseline(&s.sign(&[&b]).unwrap()),
         Err(Refusal::ThresholdNotMet)
     );
 }
@@ -58,39 +61,42 @@ fn a_successor_needs_the_current_keys_and_its_own() {
     // Rotation to a new key: signed by the current key and by the new one.
     let next = store(2, &[&b]);
     assert_eq!(
-        current.accept_successor(&next.sign(&[&a, &b])),
+        current.accept_successor(&next.sign(&[&a, &b]).unwrap()),
         Ok(next.clone())
     );
     // Only the current key: the new key is not shown to be held.
     assert_eq!(
-        current.accept_successor(&next.sign(&[&a])),
+        current.accept_successor(&next.sign(&[&a]).unwrap()),
         Err(Refusal::ThresholdNotMet)
     );
     // Only the new key: no authority.
     assert_eq!(
-        current.accept_successor(&next.sign(&[&b])),
+        current.accept_successor(&next.sign(&[&b]).unwrap()),
         Err(Refusal::ThresholdNotMet)
     );
     assert_eq!(
-        current.accept_successor(&store(1, &[&a]).sign(&[&a])),
+        current.accept_successor(&store(1, &[&a]).sign(&[&a]).unwrap()),
         Err(Refusal::NotNewer)
     );
     // The rotated-to key now signs what follows.
-    assert!(next.accept_successor(&store(3, &[&b]).sign(&[&b])).is_ok());
+    assert!(
+        next.accept_successor(&store(3, &[&b]).sign(&[&b]).unwrap())
+            .is_ok()
+    );
 }
 
 #[test]
 fn a_verifier_starts_from_a_pinned_root() {
     let (a, b, stranger) = (secret(1), secret(2), secret(3));
-    let genesis = store(1, &[&a]).sign(&[&a]);
-    let next = store(2, &[&b]).sign(&[&a, &b]);
+    let genesis = store(1, &[&a]).sign(&[&a]).unwrap();
+    let next = store(2, &[&b]).sign(&[&a, &b]).unwrap();
     let pin: [u8; 32] = Sha256::digest(&genesis).into();
     assert_eq!(
         TrustStore::open_pinned(&[&genesis, &next], &pin).map(|s| s.version),
         Ok(2)
     );
     // A self-signed store from anyone else is not the pinned root.
-    let forged = store(1, &[&stranger]).sign(&[&stranger]);
+    let forged = store(1, &[&stranger]).sign(&[&stranger]).unwrap();
     assert_eq!(
         TrustStore::open_pinned(&[&forged], &pin),
         Err(Refusal::NotPinned)
@@ -122,7 +128,7 @@ fn a_full_store_signed_by_three_keys_fits_the_cap() {
         config: 3,
         identity: 3,
     };
-    let signed = s.sign(&[&a, &b, &c]);
+    let signed = s.sign(&[&a, &b, &c]).unwrap();
     assert!(
         signed.len() <= MAX_TRUST_STORE_BYTES,
         "{} bytes",
@@ -183,7 +189,7 @@ fn log_keys_are_listed_with_the_log_role_only() {
     let key = back.log_keys().next().unwrap();
     assert!(key.valid_at(10) && key.valid_at(20) && !key.valid_at(9) && !key.valid_at(21));
     // A log key never counts as a release key.
-    let signed_by_log = store(2, &[&a]).sign(&[&log]);
+    let signed_by_log = store(2, &[&a]).sign(&[&log]).unwrap();
     assert_eq!(
         back.accept_successor(&signed_by_log),
         Err(Refusal::ThresholdNotMet)
@@ -391,11 +397,14 @@ fn min_identity_serial_never_falls() {
     next.revoked_identity_serials = vec![];
     next.min_identity_serial = 4;
     assert_eq!(
-        current.accept_successor(&next.sign(&[&a])),
+        current.accept_successor(&next.sign(&[&a]).unwrap()),
         Err(Refusal::Malformed)
     );
     next.min_identity_serial = 5;
-    assert_eq!(current.accept_successor(&next.sign(&[&a])), Ok(next));
+    assert_eq!(
+        current.accept_successor(&next.sign(&[&a]).unwrap()),
+        Ok(next)
+    );
 }
 
 #[test]
@@ -409,13 +418,16 @@ fn a_revoked_identity_serial_leaves_only_below_the_new_minimum() {
     for min in [1, 7] {
         next.min_identity_serial = min;
         assert_eq!(
-            current.accept_successor(&next.sign(&[&a])),
+            current.accept_successor(&next.sign(&[&a]).unwrap()),
             Err(Refusal::Malformed),
             "minimum {min}"
         );
     }
     next.min_identity_serial = 8;
-    assert_eq!(current.accept_successor(&next.sign(&[&a])), Ok(next));
+    assert_eq!(
+        current.accept_successor(&next.sign(&[&a]).unwrap()),
+        Ok(next)
+    );
 }
 
 #[test]
@@ -428,7 +440,7 @@ fn a_device_revocation_is_never_dropped_nor_moved_later() {
     for devices in [vec![], vec![r(8, 1)], vec![r(7, 5_001)]] {
         next.revoked_devices = devices;
         assert_eq!(
-            current.accept_successor(&next.sign(&[&a])),
+            current.accept_successor(&next.sign(&[&a]).unwrap()),
             Err(Refusal::Malformed),
             "{:?}",
             next.revoked_devices
@@ -436,5 +448,8 @@ fn a_device_revocation_is_never_dropped_nor_moved_later() {
     }
     // Revoking more, or from earlier, is growth.
     next.revoked_devices = vec![r(3, 9), r(7, 4_000)];
-    assert_eq!(current.accept_successor(&next.sign(&[&a])), Ok(next));
+    assert_eq!(
+        current.accept_successor(&next.sign(&[&a]).unwrap()),
+        Ok(next)
+    );
 }

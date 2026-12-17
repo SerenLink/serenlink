@@ -39,7 +39,7 @@ fn keep_only(bytes: &[u8], alg: Alg) -> Vec<u8> {
 #[test]
 fn one_release_key_meets_threshold_one() {
     let s = secret(1);
-    let b = seal_multi(Kind::TrustStore, b"payload".to_vec(), &[&s]);
+    let b = seal_multi(Kind::TrustStore, b"payload".to_vec(), &[&s]).unwrap();
     let keys = [s.public(Roles::ALL)];
     assert_eq!(
         open_multi(&b, Kind::TrustStore, CAP, &keys, Roles::TRUST, 1),
@@ -51,24 +51,24 @@ fn one_release_key_meets_threshold_one() {
 fn threshold_two_needs_two_distinct_keys() {
     let (a, b) = (secret(1), secret(2));
     let keys = [a.public(Roles::ALL), b.public(Roles::ALL)];
-    let one = seal_multi(Kind::TrustStore, b"p".to_vec(), &[&a]);
+    let one = seal_multi(Kind::TrustStore, b"p".to_vec(), &[&a]).unwrap();
     assert_eq!(
         open_multi(&one, Kind::TrustStore, CAP, &keys, Roles::TRUST, 2),
         Err(Refusal::ThresholdNotMet)
     );
-    let twice = seal_multi(Kind::TrustStore, b"p".to_vec(), &[&a, &a]);
+    let twice = seal_multi(Kind::TrustStore, b"p".to_vec(), &[&a, &a]).unwrap();
     assert_eq!(
         open_multi(&twice, Kind::TrustStore, CAP, &keys, Roles::TRUST, 2),
         Err(Refusal::ThresholdNotMet)
     );
-    let two = seal_multi(Kind::TrustStore, b"p".to_vec(), &[&a, &b]);
+    let two = seal_multi(Kind::TrustStore, b"p".to_vec(), &[&a, &b]).unwrap();
     assert!(open_multi(&two, Kind::TrustStore, CAP, &keys, Roles::TRUST, 2).is_ok());
 }
 
 #[test]
 fn a_key_without_the_role_does_not_count() {
     let s = secret(1);
-    let b = seal_multi(Kind::TrustStore, b"p".to_vec(), &[&s]);
+    let b = seal_multi(Kind::TrustStore, b"p".to_vec(), &[&s]).unwrap();
     let keys = [s.public(Roles::FIRMWARE)];
     assert_eq!(
         open_multi(&b, Kind::TrustStore, CAP, &keys, Roles::TRUST, 1),
@@ -79,7 +79,7 @@ fn a_key_without_the_role_does_not_count() {
 #[test]
 fn an_unknown_signer_is_ignored() {
     let (a, c) = (secret(1), secret(3));
-    let b = seal_multi(Kind::TrustStore, b"p".to_vec(), &[&a, &c]);
+    let b = seal_multi(Kind::TrustStore, b"p".to_vec(), &[&a, &c]).unwrap();
     assert!(
         open_multi(
             &b,
@@ -97,7 +97,7 @@ fn an_unknown_signer_is_ignored() {
 fn either_half_alone_is_not_enough() {
     let s = secret(1);
     let keys = [s.public(Roles::ALL)];
-    let b = seal_multi(Kind::TrustStore, b"p".to_vec(), &[&s]);
+    let b = seal_multi(Kind::TrustStore, b"p".to_vec(), &[&s]).unwrap();
     for alg in [Alg::Ed25519, Alg::SlhDsaSha2_128s] {
         let half = keep_only(&b, alg);
         assert_eq!(
@@ -110,7 +110,7 @@ fn either_half_alone_is_not_enough() {
 #[test]
 fn the_wrong_kind_is_refused() {
     let s = secret(1);
-    let b = seal_multi(Kind::TrustStore, b"p".to_vec(), &[&s]);
+    let b = seal_multi(Kind::TrustStore, b"p".to_vec(), &[&s]).unwrap();
     let keys = [s.public(Roles::ALL)];
     assert_eq!(
         open_multi(&b, Kind::ReleaseManifest, CAP, &keys, Roles::TRUST, 1),
@@ -121,7 +121,7 @@ fn the_wrong_kind_is_refused() {
 #[test]
 fn an_unknown_critical_label_is_refused() {
     let s = secret(1);
-    let b = seal_multi(Kind::TrustStore, b"p".to_vec(), &[&s]);
+    let b = seal_multi(Kind::TrustStore, b"p".to_vec(), &[&s]).unwrap();
     let b = reheader(&b, |h| {
         h.crit.push(RegisteredLabelWithPrivate::PrivateUse(-65_600))
     });
@@ -141,7 +141,7 @@ fn an_unknown_critical_label_is_refused() {
 #[test]
 fn another_format_is_refused() {
     let s = secret(1);
-    let b = seal_multi(Kind::TrustStore, b"p".to_vec(), &[&s]);
+    let b = seal_multi(Kind::TrustStore, b"p".to_vec(), &[&s]).unwrap();
     let b = reheader(&b, |h| {
         for (label, value) in h.rest.iter_mut() {
             if *label == Label::Int(FORMAT_LABEL) {
@@ -165,7 +165,7 @@ fn another_format_is_refused() {
 #[test]
 fn over_the_cap_is_refused() {
     let s = secret(1);
-    let b = seal_multi(Kind::TrustStore, b"p".to_vec(), &[&s]);
+    let b = seal_multi(Kind::TrustStore, b"p".to_vec(), &[&s]).unwrap();
     assert_eq!(
         open_multi(
             &b,
@@ -183,7 +183,7 @@ fn over_the_cap_is_refused() {
 fn every_single_byte_change_is_refused() {
     let s = secret(1);
     let keys = [s.public(Roles::ALL)];
-    let b = seal_multi(Kind::TrustStore, b"payload".to_vec(), &[&s]);
+    let b = seal_multi(Kind::TrustStore, b"payload".to_vec(), &[&s]).unwrap();
     for i in 0..b.len() {
         let mut m = b.clone();
         m[i] ^= 0x01;
@@ -217,7 +217,8 @@ fn sign1_round_trips_and_refuses_another_key() {
 fn a_non_empty_unprotected_header_is_refused() {
     let s = secret(1);
     let mut multi =
-        CoseSign::from_tagged_slice(&seal_multi(Kind::TrustStore, b"p".to_vec(), &[&s])).unwrap();
+        CoseSign::from_tagged_slice(&seal_multi(Kind::TrustStore, b"p".to_vec(), &[&s]).unwrap())
+            .unwrap();
     multi
         .unprotected
         .rest
@@ -252,7 +253,8 @@ fn a_non_empty_unprotected_header_is_refused() {
 fn a_per_signer_unprotected_label_is_refused() {
     let s = secret(1);
     let mut multi =
-        CoseSign::from_tagged_slice(&seal_multi(Kind::TrustStore, b"p".to_vec(), &[&s])).unwrap();
+        CoseSign::from_tagged_slice(&seal_multi(Kind::TrustStore, b"p".to_vec(), &[&s]).unwrap())
+            .unwrap();
     multi.signatures[0]
         .unprotected
         .rest
@@ -435,7 +437,7 @@ fn an_unknown_signer_is_checked_before_it_is_ignored() {
 fn signatures_must_be_in_kid_then_alg_order() {
     let (a, b) = (secret(1), secret(2));
     let keys = [a.public(Roles::ALL), b.public(Roles::ALL)];
-    let sealed = seal_multi(Kind::TrustStore, b"p".to_vec(), &[&b, &a]);
+    let sealed = seal_multi(Kind::TrustStore, b"p".to_vec(), &[&b, &a]).unwrap();
     assert!(open_multi(&sealed, Kind::TrustStore, CAP, &keys, Roles::TRUST, 2).is_ok());
     let mut reversed = CoseSign::from_tagged_slice(&sealed).unwrap();
     reversed.signatures.reverse();
@@ -494,7 +496,7 @@ const TREE_SIZE: i64 = -65_539;
 fn a_body_crit_repeated_or_out_of_order_is_refused() {
     let s = secret(1);
     let keys = [s.public(Roles::ALL)];
-    let multi = seal_multi(Kind::TrustStore, b"p".to_vec(), &[&s]);
+    let multi = seal_multi(Kind::TrustStore, b"p".to_vec(), &[&s]).unwrap();
     let repeated = reheader(&multi, |h| h.crit.push(private(FORMAT_LABEL)));
     let reordered = reheader(&multi, |h| h.crit.insert(0, private(TREE_SIZE)));
     for b in [repeated, reordered] {
@@ -520,7 +522,7 @@ fn a_body_crit_repeated_or_out_of_order_is_refused() {
 fn a_body_label_its_kind_does_not_list_is_refused() {
     let s = secret(1);
     let keys = [s.public(Roles::ALL)];
-    let multi = seal_multi(Kind::TrustStore, b"p".to_vec(), &[&s]);
+    let multi = seal_multi(Kind::TrustStore, b"p".to_vec(), &[&s]).unwrap();
     // A label no kind lists, after `format` in deterministic order; then the signer labels,
     // which a COSE_Sign body does not carry (they belong to each signature).
     let extra = reheader(&multi, |h| h.rest.push((Label::Int(-65_600), Value::Null)));
@@ -575,7 +577,7 @@ fn sealed() -> (Vec<u8>, Vec<u8>) {
     let device = KeySigner::from_seed([5; 32]);
     (
         seal_one(Kind::Frame, b"f".to_vec(), &device),
-        seal_multi(Kind::TrustStore, b"p".to_vec(), &[&secret(1)]),
+        seal_multi(Kind::TrustStore, b"p".to_vec(), &[&secret(1)]).unwrap(),
     )
 }
 
@@ -688,7 +690,7 @@ fn a_cose_sign_with_no_signatures_is_malformed() {
 #[test]
 fn every_cose_sign_object_with_no_signatures_is_malformed() {
     let w = common::world();
-    let store = unsigned(&w.store.sign(&[&w.release]));
+    let store = unsigned(&w.store.sign(&[&w.release]).unwrap());
     assert_eq!(TrustStore::open_baseline(&store), Err(Refusal::Malformed));
     let pin: [u8; 32] = Sha256::digest(&store).into();
     assert_eq!(
@@ -701,21 +703,13 @@ fn every_cose_sign_object_with_no_signatures_is_malformed() {
     };
     assert_eq!(
         w.store
-            .accept_successor(&unsigned(&next.sign(&[&w.release]))),
+            .accept_successor(&unsigned(&next.sign(&[&w.release]).unwrap())),
         Err(Refusal::Malformed)
     );
-    let manifest = Manifest {
-        kind: ArtifactKind::Firmware,
-        version: 5,
-        hardware_id: "pi-linux-arm64".into(),
-        size: 5,
-        sha256: Sha256::digest(b"image").into(),
-        protocol_versions: vec![2],
-        fresh_until_ms: None,
-    };
+    let manifest = firmware();
     assert_eq!(
         Manifest::open(
-            &unsigned(&manifest.sign(&[&w.release])),
+            &unsigned(&manifest.sign(&[&w.release]).unwrap()),
             &w.store,
             "pi-linux-arm64",
             None,
@@ -727,4 +721,35 @@ fn every_cose_sign_object_with_no_signatures_is_malformed() {
         IdentityCert::open(&unsigned(&w.identity_cert), &w.store, None, None),
         Err(Refusal::Malformed)
     );
+}
+
+fn firmware() -> Manifest {
+    Manifest {
+        kind: ArtifactKind::Firmware,
+        version: 5,
+        hardware_id: "pi-linux-arm64".into(),
+        size: 5,
+        sha256: Sha256::digest(b"image").into(),
+        protocol_versions: vec![2],
+        fresh_until_ms: None,
+    }
+}
+
+/// The encoder refuses what every reader refuses (#90): a COSE_Sign needs one or more signers.
+#[test]
+fn sealing_with_no_signers_is_refused() {
+    assert_eq!(
+        seal_multi(Kind::TrustStore, b"p".to_vec(), &[]),
+        Err(Refusal::Malformed)
+    );
+    let w = common::world();
+    assert_eq!(w.store.sign(&[]), Err(Refusal::Malformed));
+    assert_eq!(firmware().sign(&[]), Err(Refusal::Malformed));
+    let cert = IdentityCert {
+        public_key: w.identity.public_key(),
+        hostnames: vec!["gateway.example".into()],
+        serial: 2,
+        hardware_ids: vec![],
+    };
+    assert_eq!(cert.sign(&[]), Err(Refusal::Malformed));
 }
