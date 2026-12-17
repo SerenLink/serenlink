@@ -232,6 +232,10 @@ fn a_consistency_proof_may_hold_one_hash_more_than_an_inclusion_proof() {
     let mut longer = proof.clone();
     longer.push([7; 32]);
     assert!(!verify_consistency(old, &old_root, new, &new_root, &longer));
+    // No u64 size lets a proof over 65 hashes past step 6's `sn == 0`, so the result cannot
+    // tell the cap from the loop; the cap refuses this one before copying it.
+    longer.resize(1000, [7; 32]);
+    assert!(!verify_consistency(old, &old_root, new, &new_root, &longer));
 }
 
 #[test]
@@ -239,6 +243,9 @@ fn an_inclusion_proof_holds_at_most_64_hashes() {
     let leaf = leaf_hash(b"x");
     let path = [[3u8; 32]; MAX_PROOF_HASHES];
     let root = root_from_inclusion(&leaf, 0, u64::MAX, &path).unwrap();
+    // Leaf 0's siblings are all to its right: 1, 2, ..., 2^62 leaves, then the last 2^63 - 1.
+    let folded = path.iter().fold(leaf, |r, p| node_hash(&r, p));
+    assert_eq!(root, folded);
     assert!(verify_inclusion(&leaf, 0, u64::MAX, &path, &root));
     let mut longer = path.to_vec();
     longer.push([3; 32]);
