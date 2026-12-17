@@ -79,8 +79,13 @@ for f in "${outside[@]}"; do
   [ ! -e "$f" ] || { echo "the checks would read $f; move it aside, then rerun" >&2; exit 1; }
 done
 echo "local CI: checking $(git rev-parse --short "$head") in $src"
+# bash -c whose stdin is a socket takes itself for an ssh session and, at SHLVL below 2 (which
+# --ignore-environment gives it), sources /etc/bashrc and ~/.bashrc: they reset PATH, and the dev
+# shell's cargo is gone. Some callers' stdin is a socket (an agent's shell tool, for some
+# commands), so --norc, and the checks get /dev/null, which is all they need.
 nix develop "path:$src" --ignore-environment --keep HOME --keep CARGO_TARGET_DIR --keep CARGO_HOME \
-  -c bash -c 'cd "$1" && scripts/ci-checks.sh rust && scripts/ci-checks.sh verifier' _ "$src"
+  -c bash --norc -c 'cd "$1" && scripts/ci-checks.sh rust && scripts/ci-checks.sh verifier' \
+  _ "$src" </dev/null
 
 # Re-sign HEAD exactly as it was; update-ref refuses if HEAD moved during the run.
 msg=$(mktemp)

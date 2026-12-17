@@ -5,7 +5,7 @@ Each test builds a scratch repository standing in for a PR: `base` (main), `head
 commit) and `merge` (GitHub's merge of the two), with throwaway SSH keys. The check must say
 `attested=true` only for a head signed by a key listed on the base, whose tree is what CI merges.
 """
-import os, pathlib, shlex, shutil, subprocess, tempfile, unittest
+import os, pathlib, shlex, shutil, socket, subprocess, tempfile, unittest
 
 VERIFY = pathlib.Path(__file__).resolve().parent / 'verify-local-ci.sh'
 SIGNERS = '.github/local-ci/allowed_signers'
@@ -408,6 +408,86 @@ class CiChecksVerifier(unittest.TestCase):
         self.assertTrue(runs(self.asking_for(own, '3.12')),
                         'the planted interpreter does not run under `--python 3.12`: this shows nothing')
         self.assertFalse(runs(own))
+
+
+@unittest.skipUnless(all(map(shutil.which, ('ssh-keygen', 'flock', 'bash'))),
+                     'needs ssh-keygen, flock and bash')
+class LocalCiRun(unittest.TestCase):
+    """`scripts/local-ci.sh` gives the same result whatever its stdin (#104). Bash run with `-c`
+    takes a socket on stdin for an ssh session and, at SHLVL below 2, sources /etc/bashrc and
+    ~/.bashrc, which reset PATH. `nix develop --ignore-environment` drops SHLVL, and an agent's
+    shell tool hands some commands a socket as stdin, so the dev shell's cargo went missing at
+    random. Here a stand-in nix runs the checks as `nix develop --ignore-environment` would, a
+    stand-in ci-checks.sh needs the dev shell's cargo, and ~/.bashrc empties PATH."""
+
+    def setUp(self):
+        self.tmp = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        home, dev, fake = self.tmp / 'home', self.tmp / 'dev-shell', self.tmp / 'fake-bin'
+        for d in (home / '.config/serenlink', dev, fake):
+            d.mkdir(parents=True)
+        self.bashrc_ran = self.tmp / 'bashrc-ran'
+        (home / '.bashrc').write_text(
+            f'touch {shlex.quote(str(self.bashrc_ran))}\nPATH=/no-such-dir\n')
+        subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-C', 'test',
+                        '-f', str(home / '.config/serenlink/local-ci_ed25519')], check=True)
+        self.exe(dev / 'cargo', '#!/bin/sh\n')
+        # `nix develop path:SRC --ignore-environment --keep VAR... -c CMD...`: CMD with only the
+        # kept variables, no SHLVL, and the dev shell's PATH.
+        self.exe(fake / 'nix', '#!/usr/bin/env bash\nshift 2\nkept=()\n'
+                 'while [ "$1" != -c ]; do\n'
+                 '  if [ "$1" = --keep ]; then kept+=("$2=${!2}"); shift; fi\n  shift\ndone\n'
+                 'shift\nexec env -i "${kept[@]}" PATH="$DEV_PATH" "$@"\n')
+        path = f'{fake}:{os.environ["PATH"]}'
+        self.env = {
+            'PATH': path, 'DEV_PATH': f'{dev}:{path}', 'HOME': str(home),
+            'XDG_CACHE_HOME': str(self.tmp / 'cache'), 'GIT_CONFIG_NOSYSTEM': '1',
+            'GIT_AUTHOR_NAME': 'a', 'GIT_AUTHOR_EMAIL': 'a@example.invalid',
+            'GIT_COMMITTER_NAME': 'a', 'GIT_COMMITTER_EMAIL': 'a@example.invalid',
+        }
+        self.repo = self.tmp / 'repo'
+        self.git('init', '-q', '--bare', str(self.tmp / 'origin.git'), cwd=self.tmp)
+        self.git('clone', '-q', str(self.tmp / 'origin.git'), str(self.repo), cwd=self.tmp)
+        self.exe(self.repo / 'scripts/ci-checks.sh',
+                 '#!/usr/bin/env bash\n'
+                 'command -v cargo >/dev/null || { echo "no cargo" >&2; exit 1; }\n')
+        self.git('add', '.')
+        self.git('commit', '-q', '-m', 'c')
+
+    @staticmethod
+    def exe(path, text):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        path.chmod(0o755)
+
+    def git(self, *args, cwd=None):
+        return subprocess.run(['git', *args], cwd=cwd or self.repo, env=self.env, check=True,
+                              capture_output=True, text=True).stdout.strip()
+
+    def over_a_socket(self, *args):
+        """Run args with a connected socket as stdin, as an ssh session (or a shell tool) has."""
+        a, b = socket.socketpair()
+        with a, b:
+            return subprocess.run(args, stdin=a, cwd=self.repo, env=self.env,
+                                  capture_output=True, text=True)
+
+    def test_the_checks_read_no_bashrc_whatever_stdin(self):
+        # The setup can fail: bash, started as the dev shell starts it, reads ~/.bashrc.
+        self.over_a_socket('env', '-i', f'HOME={self.env["HOME"]}', 'bash', '-c', 'true')
+        self.assertTrue(self.bashrc_ran.exists(),
+                        'bash reads no ~/.bashrc here: this shows nothing')
+        self.bashrc_ran.unlink()
+
+        head = self.git('rev-parse', 'HEAD')
+        r = self.over_a_socket(str(VERIFY.parent / 'local-ci.sh'))
+        self.assertFalse(self.bashrc_ran.exists(), "the checks' shell read ~/.bashrc")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('local CI: passed', r.stdout)
+        # Re-signed: a new commit with the same tree.
+        self.assertNotEqual(self.git('rev-parse', 'HEAD'), head)
+        self.assertEqual(self.git('rev-parse', 'HEAD^{tree}'),
+                         self.git('rev-parse', f'{head}^{{tree}}'))
+
 
 if __name__ == '__main__':
     unittest.main()
