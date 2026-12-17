@@ -428,7 +428,7 @@ class LocalCiRun(unittest.TestCase):
             d.mkdir(parents=True)
         self.bashrc_ran = self.tmp / 'bashrc-ran'
         (home / '.bashrc').write_text(
-            f'touch {shlex.quote(str(self.bashrc_ran))}\nPATH=/no-such-dir\n')
+            f': > {shlex.quote(str(self.bashrc_ran))}\nPATH=/no-such-dir\n')
         subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-C', 'test',
                         '-f', str(home / '.config/serenlink/local-ci_ed25519')], check=True)
         self.exe(dev / 'cargo', '#!/bin/sh\n')
@@ -473,7 +473,8 @@ class LocalCiRun(unittest.TestCase):
 
     def test_the_checks_read_no_bashrc_whatever_stdin(self):
         # The setup can fail: bash, started as the dev shell starts it, reads ~/.bashrc.
-        self.over_a_socket('env', '-i', f'HOME={self.env["HOME"]}', 'bash', '-c', 'true')
+        self.over_a_socket('env', '-i', f'HOME={self.env["HOME"]}', f'PATH={self.env["DEV_PATH"]}',
+                           'bash', '-c', 'true')
         self.assertTrue(self.bashrc_ran.exists(),
                         'bash reads no ~/.bashrc here: this shows nothing')
         self.bashrc_ran.unlink()
