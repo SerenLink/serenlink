@@ -17,7 +17,7 @@ use sl_proto::v2::identity::IdentityCert;
 use sl_proto::v2::refusal::Refusal;
 use sl_proto::v2::release::Roles;
 use sl_proto::v2::signed::{Kind, seal_one};
-use sl_proto::v2::trust::{DeviceFloor, DeviceRevocation, Thresholds, TrustStore};
+use sl_proto::v2::trust::{DeviceRevocation, FloorStep, Thresholds, TrustStore};
 use sl_proto::value::Value;
 
 fn blocks(n: u64, first_seq: u64) -> Vec<SealedBlock> {
@@ -169,7 +169,7 @@ fn a_third_party_checks_frame_device_identity_and_store() {
         revoked_identity_serials: vec![],
         min_full_version: 2,
         appliance_tls_root: None,
-        device_floor: None,
+        device_floor: vec![],
         revoked_devices: vec![DeviceRevocation {
             serial: 13,
             from_ms: 5_000,
@@ -213,10 +213,10 @@ fn a_third_party_checks_frame_device_identity_and_store() {
     // A floor at serial 13 from 3,000 ms revokes serial 12 from then: data registered before
     // keeps its standing.
     let floored = TrustStore {
-        device_floor: Some(DeviceFloor {
+        device_floor: vec![FloorStep {
             serial: 13,
             from_ms: 3_000,
-        }),
+        }],
         ..store.clone()
     };
     let below = device_cert([7; 16], 12);

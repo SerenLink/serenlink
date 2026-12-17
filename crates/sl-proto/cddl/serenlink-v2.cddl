@@ -26,7 +26,7 @@ trust-store = {
   7 => u32,                         ; min_full_version
   ? 8 => bstr .size (1..2048),      ; appliance TLS root, DER
   9 => [0*256 device-revocation],
-  ? 10 => device-floor,             ; absent: no floor
+  ? 10 => [1*32 device-floor-step], ; device floor; absent: no floor
   extensions
 }
 
@@ -34,11 +34,13 @@ trust-store = {
 ; from-ms keep their standing.
 device-revocation = [serial: uint, from-ms: uint]
 
-; Every device certificate below serial is revoked from from-ms. CDDL cannot state
-; it, but a store refuses (spec 1.5) to list a revocation its own floor covers (a
-; serial below the floor's, from the floor's from-ms or later), and a revoked
-; identity serial below min_identity_serial.
-device-floor = [serial: uint .ge 1, from-ms: uint]
+; A device serial is revoked from the from-ms of the first floor step whose serial is
+; above it; above the last step the floor does not revoke it. Up to 32 steps: one a
+; year compacts revocations for 32 years before two must merge. CDDL cannot state
+; it, but a store refuses (spec 1.5) steps not strictly ascending in both serial and
+; from-ms, a listed device revocation its own floor covers (revoked by the floor from
+; its from-ms or earlier), and a revoked identity serial below min_identity_serial.
+device-floor-step = [serial: uint .ge 1, from-ms: uint]
 
 release-key = {
   1 => bstr .size 32,               ; Ed25519 public key
