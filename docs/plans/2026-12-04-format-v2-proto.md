@@ -965,6 +965,8 @@ git commit -m "sl-proto: hybrid release keys, Ed25519 + SLH-DSA-SHA2-128s"
 
 > **Amended 2026-12-16 (#90).** A COSE_Sign has one or more signers (spec 1.1; RFC 9052 §4.1 makes `signatures` `[+ COSE_Signature]`), but coset decodes an empty `signatures` array, and `parse_multi` did not check: `payload_unverified` returned the payload of an object no one signed, and `open_multi` refused it only on the threshold. `parse_multi` now refuses an empty array as `Malformed`, beside its other checks of the object's shape (a non-empty unprotected header, a detached payload), so every caller refuses it the same way: `payload_unverified`, `open_multi` at any threshold, and through them `TrustStore::{open_baseline, open_pinned, accept_successor}`, `Manifest::open` and `IdentityCert::open`. The Python verifier (Task 15) already refuses it. The code below includes it; the tests are `a_cose_sign_with_no_signatures_is_malformed` and `every_cose_sign_object_with_no_signatures_is_malformed` in `v2_signed.rs` in the repository.
 
+> **Amended 2026-12-17 (#111, owner's decision).** The encoder refuses what every reader refuses (#90): `seal_multi` returns `Result<Vec<u8>, Refusal>` and refuses an empty signer list as `Malformed` before signing anything, without panicking, instead of writing a COSE_Sign with no signatures. The `sign` of `TrustStore`, `Manifest` and `IdentityCert` (Tasks 5–7) return its result, and their callers in this plan (Tasks 4–7, 10, 12 and 13) unwrap it. The committed vectors' bytes are unchanged. The code below does not include it; `signed.rs` in the repository is the reference, and the test is `sealing_with_no_signers_is_refused` in `v2_signed.rs`.
+
 - [ ] **Step 1: Write the failing test**
 
 Create `crates/sl-proto/tests/v2_signed.rs`:
@@ -1571,6 +1573,8 @@ git commit -m "sl-proto: COSE envelope with crit, format and hybrid thresholds"
 
 > **Amended 2026-12-16 (#73, owner's decisions on #37 questions 2–4).** Spec 1.5 now states three more rules, and the code enforces them. **One encoding:** `from_payload` refuses an explicit `valid_from` of 0 (key 4) and a revocation list not strictly ascending by serial (key 6, and key 9 by its serial) as `NonCanonical`, so `from_payload(b)?.to_payload() == b` for every accepted `b` without extension keys (1000 and up, which it ignores). **Windows on log keys only:** a `valid_from` or `valid_until` on a key without the `log` role is `Malformed`. **Revocation only grows:** `accept_successor` refuses, as `Malformed`, a successor whose `min_identity_serial` is below the current store's, that drops a revoked identity serial not below its own `min_identity_serial`, or that drops a device revocation or moves its `from_ms` later; it checks this after `NotNewer` and before the successor's own signatures. Owner's decisions on PR #106 (2026-12-16): the refusal stays `Malformed` (code 1), and a device revocation's `from_ms` may move earlier, which is growth, never later. Interfaces are unchanged. The code below does not include it; `trust.rs` and `v2_trust.rs` in the repository are the reference, and the tests are `an_explicit_valid_from_of_zero_is_non_canonical`, `revoked_identity_serials_out_of_order_or_repeated_are_non_canonical`, `revoked_devices_out_of_serial_order_or_repeated_are_non_canonical`, `a_window_on_a_key_without_the_log_role_is_refused`, the property test `every_accepted_store_payload_is_its_stores_encoding` (an accepted payload re-encodes to its bytes and its revocation lists are strictly ascending), `min_identity_serial_never_falls`, `a_revoked_identity_serial_leaves_only_below_the_new_minimum` and `a_device_revocation_is_never_dropped_nor_moved_later`.
 
+> **Amended 2026-12-17 (#111, owner's decision).** `TrustStore::sign` returns `Result<Vec<u8>, Refusal>`, `seal_multi`'s result (Task 4's #111 amendment): an empty signer list is `Malformed`. The code below returns `Vec<u8>`, and its tests take the bytes without unwrapping; `trust.rs` and `v2_trust.rs` in the repository unwrap them.
+
 - [ ] **Step 1: Write the failing test**
 
 Create `crates/sl-proto/tests/v2_trust.rs`:
@@ -2083,6 +2087,8 @@ git commit -m "sl-proto: v2 trust store with roles, thresholds, freshness and lo
 - Consumes: `trust::TrustStore`, `signed`, `cbor`, `crate::artifact::ArtifactKind` (`from_u32`, `max_size`).
 - Produces: `manifest::{MAX_MANIFEST_BYTES, MAX_HARDWARE_ID_LEN, role_for, Manifest}`; `Manifest { kind: ArtifactKind, version: u32, hardware_id: String, size: u64, sha256: [u8; 32], protocol_versions: Vec<u32>, fresh_until_ms: Option<u64> }` with `to_payload`, `from_payload`, `sign(&self, &[&ReleaseSecret]) -> Vec<u8>`, `open(&[u8], &TrustStore, &str /* hardware id */, Option<u32> /* installed version */, Option<u64> /* now, UTC ms */) -> Result<Manifest, Refusal>` (a version not above the installed one is `NotNewer`: anti-rollback), `body_matches(&self, &[u8]) -> bool`, `max_body(ArtifactKind) -> u64` (a Trust artifact is capped at the v2 trust store's 32 KiB, not v1's limit).
 
+> **Amended 2026-12-17 (#111, owner's decision).** `Manifest::sign` returns `Result<Vec<u8>, Refusal>`, `seal_multi`'s result (Task 4's #111 amendment): an empty signer list is `Malformed`. The code below returns `Vec<u8>`, and its tests take the bytes without unwrapping; `manifest.rs` and `v2_manifest.rs` in the repository unwrap them.
+
 - [ ] **Step 1: Write the failing test**
 
 Create `crates/sl-proto/tests/v2_manifest.rs`:
@@ -2373,6 +2379,8 @@ git commit -m "sl-proto: v2 release manifests with hardware id, protocol version
 **Interfaces:**
 - Consumes: `trust::TrustStore`, `signed`, `cbor`, `crate::auth::Signer`.
 - Produces: `identity::{MAX_IDENTITY_CERT_BYTES, IdentityCert}`; `IdentityCert { public_key: [u8; 32], hostnames: Vec<String>, serial: u64, hardware_ids: Vec<String> }` with `to_payload`, `from_payload`, `sign(&self, &[&ReleaseSecret]) -> Vec<u8>`, `open(&[u8], &TrustStore, Option<&str>, Option<&str>) -> Result<IdentityCert, Refusal>`. `device_cert::{MAX_DEVICE_CERT_BYTES, DeviceCert}`; `DeviceCert { public_key: [u8; 32], device_id: [u8; 16], hardware_id: String, serial: u64 }` with `to_payload`, `from_payload`, `sign(&self, &dyn Signer) -> Vec<u8>`, `open(&[u8], &[u8; 32]) -> Result<DeviceCert, Refusal>`.
+
+> **Amended 2026-12-17 (#111, owner's decision).** `IdentityCert::sign` returns `Result<Vec<u8>, Refusal>`, `seal_multi`'s result (Task 4's #111 amendment): an empty signer list is `Malformed`. The code below returns `Vec<u8>`, and its tests take the bytes without unwrapping; `identity.rs` and `v2_certs.rs` in the repository unwrap them.
 
 - [ ] **Step 1: Write the failing test**
 
@@ -3800,6 +3808,8 @@ git commit -m "sl-proto: block codec v2 with bit packing, decimal scaling, heart
 
 > **Amended 2026-12-16 (#52).** The code below maps each sample to UTC by scanning every anchor, O(samples × anchors): at the record cap, about 8 × 10^8 anchor visits for one frame, which a gateway or verifier spends on any device owner's frame. `summarise` now sorts the valid anchors once by (boot, mono), stably, and finds each sample's anchor with one `partition_point`: O((anchors + samples) · log anchors). Which anchor a sample maps to is unchanged, ties included: the latest anchor of its boot at or before it, the last in the frame of those tied on mono; else the earliest, the first of those tied. `frame.rs` in the repository is the reference. `v2_frame.rs` keeps the code below as `reference_summary`, and checks the summary against it in `anchors_tied_on_mono_resolve_in_frame_order`, `the_summary_equals_the_reference_over_many_anchors_and_samples` and the property test `the_summary_equals_the_reference`; `a_frame_at_its_record_cap_of_anchors_and_samples_is_summarised` runs the worst case.
 
+> **Amended 2026-12-17 (#111, owner's decision).** `IdentityCert::sign` returns a `Result` (Task 4's #111 amendment); the test code below takes its bytes without unwrapping, and `v2_frame.rs` in the repository unwraps them.
+
 - [ ] **Step 1: Write the failing test**
 
 Create `crates/sl-proto/tests/v2_frame.rs`:
@@ -4686,6 +4696,8 @@ git commit -m "sl-proto: RFC 9162 Merkle tree with inclusion and consistency pro
 
 > **Amended 2026-12-15 (#71).** Checkpoints, receipts and statements are parsed with `signed::from_tagged` (Task 4's amendment), and the inclusion proof is read with `cbor::read`, so each is bounded at `MAX_DEPTH` before anything recurses over it. The code below includes it; the tests are `a_receipt_proof_nested_beyond_the_bound_is_malformed` and `a_statement_nested_beyond_the_bound_is_malformed` in `v2_evidence.rs` in the repository.
 
+> **Amended 2026-12-17 (#111, owner's decision).** `IdentityCert::sign` returns a `Result` (Task 4's #111 amendment); the test helper `world` below takes its bytes without unwrapping, and `tests/common/mod.rs` in the repository unwraps them.
+
 - [ ] **Step 1: Extend the test helpers**
 
 Replace `crates/sl-proto/tests/common/mod.rs` with:
@@ -5519,6 +5531,8 @@ git commit -m "sl-proto: log checkpoints, COSE receipts and evidence verificatio
 - Produces: the committed vector files listed in the README (Step 4), read by Task 15's Python verifier: `trust-store.cose` and its pin `trust-store.pin`, `identity-cert.cose`, `device-cert.evidence.cose`, `evidence.cose`, `anchor.cbor` (and the others).
 
 > **Amended 2026-12-16 (#58).** `tests/v2_vectors.rs` in the repository is the reference for Step 2. Every vector a library decoder reads also opens through it, so a vector the library refuses cannot be committed. Each opens to what it was built from: the trust store against its pin, equal to `common::world`'s; the release manifest (`Manifest::open`), equal to `manifest()`; both certificates, equal to what `world` certifies under its keys; the frame (`frame::open`, since a frame's payload has no decoder of its own), with `signed_frame`'s header; the checkpoint (`Checkpoint::open`), whose root is that of genesis and the two log entry files, which are in turn the entries of the committed certificate and frame; and `block.bin` (`Block::decode_bounded` up to `MAX_FRAME_RECORDS`, equal to the block built and re-encoding to its bytes; the CDDL check does not cover it). Each `*.payload.cbor` decodes with its object's `from_payload` to what `open` returns, and is the payload of its signed file; `checkpoint.protected.cbor` is the checkpoint's protected header. Regeneration takes `SL_REGEN_VECTORS=1` only (the code below took any value, `0` included), and writes every file once per process, in `dir()`, before any test in it reads one: the code below wrote in `committed_vectors_match` while the evidence test read the same files in parallel. Under nextest each test is its own process and rewrites the set with the same bytes, so each file is written aside and renamed into place, whole; a failed write or rename removes its side file. Step 3's run now has 10 tests pass, not 3.
+
+> **Amended 2026-12-17 (#111, owner's decision).** `TrustStore::sign` and `Manifest::sign` return a `Result` (Task 4's #111 amendment); the code below takes their bytes without unwrapping, and `v2_vectors.rs` in the repository unwraps them. The vectors' bytes are unchanged.
 
 - [ ] **Step 1: Write the schema**
 
