@@ -196,32 +196,41 @@ payload must fit):
 | `release_keys` | `[{ed25519_pub, slhdsa_pub, roles, valid_from?, valid_until?}]`, up to 6; roles: `trust`, `firmware`, `tables`, `config`, `identity`, `log`. A key holding `log` holds no other role: it is the online log key (section 3.5), never a release key. Only a log key carries a validity window (UTC ms), which bounds the checkpoints it may sign; a window on any other key is refused, since nothing would hold it. A `valid_from` of 0 is written by leaving the field out. No two keys share a half |
 | `thresholds` | per role, between 1 and the number of keys holding that role; 1 today |
 | `min_identity_serial`, `revoked_identity_serials` | identity certificate revocation, up to 64, strictly ascending |
-| `revoked_devices`, `device_floor` | device certificate revocation. `revoked_devices` is `[[serial, from_ms]]`, up to 256, strictly ascending by serial, each revocation effective from `from_ms`. `device_floor`, optional, is one `[serial, from_ms]` with a serial of at least 1: every device certificate below its serial is revoked from its `from_ms`, as if each were listed with that time; absent, there is no floor. Frames registered before a revocation's or the floor's `from_ms` keep their standing, which only a receipted registration time can show; without one the device is refused |
+| `revoked_devices`, `device_floor` | device certificate revocation. `revoked_devices` is `[[serial, from_ms]]`, up to 256, strictly ascending by serial, each revocation effective from `from_ms`. `device_floor`, optional, is a list of 1 to 32 steps `[serial, from_ms]`, strictly ascending in serial and in `from_ms`, the first serial at least 1: a device serial is revoked from the `from_ms` of the first step whose serial is above it, as if it were listed with that time, and above the last step the floor does not revoke it; absent, there is no floor. Frames registered before a revocation's or the floor's `from_ms` keep their standing, which only a receipted registration time can show; without one the device is refused. 32 steps, one a year, compact revocations for 32 years before two steps must merge |
 | `min_full_version` | the oldest protocol version given full service (section 4.3) |
 | `appliance_tls_root` | DER, ECDSA P-256 (section 5.2); absent until the appliance exists |
 
-A store has one encoding: the same keys and the same set of revocations are written one way
-only. An explicit `valid_from` of 0, a `device_floor` at serial 0 (which revokes nothing), a
-revocation list out of order or repeating a serial, or a listed revocation the store already makes
-(an identity serial below its `min_identity_serial`; a device revocation its `device_floor`
-covers, one below the floor's serial from the floor's `from_ms` or later) is refused as
-non-canonical (section 7), so a store decoded and encoded again gives back the bytes received,
-extension keys aside.
+A store has one encoding: the same keys and the same listed revocations are written one way only.
+An explicit `valid_from` of 0, an empty `device_floor` or one with a step at serial 0 (which
+revokes nothing), floor steps not strictly ascending in both serial and `from_ms` (a lower step
+whose `from_ms` is not earlier than a higher step's adds nothing), a revocation list out of order
+or repeating a serial, or a listed revocation the store already makes (an identity serial below
+its `min_identity_serial`; a device revocation its `device_floor` covers, one the floor revokes
+from that revocation's `from_ms` or earlier) is refused as non-canonical (section 7), so a store
+decoded and encoded again gives back the bytes received, extension keys aside. Revocations that
+are listed one by one stay legal even where a floor would make the same ones: the rule is about
+how a list is written, not which revocations a store chooses to compact.
 
 A successor store is accepted only if it meets the current store's `trust` threshold **and** its
 own, as TUF requires of a new root, so a store cannot name keys that never signed it. Revocation
 only grows: a successor's `min_identity_serial` is never below the current store's, and a serial
-leaves `revoked_identity_serials` only once it is below the successor's `min_identity_serial`. A
-successor keeps the current store's `device_floor`, if it has one, with a serial no lower and a
-`from_ms` no later; a device revocation's `from_ms` never moves later, and the revocation leaves
+leaves `revoked_identity_serials` only once it is below the successor's `min_identity_serial`.
+Every device serial the current `device_floor` revokes, the successor's revokes from the same
+time or earlier; since the time a floor revokes a serial from never falls as the serial rises, it
+is enough that for each current step `[s, t]` the successor revokes serial `s − 1` from `t` or
+earlier. A device revocation's `from_ms` never moves later, and the revocation leaves
 `revoked_devices` only once the successor's `device_floor` covers it. Moving a `from_ms` earlier
-is growth. So the lists' caps bound one store, not a fleet's lifetime: raising the minimum or the
-floor compacts the revocations below it, and revokes every certificate below it, revoked before or
-not. The floor revokes from its `from_ms`, as a listed revocation does, so frames registered
-before it keep their standing (ADR 0013). A device starts from the store in its firmware. A third
-party starts from a **pinned root**: the SHA-256 of SerenLink's first trust store, published out
-of band (on the public edge repository and the website, and given to insurers with the verifier),
-never taken from the evidence; it then follows each successor in turn.
+is growth. So the lists' caps bound one store, not a fleet's lifetime: a new step compacts the
+revocations below its serial, and revokes every certificate below it and above the step before,
+revoked before or not, from its own `from_ms`, so frames registered before that keep their
+standing (ADR 0013, ADR 0017). When the floor is full, two adjacent steps `[s1, t1]` and
+`[s2, t2]` may merge into `[s2, t1]`, which is growth: the operator accepts that serials from
+`s1` to below `s2` lose the standing of frames registered from `t1` to before `t2`.
+
+A device starts from the store in its firmware. A third party starts from a **pinned root**: the
+SHA-256 of SerenLink's first trust store, published out of band (on the public edge repository
+and the website, and given to insurers with the verifier), never taken from the evidence; it then
+follows each successor in turn.
 
 **Release manifest** (cap 10 KiB): kind, version, hardware id, size, SHA-256 of the body, the
 protocol versions the firmware speaks, `fresh_until` for tables and config. A version not above
@@ -235,7 +244,9 @@ scope in format 2; if they come, it is as an optional payload key omitted when e
 certificates without fleets stay valid on every device.
 
 **Device certificate** (cap 1 KiB, new): device public key, device id, hardware id, serial,
-issued by the server identity key at pairing. It binds a device, not a boat: resale changes the
+issued by the server identity key at pairing. Serials are assigned in ascending order at pairing
+and are unique across every identity under the trust store chain, so a lower serial is an older
+certificate: the `device_floor` relies on it. It binds a device, not a boat: resale changes the
 owner, never the certificate. Ownership history lives on the server (server spec).
 
 ### 1.6 Library
@@ -527,9 +538,10 @@ its current trust and artifacts:
   malformed;
 - a trust store successor that revokes less than the current store: a lower
   `min_identity_serial`, a revoked identity serial dropped at or above the successor's
-  `min_identity_serial`, a `device_floor` dropped, lowered or moved later, or a device revocation
-  moved later or dropped where the successor's `device_floor` does not cover it (section 1.5),
-  refused as malformed;
+  `min_identity_serial`, a successor's `device_floor` that revokes some serial later than the
+  current store's does (dropped, lowered or moved later), or a device revocation moved later or
+  dropped where the successor's `device_floor` does not cover it (section 1.5), refused as
+  malformed;
 - a payload nested more than 16 levels deep (section 1.2), refused as malformed;
 - a tag 2 or 3 (a bignum) over anything but a byte string (section 1.2), refused as malformed;
 - a block define with a `scale` on a signal that is not F32 or F64, or beyond ±18 (section 3.1),
