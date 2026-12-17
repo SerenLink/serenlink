@@ -8,6 +8,7 @@ import contextlib
 import hashlib
 import importlib.util
 import io
+import random
 import shutil
 import subprocess
 import sys
@@ -375,7 +376,8 @@ class Store(unittest.TestCase):
         self.assertEqual(ve.parse_store(store([key(1)], extra={10: [[1, 5]]}))[0][10], [[1, 5]])
 
     def test_device_floor_steps_not_ascending_in_serial_and_time(self):
-        # A lower step whose from_ms is not earlier than a higher step's adds nothing.
+        # A lower step whose from_ms is not earlier than a higher step's would revoke lower serials
+        # later than higher ones: only ascending steps read the same as first step or any step.
         for floor in ([[5, 3000], [5, 6000]], [[5, 3000], [9, 3000]], [[5, 6000], [9, 3000]],
                       [[9, 3000], [5, 1000]], [[9, 6000], [5, 3000]]):
             with self.subTest(floor=floor):
@@ -476,6 +478,45 @@ class Successor(unittest.TestCase):
                 self.refuses(parsed(devices=(), floor=floor), "drops or delays a device revocation")
         for floor in (((8, 5000),), ((8, 1000),), ((5, 1000), (8, 5000))):
             ve.check_successor(self.current, parsed(devices=(), floor=floor))
+
+
+    def test_the_floor_and_list_checks_are_pointwise(self):
+        # check_successor checks the floor only at the top serial of each old step. The rule is
+        # pointwise: the new floor revokes every serial the old one does, no later, and each old
+        # revocation is still made, by the new floor or list, no later. Stores are built as
+        # parse_store leaves them, without its canonical checks, which check_successor does not need.
+        rng = random.Random(109)
+
+        def floor():
+            steps, serial, from_ms = [], 0, 0
+            for _ in range(rng.randrange(5)):
+                serial, from_ms = serial + rng.randrange(1, 4), from_ms + rng.randrange(1, 4)
+                steps.append([serial, from_ms])
+            return steps
+
+        def listed():
+            return sorted([serial, rng.randrange(16)] for serial in rng.sample(range(16), rng.randrange(5)))
+
+        def revoked_from(floor, devices, serial):
+            times = (ve.floor_from(floor, serial), dict((s, t) for s, t in devices).get(serial))
+            return min((t for t in times if t is not None), default=None)
+
+        def no_later(new, old):
+            return old is None or (new is not None and new <= old)
+
+        for _ in range(2000):
+            old_floor, new_floor, old_list, new_list = floor(), floor(), listed(), listed()
+            top = max((serial for serial, _ in old_floor + new_floor), default=0)
+            pointwise = all(no_later(ve.floor_from(new_floor, s), ve.floor_from(old_floor, s)) for s in range(top + 2)) \
+                and all(no_later(revoked_from(new_floor, new_list, s), t) for s, t in old_list)
+            old = {1: 1, 5: 0, 6: [], 9: old_list, **({10: old_floor} if old_floor else {})}
+            new = {1: 2, 5: 0, 6: [], 9: new_list, **({10: new_floor} if new_floor else {})}
+            try:
+                ve.check_successor(old, new)
+                grows = True
+            except ve.Refused:
+                grows = False
+            self.assertEqual(grows, pointwise, (old, new))
 
 
 class Device(unittest.TestCase):
