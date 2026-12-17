@@ -117,8 +117,8 @@ pub fn verify_inclusion(leaf: &Hash, index: u64, size: u64, path: &[Hash], root:
     root_from_inclusion(leaf, index, size, path).as_ref() == Some(root)
 }
 
-/// RFC 9162 2.1.4.2. Equal sizes need equal roots and an empty proof; the empty tree, whose
-/// root is `empty_root()`, is consistent with every tree.
+/// RFC 9162 2.1.4.2. Equal sizes need equal roots and an empty proof; the empty tree is
+/// consistent with every tree, given `empty_root()` as its root and an empty proof.
 pub fn verify_consistency(
     old_size: u64,
     old_root: &Hash,
