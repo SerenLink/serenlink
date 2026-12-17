@@ -200,16 +200,18 @@ payload must fit):
 | `min_full_version` | the oldest protocol version given full service (section 4.3) |
 | `appliance_tls_root` | DER, ECDSA P-256 (section 5.2); absent until the appliance exists |
 
-A store has one encoding: the same keys and the same listed revocations are written one way only.
-An explicit `valid_from` of 0, an empty `device_floor` or one with a step at serial 0 (which
-revokes nothing), floor steps not strictly ascending in both serial and `from_ms` (a lower step
-whose `from_ms` is not earlier than a higher step's adds nothing), a revocation list out of order
-or repeating a serial, or a listed revocation the store already makes (an identity serial below
-its `min_identity_serial`; a device revocation its `device_floor` covers, one the floor revokes
-from that revocation's `from_ms` or earlier) is refused as non-canonical (section 7), so a store
-decoded and encoded again gives back the bytes received, extension keys aside. Revocations that
-are listed one by one stay legal even where a floor would make the same ones: the rule is about
-how a list is written, not which revocations a store chooses to compact.
+A store has one encoding: the same keys and the same listed revocations are written one way only. An
+explicit `valid_from` of 0, an empty `device_floor` or one with a step at serial 0 (which revokes
+nothing), floor steps not strictly ascending in both serial and `from_ms` (a lower step whose
+`from_ms` is not earlier than a higher step's would make the floor revoke lower serials later than
+higher ones, and only on ascending steps does "the first step above a serial" give the same time as
+"any step above it"), a revocation list out of order or repeating a serial, or a listed revocation
+the store already makes (an identity serial below its `min_identity_serial`; a device revocation its
+`device_floor` covers, one the floor revokes from that revocation's `from_ms` or earlier) is refused
+as non-canonical (section 7), so a store decoded and encoded again gives back the bytes received,
+extension keys aside. Revocations that are listed one by one stay legal even where a floor would
+make the same ones: the rule is about how a list is written, not which revocations a store chooses
+to compact.
 
 A successor store is accepted only if it meets the current store's `trust` threshold **and** its
 own, as TUF requires of a new root, so a store cannot name keys that never signed it. Revocation
@@ -221,11 +223,11 @@ is enough that for each current step `[s, t]` the successor revokes serial `s âˆ
 earlier. A device revocation's `from_ms` never moves later, and the revocation leaves
 `revoked_devices` only once the successor's `device_floor` covers it. Moving a `from_ms` earlier
 is growth. So the lists' caps bound one store, not a fleet's lifetime: a new step compacts the
-revocations below its serial, and revokes every certificate below it and above the step before,
-revoked before or not, from its own `from_ms`, so frames registered before that keep their
-standing (ADR 0013, ADR 0017). When the floor is full, two adjacent steps `[s1, t1]` and
-`[s2, t2]` may merge into `[s2, t1]`, which is growth: the operator accepts that serials from
-`s1` to below `s2` lose the standing of frames registered from `t1` to before `t2`.
+revocations below its serial, and revokes every certificate below it and at or above the step
+before's serial, revoked before or not, from its own `from_ms`, so frames registered before that
+keep their standing (ADR 0013, ADR 0017). Two adjacent steps `[s1, t1]` and `[s2, t2]` may merge
+into `[s2, t1]`, which is growth; an operator does so when the floor is full, and accepts that
+serials from `s1` to below `s2` lose the standing of frames registered from `t1` to before `t2`.
 
 A device starts from the store in its firmware. A third party starts from a **pinned root**: the
 SHA-256 of SerenLink's first trust store, published out of band (on the public edge repository
