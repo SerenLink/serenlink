@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Validate each committed CBOR vector against its rule in serenlink-v2.cddl with the
-# reference `cddl` tool (RFC 8610). Run: nix-shell -p cddl --run crates/sl-proto/cddl/check.sh
+# Validate each committed CBOR vector against its rule in serenlink-v2.cddl with the reference
+# `cddl` tool (RFC 8610), from the flake's pinned nixpkgs. Run it as CI does, from the repo root:
+#   nix shell --inputs-from . nixpkgs#cddl -c crates/sl-proto/cddl/check.sh
 # Every vectors/*.cbor file needs a line in `checks` below; one without fails the run.
 set -euo pipefail
 shopt -s nullglob

@@ -33,5 +33,7 @@ The anchor's tokens are placeholders, not RFC 3161 tokens: verifiers list tokens
 check them yet (spec 9).
 
 Regenerate only for an intended format change: `nix develop -c bash -c 'SL_REGEN_VECTORS=1 cargo test -p sl-proto --test v2_vectors'`.
-Validate against the schema: `crates/sl-proto/cddl/check.sh` (needs the `cddl` tool).
+Validate against the schema, as CI does, with the `cddl` tool from the flake's pinned nixpkgs:
+`nix shell --inputs-from . nixpkgs#cddl -c crates/sl-proto/cddl/check.sh`. Each `*.cbor` here
+needs a rule in that script's `checks`; one without fails the check.
 Check from Python: `tools/verify_evidence.py crates/sl-proto/vectors $(cat crates/sl-proto/vectors/trust-store.pin)`.
