@@ -166,6 +166,7 @@ fn a_third_party_checks_frame_device_identity_and_store() {
         release_keys: vec![release.public(Roles::ALL)],
         thresholds: Thresholds::ONE,
         min_identity_serial: 1,
+        identity_floor: vec![],
         revoked_identity_serials: vec![],
         min_full_version: 2,
         appliance_tls_root: None,
@@ -209,7 +210,17 @@ fn a_third_party_checks_frame_device_identity_and_store() {
         verify_chain(&frame, &device_cert([7; 16], 13), &any, &store).err(),
         Some(Refusal::Revoked)
     );
-    assert!(verify_chain_at(&frame, &device_cert([7; 16], 13), &any, &store, Some(4_999)).is_ok());
+    assert!(
+        verify_chain_at(
+            &frame,
+            &device_cert([7; 16], 13),
+            &any,
+            &store,
+            Some(4_999),
+            Some(0)
+        )
+        .is_ok()
+    );
     // A floor at serial 13 from 3,000 ms revokes serial 12 from then: data registered before
     // keeps its standing.
     let floored = TrustStore {
@@ -225,10 +236,32 @@ fn a_third_party_checks_frame_device_identity_and_store() {
         Some(Refusal::Revoked)
     );
     assert_eq!(
-        verify_chain_at(&frame, &below, &any, &floored, Some(3_000)).err(),
+        verify_chain_at(&frame, &below, &any, &floored, Some(3_000), Some(0)).err(),
         Some(Refusal::Revoked)
     );
-    assert!(verify_chain_at(&frame, &below, &any, &floored, Some(2_999)).is_ok());
+    assert!(verify_chain_at(&frame, &below, &any, &floored, Some(2_999), Some(0)).is_ok());
+    // An identity floor at serial 3 from 2,000 ms revokes identity 2 from then, for device
+    // certificates registered from then: the frame's own time does not count.
+    let retired = TrustStore {
+        identity_floor: vec![FloorStep {
+            serial: 3,
+            from_ms: 2_000,
+        }],
+        ..store.clone()
+    };
+    let cert = device_cert([7; 16], 12);
+    assert!(verify_chain_at(&frame, &cert, &any, &retired, Some(9_000), Some(1_999)).is_ok());
+    for cert_ms in [Some(2_000), None] {
+        assert_eq!(
+            verify_chain_at(&frame, &cert, &any, &retired, Some(9_000), cert_ms).err(),
+            Some(Refusal::Revoked),
+            "{cert_ms:?}"
+        );
+    }
+    assert_eq!(
+        verify_chain(&frame, &cert, &any, &retired).err(),
+        Some(Refusal::Revoked)
+    );
     // An identity scoped to other hardware cannot vouch for this device.
     let pi_only = identity_cert(vec!["pi-linux-arm64".into()]);
     assert_eq!(

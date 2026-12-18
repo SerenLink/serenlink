@@ -8,8 +8,8 @@ use sl_proto::v2::cbor::{self, bytes, map, uint};
 use sl_proto::v2::refusal::Refusal;
 use sl_proto::v2::release::{ReleaseSecret, Roles};
 use sl_proto::v2::trust::{
-    DeviceRevocation, FloorStep, MAX_FLOOR_STEPS, MAX_REVOKED_DEVICES, MAX_REVOKED_IDENTITIES,
-    MAX_TLS_ROOT_BYTES, MAX_TRUST_STORE_BYTES, Thresholds, TrustStore,
+    DeviceRevocation, FloorStep, MAX_FLOOR_STEPS, MAX_IDENTITY_FLOOR_STEPS, MAX_REVOKED_DEVICES,
+    MAX_REVOKED_IDENTITIES, MAX_TLS_ROOT_BYTES, MAX_TRUST_STORE_BYTES, Thresholds, TrustStore,
 };
 
 /// A device floor of `(serial, from_ms)` steps.
@@ -27,6 +27,7 @@ fn store(version: u64, keys: &[&ReleaseSecret]) -> TrustStore {
         release_keys: keys.iter().map(|k| k.public(Roles::ALL)).collect(),
         thresholds: Thresholds::ONE,
         min_identity_serial: 1,
+        identity_floor: vec![],
         revoked_identity_serials: vec![7],
         min_full_version: 2,
         appliance_tls_root: None,
@@ -120,7 +121,7 @@ fn a_verifier_starts_from_a_pinned_root() {
 fn a_full_store_signed_by_three_keys_fits_the_cap() {
     // The worst case: every list at its cap, every integer 9 bytes wide (2^32 and up, or a
     // u32 at its widest), a full TLS root, six keys and three hybrid signatures. It comes to
-    // 32,666 bytes of the 32,768.
+    // 33,277 bytes of the 33,792, both floors full.
     const WIDE: u64 = 1 << 32;
     let (a, b, c) = (secret(1), secret(2), secret(3));
     let mut s = store(u64::MAX, &[&a, &b, &c]);
@@ -135,6 +136,13 @@ fn a_full_store_signed_by_three_keys_fits_the_cap() {
         .map(|n| WIDE + n)
         .collect();
     s.min_full_version = u32::MAX;
+    // A full identity floor above the minimum (listed identities may lie in its steps).
+    s.identity_floor = (1..=MAX_IDENTITY_FLOOR_STEPS as u64)
+        .map(|n| FloorStep {
+            serial: WIDE + n,
+            from_ms: WIDE + n,
+        })
+        .collect();
     // A full floor, below the listed revocations.
     s.device_floor = (1..=MAX_FLOOR_STEPS as u64)
         .map(|n| FloorStep {
@@ -238,9 +246,10 @@ fn freshness_and_revocation() {
     let s = store(1, &[&a]);
     assert!(s.is_fresh(2_000_000_000_000));
     assert!(!s.is_fresh(2_000_000_000_001));
-    assert!(s.identity_ok(1));
-    assert!(!s.identity_ok(0));
-    assert!(!s.identity_ok(7));
+    // Below the minimum or listed: revoked whatever the registration time.
+    assert!(s.identity_ok(1, None));
+    assert!(!s.identity_ok(0, Some(0)));
+    assert!(!s.identity_ok(7, Some(0)));
     // Device serial 7 is revoked from 5,000 ms: earlier data stands, later or unknown does not.
     assert!(s.device_ok(7, Some(4_999)));
     assert!(!s.device_ok(7, Some(5_000)));
@@ -289,6 +298,40 @@ fn each_serial_is_floored_from_the_first_step_above_it() {
         assert!(!s.device_ok(serial, None));
     }
     assert!(s.device_ok(9, None));
+}
+
+#[test]
+fn an_identity_below_the_floor_is_refused_from_its_from_ms() {
+    // The identity floor reads as `[[min_identity_serial, 0]] ++ identity_floor`: below 1
+    // revoked whatever the time, 1 to 4 from 3,000 ms, 5 to 8 from 6,000 ms, 9 and up not by
+    // the floor.
+    let a = secret(1);
+    let mut s = store(1, &[&a]);
+    s.revoked_identity_serials = vec![];
+    s.identity_floor = floor(&[(5, 3_000), (9, 6_000)]);
+    assert_eq!(TrustStore::from_payload(&s.to_payload()), Ok(s.clone()));
+    assert_eq!(s.identity_floor_from(0), Some(0));
+    assert_eq!(s.identity_floor_from(1), Some(3_000));
+    assert_eq!(s.identity_floor_from(4), Some(3_000));
+    assert_eq!(s.identity_floor_from(5), Some(6_000));
+    assert_eq!(s.identity_floor_from(8), Some(6_000));
+    assert_eq!(s.identity_floor_from(9), None);
+    assert!(!s.identity_ok(0, Some(0)));
+    for serial in [1, 4] {
+        assert!(s.identity_ok(serial, Some(2_999)));
+        assert!(!s.identity_ok(serial, Some(3_000)));
+        assert!(!s.identity_ok(serial, None));
+    }
+    for serial in [5, 8] {
+        assert!(s.identity_ok(serial, Some(5_999)));
+        assert!(!s.identity_ok(serial, Some(6_000)));
+    }
+    assert!(s.identity_ok(9, None));
+    // A listed identity is revoked whatever the time, inside a step's range or not.
+    s.revoked_identity_serials = vec![3, 9];
+    assert_eq!(TrustStore::from_payload(&s.to_payload()), Ok(s.clone()));
+    assert!(!s.identity_ok(3, Some(0)));
+    assert!(!s.identity_ok(9, Some(0)));
 }
 
 /// The store's payload with `edit` applied to its outer map, re-encoded as it stands.
@@ -344,6 +387,11 @@ fn an_explicit_valid_from_of_zero_is_non_canonical() {
 /// The store's payload with key 10 set to `value`.
 fn with_floor(s: &TrustStore, value: Value) -> Vec<u8> {
     edited(s, |m| m.push((uint(10), value)))
+}
+
+/// The store's payload with key 11 set to `value`.
+fn with_identity_floor(s: &TrustStore, value: Value) -> Vec<u8> {
+    edited(s, |m| m.push((uint(11), value)))
 }
 
 /// Key 10's value for `(serial, from_ms)` steps.
@@ -456,6 +504,122 @@ fn a_device_floor_not_a_list_of_pairs_of_uints_is_malformed() {
     ] {
         assert_eq!(
             TrustStore::from_payload(&with_floor(&s, value.clone())),
+            Err(Refusal::Malformed),
+            "{value:?}"
+        );
+    }
+}
+
+#[test]
+fn an_identity_floor_empty_not_above_the_minimum_or_from_zero_is_non_canonical() {
+    // Read as `[[min_identity_serial, 0]] ++ identity_floor`, the device floor's rules apply:
+    // an empty floor is the store without it; a first step at or below the minimum revokes
+    // nothing more; a first step from 0 is the minimum written another way.
+    let a = secret(1);
+    let mut s = store(1, &[&a]);
+    s.revoked_identity_serials = vec![];
+    for min in [0, 1] {
+        s.min_identity_serial = min;
+        for value in [
+            steps(&[]),
+            steps(&[(0, 5)]),
+            steps(&[(min, 5)]),
+            steps(&[(min, 5), (3, 6)]),
+            steps(&[(3, 0)]),
+            steps(&[(3, 0), (5, 6)]),
+        ] {
+            assert_eq!(
+                TrustStore::from_payload(&with_identity_floor(&s, value.clone())),
+                Err(Refusal::NonCanonical),
+                "minimum {min}, {value:?}"
+            );
+        }
+        // The edit itself is sound: a first step above the minimum, from 1 ms.
+        let mut floored = s.clone();
+        floored.identity_floor = floor(&[(min + 1, 1)]);
+        assert_eq!(
+            floored.to_payload(),
+            with_identity_floor(&s, steps(&[(min + 1, 1)]))
+        );
+        assert_eq!(
+            TrustStore::from_payload(&with_identity_floor(&s, steps(&[(min + 1, 1)]))),
+            Ok(floored)
+        );
+    }
+}
+
+#[test]
+fn identity_floor_steps_not_strictly_ascending_in_serial_and_time_are_non_canonical() {
+    let a = secret(1);
+    let mut s = store(1, &[&a]);
+    s.revoked_identity_serials = vec![];
+    for f in [
+        floor(&[(5, 3_000), (5, 6_000)]),
+        floor(&[(5, 3_000), (9, 3_000)]),
+        floor(&[(5, 6_000), (9, 3_000)]),
+        floor(&[(9, 3_000), (5, 1_000)]),
+        floor(&[(9, 6_000), (5, 3_000)]),
+    ] {
+        s.identity_floor = f;
+        assert_eq!(
+            TrustStore::from_payload(&s.to_payload()),
+            Err(Refusal::NonCanonical),
+            "{:?}",
+            s.identity_floor
+        );
+    }
+    // Both floors at once, each with its own steps.
+    s.identity_floor = floor(&[(5, 3_000), (9, 6_000)]);
+    s.device_floor = floor(&[(2, 1_000)]);
+    s.revoked_devices = vec![];
+    assert_eq!(TrustStore::from_payload(&s.to_payload()), Ok(s));
+}
+
+#[test]
+fn an_identity_floor_over_the_cap_is_too_large() {
+    let a = secret(1);
+    let mut s = store(1, &[&a]);
+    s.revoked_identity_serials = vec![];
+    let n = MAX_IDENTITY_FLOOR_STEPS as u64;
+    s.identity_floor = (2..n + 2)
+        .map(|i| FloorStep {
+            serial: i,
+            from_ms: i,
+        })
+        .collect();
+    assert_eq!(TrustStore::from_payload(&s.to_payload()), Ok(s.clone()));
+    s.identity_floor.push(FloorStep {
+        serial: n + 2,
+        from_ms: n + 2,
+    });
+    assert_eq!(
+        TrustStore::from_payload(&s.to_payload()),
+        Err(Refusal::TooLarge)
+    );
+}
+
+#[test]
+fn an_identity_floor_not_a_list_of_pairs_of_uints_is_malformed() {
+    let a = secret(1);
+    let s = store(1, &[&a]);
+    let negative = Value::Integer((-1).into());
+    let big = Value::Tag(2, Box::new(Value::Bytes(vec![1, 0, 0, 0, 0, 0, 0, 0, 0])));
+    let one = |step| Value::Array(vec![step]);
+    for value in [
+        uint(5),
+        pair(uint(5), uint(1)),
+        one(uint(5)),
+        one(Value::Array(vec![uint(5)])),
+        one(Value::Array(vec![uint(5), uint(1), uint(2)])),
+        one(pair(negative.clone(), uint(1))),
+        one(pair(uint(5), negative)),
+        one(pair(Value::Bool(true), uint(1))),
+        one(pair(uint(5), Value::Bool(true))),
+        one(pair(big.clone(), uint(1))),
+        one(pair(uint(5), big)),
+    ] {
+        assert_eq!(
+            TrustStore::from_payload(&with_identity_floor(&s, value.clone())),
             Err(Refusal::Malformed),
             "{value:?}"
         );
@@ -615,6 +779,7 @@ proptest! {
         identities in proptest::collection::vec(0u64..6, 0..4),
         devices in proptest::collection::vec((0u64..12, 0u64..10), 0..4),
         floor in prop::option::of(floor_steps()),
+        identity_floor in prop::option::of(floor_steps()),
         tls_root in prop::option::of(0usize..3),
     ) {
         // The first key holds every release role, so the thresholds of 1 can be met.
@@ -655,6 +820,10 @@ proptest! {
             let steps = f.into_iter().map(|(s, t)| Value::Array(vec![uint(s), uint(t)]));
             (10, Value::Array(steps.collect()))
         }));
+        fields.extend(identity_floor.map(|f| {
+            let steps = f.into_iter().map(|(s, t)| Value::Array(vec![uint(s), uint(t)]));
+            (11, Value::Array(steps.collect()))
+        }));
         let payload = cbor::encode(&map(fields));
         if let Ok(store) = TrustStore::from_payload(&payload) {
             prop_assert_eq!(store.to_payload(), payload);
@@ -668,6 +837,15 @@ proptest! {
             prop_assert!(store.device_floor.first().is_none_or(|f| f.serial > 0));
             prop_assert!(store
                 .device_floor
+                .windows(2)
+                .all(|w| w[0].serial < w[1].serial && w[0].from_ms < w[1].from_ms));
+            // Its identity floor's steps rise above the minimum's step at time 0.
+            prop_assert!(store
+                .identity_floor
+                .first()
+                .is_none_or(|f| f.serial > store.min_identity_serial && f.from_ms > 0));
+            prop_assert!(store
+                .identity_floor
                 .windows(2)
                 .all(|w| w[0].serial < w[1].serial && w[0].from_ms < w[1].from_ms));
         }
@@ -847,6 +1025,108 @@ fn a_device_revocation_leaves_only_when_the_new_floor_covers_it() {
         floor(&[(5, 1_000), (8, 5_000)]),
     ] {
         next.device_floor = f;
+        assert_eq!(
+            current.accept_successor(&next.sign(&[&a]).unwrap()),
+            Ok(next.clone())
+        );
+    }
+}
+
+#[test]
+fn the_identity_floor_never_falls_nor_moves_later() {
+    let a = secret(1);
+    let mut current = store(1, &[&a]);
+    current.revoked_identity_serials = vec![];
+    current.identity_floor = floor(&[(5, 5_000)]);
+    let mut next = store(2, &[&a]);
+    next.revoked_identity_serials = vec![];
+    for f in [
+        vec![],
+        floor(&[(4, 5_000)]),
+        floor(&[(5, 5_001)]),
+        floor(&[(6, 5_001)]),
+    ] {
+        next.identity_floor = f;
+        assert_eq!(
+            current.accept_successor(&next.sign(&[&a]).unwrap()),
+            Err(Refusal::Malformed),
+            "{:?}",
+            next.identity_floor
+        );
+    }
+    // Higher, or from earlier, is growth; so is the minimum raised over the step's range,
+    // which revokes it whatever the time.
+    for (min, f) in [
+        (1, floor(&[(5, 5_000)])),
+        (1, floor(&[(6, 4_000)])),
+        (3, floor(&[(5, 5_000)])),
+        (5, vec![]),
+        (6, floor(&[(9, 1)])),
+    ] {
+        next.min_identity_serial = min;
+        next.identity_floor = f;
+        assert_eq!(
+            current.accept_successor(&next.sign(&[&a]).unwrap()),
+            Ok(next.clone())
+        );
+    }
+    // The minimum's own step, at time 0, never falls.
+    current.min_identity_serial = 3;
+    next.min_identity_serial = 2;
+    next.identity_floor = floor(&[(5, 1)]);
+    assert_eq!(
+        current.accept_successor(&next.sign(&[&a]).unwrap()),
+        Err(Refusal::Malformed)
+    );
+}
+
+#[test]
+fn a_successor_identity_floor_revokes_each_old_steps_range_no_later() {
+    // Identities below 1 are revoked whatever the time, 1 to 4 from 3,000 ms, 5 to 8 from
+    // 6,000 ms.
+    let a = secret(1);
+    let mut current = store(1, &[&a]);
+    current.revoked_identity_serials = vec![];
+    current.identity_floor = floor(&[(5, 3_000), (9, 6_000)]);
+    let mut next = store(2, &[&a]);
+    next.revoked_identity_serials = vec![];
+    for (min, f) in [
+        // A step dropped, lowered, or moved later, for any old step's range.
+        (1, vec![]),
+        (1, floor(&[(5, 3_000)])),
+        (1, floor(&[(9, 6_000)])),
+        (1, floor(&[(5, 3_000), (8, 6_000)])),
+        (1, floor(&[(4, 3_000), (9, 6_000)])),
+        (1, floor(&[(5, 3_001), (9, 6_000)])),
+        (1, floor(&[(5, 3_000), (9, 6_001)])),
+        (1, floor(&[(5, 3_000), (7, 6_000), (9, 7_000)])),
+        (5, floor(&[(9, 6_001)])),
+        (8, floor(&[(9, 6_001)])),
+    ] {
+        next.min_identity_serial = min;
+        next.identity_floor = f;
+        assert_eq!(
+            current.accept_successor(&next.sign(&[&a]).unwrap()),
+            Err(Refusal::Malformed),
+            "{min}, {:?}",
+            next.identity_floor
+        );
+    }
+    for (min, f) in [
+        // Unchanged; a step added above; a step's serial raised; a step inserted below.
+        (1, floor(&[(5, 3_000), (9, 6_000)])),
+        (1, floor(&[(5, 3_000), (9, 6_000), (12, 8_000)])),
+        (1, floor(&[(6, 3_000), (9, 6_000)])),
+        (1, floor(&[(5, 2_000), (7, 3_000), (9, 6_000)])),
+        // Two steps merged into the higher serial at the lower time, as at the cap.
+        (1, floor(&[(9, 3_000)])),
+        // The minimum raised over a step, or over both.
+        (5, floor(&[(9, 6_000)])),
+        (9, vec![]),
+        (9, floor(&[(12, 8_000)])),
+    ] {
+        next.min_identity_serial = min;
+        next.identity_floor = f;
         assert_eq!(
             current.accept_successor(&next.sign(&[&a]).unwrap()),
             Ok(next.clone())
