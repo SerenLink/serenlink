@@ -305,11 +305,11 @@ scale from that signal's previous column stays apart, even when an earlier colum
 written like it: scale −2, raw, scale −2 is three columns.
 
 A block's columns appear in non-decreasing `local_id`, so a block has one encoding whatever order
-its signals' samples arrived in. A signal's own columns keep the order they were written in: that
-order carries meaning. A column whose `local_id` is lower than the previous column's is refused;
-the encoder writes the columns stably sorted by `local_id`, then merges a column written like its
-signal's previous column into it, as above. A signal's previous column is therefore always the one
-just before it.
+different signals' columns were given in. A signal's own columns keep the order they were written
+in: that order carries meaning. A column whose `local_id` is lower than the previous column's is
+refused; the encoder writes the columns stably sorted by `local_id`, then merges a column written
+like its signal's previous column into it, as above. A signal's previous column, if it has one, is
+therefore always the one just before it.
 
 The codec study (`8-codec-study.md`) measured decimal scaling at −12 % on P1; delta-of-delta was
 not worth it and is not used.
