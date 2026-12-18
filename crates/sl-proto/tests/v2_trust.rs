@@ -121,7 +121,7 @@ fn a_verifier_starts_from_a_pinned_root() {
 fn a_full_store_signed_by_three_keys_fits_the_cap() {
     // The worst case: every list at its cap, every integer 9 bytes wide (2^32 and up, or a
     // u32 at its widest), a full TLS root, six keys and three hybrid signatures. It comes to
-    // 32,666 bytes of the 32,768.
+    // 33,277 bytes of the 33,792, both floors full.
     const WIDE: u64 = 1 << 32;
     let (a, b, c) = (secret(1), secret(2), secret(3));
     let mut s = store(u64::MAX, &[&a, &b, &c]);
@@ -136,6 +136,13 @@ fn a_full_store_signed_by_three_keys_fits_the_cap() {
         .map(|n| WIDE + n)
         .collect();
     s.min_full_version = u32::MAX;
+    // A full identity floor above the minimum (listed identities may lie in its steps).
+    s.identity_floor = (1..=MAX_IDENTITY_FLOOR_STEPS as u64)
+        .map(|n| FloorStep {
+            serial: WIDE + n,
+            from_ms: WIDE + n,
+        })
+        .collect();
     // A full floor, below the listed revocations.
     s.device_floor = (1..=MAX_FLOOR_STEPS as u64)
         .map(|n| FloorStep {

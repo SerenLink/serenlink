@@ -186,7 +186,7 @@ roles is a signed trust-store update, not a format change.
 
 ### 1.5 Objects
 
-**Trust store** (cap 32 KiB, was 12 KiB; three hybrid signatures of about 7.9 KB each and a full
+**Trust store** (cap 33 KiB, was 12 KiB, then 32 KiB until both floors had 32 timed steps (ADR 0018); three hybrid signatures of about 7.9 KB each and a full
 payload must fit):
 
 | Field | Notes |
@@ -240,7 +240,7 @@ follows each successor in turn.
 **Release manifest** (cap 10 KiB): kind, version, hardware id, size, SHA-256 of the body, the
 protocol versions the firmware speaks, `fresh_until` for tables and config. A version not above
 the installed one is refused (anti-rollback). A trust-store artifact is capped at the trust
-store's 32 KiB.
+store's 33 KiB.
 
 **Server identity certificate** (cap 10 KiB, was 1 KiB): identity public key, hostnames (up to
 8), serial, scope (the hardware ids it may serve; none means any). A scoped identity cannot
