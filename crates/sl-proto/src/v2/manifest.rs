@@ -92,6 +92,10 @@ impl Manifest {
         if versions.len() > MAX_PROTOCOL_VERSIONS {
             return Err(Refusal::TooLarge);
         }
+        // Firmware that speaks no protocol can never reach the server (spec 4.2).
+        if versions.is_empty() {
+            return Err(Refusal::Malformed);
+        }
         let protocol_versions = versions
             .iter()
             .map(|v| u32::try_from(cbor::as_u64(v)?).map_err(|_| Refusal::Malformed))
@@ -118,8 +122,12 @@ impl Manifest {
         })
     }
 
-    /// No signer at all is `Malformed` (see [`signed::seal_multi`]).
+    /// No signer at all is `Malformed` (see [`signed::seal_multi`]), and so is an empty
+    /// `protocol_versions`: the encoder refuses what [`Manifest::from_payload`] refuses.
     pub fn sign(&self, signers: &[&ReleaseSecret]) -> Result<Vec<u8>, Refusal> {
+        if self.protocol_versions.is_empty() {
+            return Err(Refusal::Malformed);
+        }
         signed::seal_multi(Kind::ReleaseManifest, self.to_payload(), signers)
     }
 

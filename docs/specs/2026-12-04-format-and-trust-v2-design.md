@@ -484,8 +484,11 @@ Frozen forever, byte for byte, on every future server:
 
 Their field tags are frozen and marked so in `wire.rs`. A device on any retired version can
 connect, check the server's identity, and fetch firmware; it cannot upload. A release manifest
-lists the protocol versions the firmware speaks, so a device never installs firmware that cannot
-reach the server.
+lists the protocol versions the firmware speaks (at least one: an empty list is refused as
+malformed, by the decoder and the encoder alike), so a device never installs firmware that cannot
+reach the server. The comparison against the versions the server speaks is the device's install
+step (`sl-core`, plan 2), not the decoder's: the format does not know which versions the server
+speaks.
 
 ### 4.3 Support window
 
@@ -562,6 +565,7 @@ its current trust and artifacts:
   as malformed;
 - a block define with a `scale` on a signal that is not F32 or F64, or beyond ±18 (section 3.1),
   refused as malformed;
+- a release manifest with an empty `protocol_versions` (section 4.2), refused as malformed;
 - version not newer;
 - non-empty unprotected header, the body's or a signer's (except an evidence statement's
   receipts and time);
