@@ -83,12 +83,26 @@ impl IdentityCert {
     }
 
     /// A certificate `store` vouches for. `hostname` and `hardware_id`, when given, must be
-    /// within it; a third party verifying a record passes neither.
+    /// within it; a third party verifying a record passes neither. With no proven time, an
+    /// identity the store revokes from any time is refused (`open_at`).
     pub fn open(
         signed_cert: &[u8],
         store: &TrustStore,
         hostname: Option<&str>,
         hardware_id: Option<&str>,
+    ) -> Result<IdentityCert, Refusal> {
+        Self::open_at(signed_cert, store, hostname, hardware_id, None)
+    }
+
+    /// `open` for a device certificate registered at `registered_ms`, its proven (receipted)
+    /// registration time, if any: the identity floor revokes an identity from its step's
+    /// `from_ms`, so device certificates registered before keep their standing (ADR 0018).
+    pub fn open_at(
+        signed_cert: &[u8],
+        store: &TrustStore,
+        hostname: Option<&str>,
+        hardware_id: Option<&str>,
+        registered_ms: Option<u64>,
     ) -> Result<IdentityCert, Refusal> {
         let payload = signed::open_multi(
             signed_cert,
@@ -99,7 +113,7 @@ impl IdentityCert {
             store.threshold(Roles::IDENTITY),
         )?;
         let cert = Self::from_payload(&payload)?;
-        if !store.identity_ok(cert.serial) {
+        if !store.identity_ok(cert.serial, registered_ms) {
             return Err(Refusal::Revoked);
         }
         if let Some(host) = hostname

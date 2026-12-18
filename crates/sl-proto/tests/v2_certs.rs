@@ -6,7 +6,7 @@ use sl_proto::v2::device_cert::{DeviceCert, MAX_DEVICE_CERT_BYTES};
 use sl_proto::v2::identity::IdentityCert;
 use sl_proto::v2::refusal::Refusal;
 use sl_proto::v2::release::{ReleaseSecret, Roles};
-use sl_proto::v2::trust::{Thresholds, TrustStore};
+use sl_proto::v2::trust::{FloorStep, Thresholds, TrustStore};
 
 fn store_with(key: &ReleaseSecret) -> TrustStore {
     TrustStore {
@@ -15,6 +15,7 @@ fn store_with(key: &ReleaseSecret) -> TrustStore {
         release_keys: vec![key.public(Roles::ALL)],
         thresholds: Thresholds::ONE,
         min_identity_serial: 1,
+        identity_floor: vec![],
         revoked_identity_serials: vec![4],
         min_full_version: 2,
         appliance_tls_root: None,
@@ -72,6 +73,45 @@ fn a_revoked_identity_is_refused() {
         IdentityCert::open(&signed, &store_with(&k), None, None),
         Err(Refusal::Revoked)
     );
+}
+
+#[test]
+fn an_identity_below_the_floor_stands_for_certificates_registered_before_its_from_ms() {
+    // Identities 1 to 2 are revoked from 3,000 ms: a device certificate registered before
+    // keeps its standing; one registered then or later, or at no proven time, does not.
+    let k = secret(1);
+    let store = TrustStore {
+        identity_floor: vec![FloorStep {
+            serial: 3,
+            from_ms: 3_000,
+        }],
+        ..store_with(&k)
+    };
+    let signed = identity(2, vec![]).sign(&[&k]).unwrap();
+    assert_eq!(
+        IdentityCert::open_at(&signed, &store, None, None, Some(2_999)),
+        Ok(identity(2, vec![]))
+    );
+    for registered_ms in [Some(3_000), None] {
+        assert_eq!(
+            IdentityCert::open_at(&signed, &store, None, None, registered_ms),
+            Err(Refusal::Revoked),
+            "{registered_ms:?}"
+        );
+    }
+    assert_eq!(
+        IdentityCert::open(&signed, &store, None, None),
+        Err(Refusal::Revoked)
+    );
+    // Below the minimum, or listed: refused whatever the time.
+    for serial in [0, 4] {
+        let signed = identity(serial, vec![]).sign(&[&k]).unwrap();
+        assert_eq!(
+            IdentityCert::open_at(&signed, &store, None, None, Some(0)),
+            Err(Refusal::Revoked),
+            "serial {serial}"
+        );
+    }
 }
 
 #[test]

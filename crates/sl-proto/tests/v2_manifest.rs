@@ -18,6 +18,7 @@ fn store_with(key: &ReleaseSecret, roles: Roles) -> TrustStore {
         release_keys: vec![key.public(roles)],
         thresholds: Thresholds::ONE,
         min_identity_serial: 1,
+        identity_floor: vec![],
         revoked_identity_serials: vec![],
         min_full_version: 2,
         appliance_tls_root: None,

@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 1cb779deb96f915d866e62f357cafdbd688eb4d71d4b634f690c0dca26807439 # shrinks to keys = [], min_identity = 0, identities = [], devices = [], floor = None, identity_floor = Some([(1, 0)]), tls_root = None

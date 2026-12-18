@@ -582,6 +582,7 @@ pub fn verify_evidence(
         identity_cert,
         store,
         Some(registered_ms),
+        Some(cert_ms),
     )?;
     let entry = LogEntry::for_frame(&signed_frame, &frame.header, registered_ms);
     let (checkpoint, leaf_index) = open_receipts(&frame_receipts, &entry, store)?;

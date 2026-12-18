@@ -37,6 +37,7 @@ pub fn world() -> World {
         release_keys: vec![release.public(Roles::ALL), log.public(Roles::LOG)],
         thresholds: Thresholds::ONE,
         min_identity_serial: 1,
+        identity_floor: vec![],
         revoked_identity_serials: vec![],
         min_full_version: 2,
         appliance_tls_root: None,
