@@ -742,12 +742,45 @@ class Store(unittest.TestCase):
         ve.parse_store(store([key(1)], extra={9: [[7, 4999], [8, 1]], 10: [[8, 5000]]}))
         ve.parse_store(store([key(1)], extra={9: [[4, 2999], [5, 5999], [9, 0]], 10: [[5, 3000], [9, 6000]]}))
 
+    def test_identity_floor_empty_not_above_the_minimum_or_from_zero(self):
+        # Read as [[min_identity_serial, 0]] ++ identity_floor (ADR 0018): an empty floor is the
+        # store without it, a first step at or below the minimum revokes nothing more, and one
+        # from 0 is the minimum written another way.
+        for minimum in (0, 1):
+            with self.subTest(minimum=minimum):
+                self.refuses(store([key(1)], extra={5: minimum, 11: []}), "empty identity floor")
+                for floor in ([[0, 5]], [[minimum, 5]], [[minimum, 5], [3, 6]]):
+                    self.refuses(store([key(1)], extra={5: minimum, 11: floor}), "not above min_identity_serial")
+                for floor in ([[3, 0]], [[3, 0], [5, 6]]):
+                    self.refuses(store([key(1)], extra={5: minimum, 11: floor}), "identity floor step from 0")
+                s = ve.parse_store(store([key(1)], extra={5: minimum, 11: [[minimum + 1, 1]]}))[0]
+                self.assertEqual(s[11], [[minimum + 1, 1]])
 
-def parsed(version=2, min_identity=1, identities=(7,), devices=((7, 5000),), floor=()):
-    """A parsed store; `floor` holds the device floor's (serial, from_ms) steps."""
+    def test_identity_floor_steps_not_ascending_in_serial_and_time(self):
+        for floor in ([[5, 3000], [5, 6000]], [[5, 3000], [9, 3000]], [[5, 6000], [9, 3000]],
+                      [[9, 3000], [5, 1000]], [[9, 6000], [5, 3000]]):
+            with self.subTest(floor=floor):
+                self.refuses(store([key(1)], extra={11: floor}), "identity floor steps not strictly ascending")
+        ve.parse_store(store([key(1)], extra={10: [[2, 1000]], 11: [[5, 3000], [9, 6000]]}))
+
+    def test_identity_floor_over_the_cap(self):
+        ve.parse_store(store([key(1)], extra={11: [[i, i] for i in range(1, 33)]}))
+        self.refuses(store([key(1)], extra={11: [[i, i] for i in range(1, 34)]}), "identity floor")
+
+    def test_identity_floor_not_a_list_of_pairs_of_uints(self):
+        for value in (5, [5, 1], [5], [[5]], [[5, 1, 2]], [[-1, 1]], [[5, -1]], [[True, 1]], [[5, True]],
+                      [[1 << 64, 1]], [[5, 1 << 64]]):
+            with self.subTest(value=value):
+                self.refuses(store([key(1)], extra={11: value}), "identity floor")
+
+
+def parsed(version=2, min_identity=1, identities=(7,), devices=((7, 5000),), floor=(), identity_floor=()):
+    """A parsed store; `floor` and `identity_floor` hold the floors' (serial, from_ms) steps."""
     extra = {1: version, 5: min_identity, 6: list(identities), 9: [list(d) for d in devices]}
     if floor:
         extra[10] = [list(step) for step in floor]
+    if identity_floor:
+        extra[11] = [list(step) for step in identity_floor]
     return ve.parse_store(store([key(1)], extra=extra))[0]
 
 
@@ -814,6 +847,60 @@ class Successor(unittest.TestCase):
         for floor in (((8, 5000),), ((8, 1000),), ((5, 1000), (8, 5000))):
             ve.check_successor(self.current, parsed(devices=(), floor=floor))
 
+    def test_identity_floor_falls_or_moves_later(self):
+        current = parsed(version=1, identities=(), identity_floor=((5, 5000),))
+        for floor in ((), ((4, 5000),), ((5, 5001),), ((6, 5001),)):
+            with self.subTest(floor=floor):
+                raises(self, "identity floor falls or moves later", ve.check_successor, current,
+                       parsed(identities=(), identity_floor=floor))
+        # Higher, or from earlier, is growth; so is the minimum raised over the step's range.
+        for minimum, floor in ((1, ((5, 5000),)), (1, ((6, 4000),)), (3, ((5, 5000),)), (5, ()), (6, ((9, 1),))):
+            with self.subTest(minimum=minimum, floor=floor):
+                ve.check_successor(current, parsed(min_identity=minimum, identities=(), identity_floor=floor))
+
+    def test_each_old_identity_steps_range_is_revoked_no_later(self):
+        # Identities below 1 are revoked whatever the time, 1 to 4 from 3,000 ms, 5 to 8 from 6,000 ms.
+        current = parsed(version=1, identities=(), identity_floor=((5, 3000), (9, 6000)))
+        for minimum, floor in ((1, ()), (1, ((5, 3000),)), (1, ((9, 6000),)), (1, ((5, 3000), (8, 6000))),
+                               (1, ((4, 3000), (9, 6000))), (1, ((5, 3001), (9, 6000))),
+                               (1, ((5, 3000), (9, 6001))), (1, ((5, 3000), (7, 6000), (9, 7000))),
+                               (5, ((9, 6001),)), (8, ((9, 6001),))):
+            with self.subTest(minimum=minimum, floor=floor):
+                raises(self, "identity floor falls or moves later", ve.check_successor, current,
+                       parsed(min_identity=minimum, identities=(), identity_floor=floor))
+        for minimum, floor in ((1, ((5, 3000), (9, 6000))), (1, ((5, 3000), (9, 6000), (12, 8000))),
+                               (1, ((6, 3000), (9, 6000))), (1, ((5, 2000), (7, 3000), (9, 6000))),
+                               (1, ((9, 3000),)), (5, ((9, 6000),)), (9, ()), (9, ((12, 8000),))):
+            with self.subTest(minimum=minimum, floor=floor):
+                ve.check_successor(current, parsed(min_identity=minimum, identities=(), identity_floor=floor))
+
+    def test_the_identity_floor_check_is_pointwise(self):
+        # As for devices: check_successor checks the identity floor only at the top serial of
+        # each old step, the minimum's at time 0 included; the rule is pointwise.
+        rng = random.Random(122)
+
+        def identity():
+            minimum = rng.randrange(4)
+            steps, serial, from_ms = [], minimum, 0
+            for _ in range(rng.randrange(5)):
+                serial, from_ms = serial + rng.randrange(1, 4), from_ms + rng.randrange(1, 4)
+                steps.append([serial, from_ms])
+            return {5: minimum, 6: [], 9: [], **({11: steps} if steps else {})}
+
+        def no_later(new, old):
+            return old is None or (new is not None and new <= old)
+
+        for _ in range(2000):
+            old, new = {1: 1, **identity()}, {1: 2, **identity()}
+            top = max(serial for serial, _ in ve.identity_steps(old) + ve.identity_steps(new) + [[0, 0]])
+            pointwise = all(no_later(ve.floor_from(ve.identity_steps(new), s), ve.floor_from(ve.identity_steps(old), s))
+                            for s in range(top + 2))
+            try:
+                ve.check_successor(old, new)
+                grows = True
+            except ve.Refused:
+                grows = False
+            self.assertEqual(grows, pointwise, (old, new))
 
     def test_the_floor_and_list_checks_are_pointwise(self):
         # check_successor checks the floor only at the top serial of each old step. The rule is
@@ -881,6 +968,57 @@ class Device(unittest.TestCase):
                 self.assertTrue(ve.device_ok(s, 7, 4999))
                 self.assertFalse(ve.device_ok(s, 7, 5000))
                 self.assertTrue(ve.device_ok(s, 8, 10**12))
+
+
+class Identity(unittest.TestCase):
+    """Spec 1.5: an identity below min_identity_serial or listed is revoked whatever the time;
+    one a timed step reaches stands only for device certificates registered before its from_ms."""
+
+    def test_each_serial_from_the_first_step_above_it(self):
+        s = parsed(identities=(), identity_floor=((5, 3000), (9, 6000)))
+        self.assertFalse(ve.identity_ok(s, 0, 0))
+        for serial in (1, 4):
+            self.assertTrue(ve.identity_ok(s, serial, 2999))
+            self.assertFalse(ve.identity_ok(s, serial, 3000))
+        for serial in (5, 8):
+            self.assertTrue(ve.identity_ok(s, serial, 5999))
+            self.assertFalse(ve.identity_ok(s, serial, 6000))
+        self.assertTrue(ve.identity_ok(s, 9, 10**12))
+
+    def test_listed(self):
+        s = parsed(identities=(3, 9), identity_floor=((5, 3000),))
+        self.assertFalse(ve.identity_ok(s, 3, 0))
+        self.assertFalse(ve.identity_ok(s, 9, 0))
+
+
+class IdentityFloor(unittest.TestCase):
+    """The committed evidence (identity serial 2, its device certificate registered at
+    1796000000500 ms and the frame at 1796000001000 ms) through `main`, under its store with an
+    identity floor added: the floor counts from the certificate's registration, not the frame's."""
+
+    CERT_REGISTERED = 1796000000500
+
+    def verify(self, *steps):
+        original = ve.pinned_store
+
+        def floored(d, pin):
+            s, keys = original(d, pin)
+            return {**s, 11: [list(step) for step in steps]}, keys
+
+        with mock.patch.object(ve, "pinned_store", floored), contextlib.redirect_stdout(io.StringIO()) as out:
+            ve.main(VECTORS, PIN)
+        return out.getvalue()
+
+    def test_certificate_registered_at_or_after_the_floor(self):
+        for from_ms in (self.CERT_REGISTERED, self.CERT_REGISTERED - 1, 1):
+            with self.subTest(from_ms=from_ms):
+                raises(self, "identity certificate revoked", self.verify, (3, from_ms))
+
+    def test_certificate_registered_before_the_floor(self):
+        # Before the frame's registration too: the frame's own time does not count.
+        for steps in (((3, self.CERT_REGISTERED + 1),), ((3, 1796000001000),), ((2, 1), (4, self.CERT_REGISTERED + 1))):
+            with self.subTest(steps=steps):
+                self.assertTrue(self.verify(*steps).endswith("OK\n"))
 
 
 class Floor(unittest.TestCase):
