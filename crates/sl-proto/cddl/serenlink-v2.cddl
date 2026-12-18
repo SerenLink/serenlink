@@ -34,6 +34,10 @@ trust-store = {
 ; from-ms keep their standing.
 device-revocation = [serial: uint, from-ms: uint]
 
+; CDDL cannot state it, but a store refuses (spec 1.5) a revocation list, key 6 or
+; key 9, not strictly ascending by serial, and a successor that revokes less than the
+; store before it: revocation only grows.
+
 ; A device serial is revoked from the from-ms of the first floor step whose serial is
 ; above it; above the last step the floor does not revoke it. Up to 32 steps: one a
 ; year compacts revocations for 32 years before two must merge. CDDL cannot state
@@ -45,14 +49,17 @@ device-floor-step = [serial: uint .ge 1, from-ms: uint]
 release-key = {
   1 => bstr .size 32,               ; Ed25519 public key
   2 => bstr .size 32,               ; SLH-DSA-SHA2-128s public key
-  3 => roles,
-  ? 4 => uint,                      ; valid from, UTC ms (log keys)
-  ? 5 => uint,                      ; valid until, UTC ms (log keys)
+  key-roles,
   extensions
 }
 
-; Bits: 1 trust, 2 firmware, 4 tables, 8 config, 16 identity; 32 is the log key, alone.
-roles = 1..31 / 32
+; Key 3, the roles. Bits: 1 trust, 2 firmware, 4 tables, 8 config, 16 identity; 32 is
+; the log key, alone. Only a log key carries a validity window (keys 4 and 5, UTC ms),
+; and a valid from of 0 is written by leaving key 4 out (spec 1.5).
+key-roles = (
+  (3 => 32, ? 4 => uint .ge 1, ? 5 => uint) //
+  (3 => 1..31)
+)
 
 thresholds = {
   1 => threshold,                   ; trust
