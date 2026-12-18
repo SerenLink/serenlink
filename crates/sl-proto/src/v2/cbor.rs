@@ -529,13 +529,18 @@ mod tests {
     }
 
     /// Whether the item ciborium read from the front of `b`, leaving `left` bytes, holds an
-    /// `undefined`: some `f7` in it that, made `f6` (null), leaves ciborium's reading
-    /// unchanged. ciborium reads both as null; an `f7` anywhere else (in an integer, a length, a
-    /// string, a float) changes what is read when changed.
+    /// `undefined`: some `f7`, or `f8 17` (its two-byte form, not well-formed), that made null
+    /// (`f6`, `f8 16`) leaves ciborium's reading unchanged. ciborium reads both as null; such a
+    /// byte anywhere else (in an integer, a length, a string, a float) changes what is read when
+    /// changed.
     fn holds_undefined(b: &[u8], read: &Value, left: usize) -> bool {
-        (0..b.len() - left).filter(|i| b[*i] == 0xf7).any(|i| {
+        let end = b.len() - left;
+        let mut at = (0..end)
+            .filter(|i| b[*i] == 0xf7)
+            .chain((1..end).filter(|i| b[*i] == 0x17 && b[i - 1] == 0xf8));
+        at.any(|i| {
             let mut changed = b.to_vec();
-            changed[i] = 0xf6;
+            changed[i] -= 1;
             let mut rest = &changed[..];
             let again: Result<Value, _> =
                 coset::cbor::de::from_reader_with_recursion_limit(&mut rest, MAX_DEPTH);
