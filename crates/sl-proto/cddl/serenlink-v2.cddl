@@ -35,8 +35,8 @@ trust-store = {
 device-revocation = [serial: uint, from-ms: uint]
 
 ; CDDL cannot state it, but a store refuses (spec 1.5) a revocation list, key 6 or
-; key 9, not strictly ascending by serial, and a successor that revokes less than the
-; store before it: revocation only grows.
+; key 9, not strictly ascending by serial, and a successor that revokes less than its
+; current store: revocation only grows.
 
 ; A device serial is revoked from the from-ms of the first floor step whose serial is
 ; above it; above the last step the floor does not revoke it. Up to 32 steps: one a
@@ -60,6 +60,8 @@ key-roles = (
   (3 => 32, ? 4 => uint .ge 1, ? 5 => uint) //
   (3 => 1..31)
 )
+; CDDL cannot state it, but a store refuses a window whose valid until is before its
+; valid from.
 
 thresholds = {
   1 => threshold,                   ; trust
