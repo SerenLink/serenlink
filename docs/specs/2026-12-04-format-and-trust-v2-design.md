@@ -304,6 +304,13 @@ one signal and value type are written alike. A column of a signal that differs i
 scale from that signal's previous column stays apart, even when an earlier column of the signal is
 written like it: scale −2, raw, scale −2 is three columns.
 
+A block's columns appear in non-decreasing `local_id`, so a block has one encoding whatever order
+its signals' samples arrived in. A signal's own columns keep the order they were written in: that
+order carries meaning. A column whose `local_id` is lower than the previous column's is refused;
+the encoder writes the columns stably sorted by `local_id`, then merges a column written like its
+signal's previous column into it, as above. A signal's previous column is therefore always the one
+just before it.
+
 The codec study (`8-codec-study.md`) measured decimal scaling at −12 % on P1; delta-of-delta was
 not worth it and is not used.
 
@@ -553,7 +560,8 @@ its current trust and artifacts:
   receipts and time);
 - a protected header or payload not in deterministic encoding, or a varint not in its shortest form,
   or a bit-packed run not at its smallest width, or a trust store not in its one encoding
-  (section 1.5), or a block column written like its signal's previous column (section 3.1);
+  (section 1.5), or a block column written like its signal's previous column, or with a lower
+  `local_id` than the column before it (section 3.1);
 - a trust store chain that does not start at the pinned root.
 
 **Receipts.** Inclusion proof that does not reach the signed root, leaf index not below tree
