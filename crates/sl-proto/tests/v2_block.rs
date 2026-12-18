@@ -1077,6 +1077,14 @@ fn any_column() -> impl Strategy<Value = Column> {
     })
 }
 
+/// A column `encode` writes, alone or with others: one whose samples are all of its type and
+/// within their caps.
+fn encodable_column() -> impl Strategy<Value = Column> {
+    any_column().prop_filter("encode refuses it", |c| {
+        block_of(vec![c.clone()]).encode(&mut Vec::new()).is_ok()
+    })
+}
+
 fn any_define() -> impl Strategy<Value = Define> {
     (
         (any::<u32>(), any::<u64>(), "\\PC{0,6}", any::<u64>()),
@@ -1378,11 +1386,13 @@ proptest! {
     /// The decoder takes two signals' columns in order of local id and refuses them the
     /// other way round, at the second column's local id (#121).
     #[test]
-    fn the_decoder_refuses_columns_out_of_local_id_order(x in any_column(), y in any_column()) {
-        prop_assume!(x.local_id != y.local_id);
-        let (lo, hi) = if x.local_id < y.local_id { (x, y) } else { (y, x) };
-        prop_assume!(block_of(vec![lo.clone()]).encode(&mut Vec::new()).is_ok());
-        prop_assume!(block_of(vec![hi.clone()]).encode(&mut Vec::new()).is_ok());
+    fn the_decoder_refuses_columns_out_of_local_id_order(
+        lo in encodable_column(),
+        mut hi in encodable_column(),
+        above in 1..SIGNALS,
+    ) {
+        // Whether a column encodes does not depend on its local id.
+        hi.local_id = lo.local_id + above;
         let (lo, hi) = (column_bytes(&lo), column_bytes(&hi));
         let ordered = Block::decode_bounded(&with_columns(&[lo.clone(), hi.clone()]), u32::MAX);
         prop_assert_eq!(ordered.map(|b| b.columns.len()), Ok(2));
@@ -1397,12 +1407,12 @@ proptest! {
     /// Covers columns of several signals, a signal's own columns moved about, and merging.
     #[test]
     fn columns_written_in_any_order_decode_only_in_their_one_encoding(
-        columns in prop::collection::vec(any_column(), 0..6),
+        columns in prop::collection::vec(encodable_column(), 0..6),
         keys in prop::collection::vec(any::<u8>(), 6),
     ) {
         let b = block_of(columns);
         let mut out = Vec::new();
-        prop_assume!(b.encode(&mut out).is_ok());
+        b.encode(&mut out).unwrap();
         // Each column as decoded is one run, so written alone it gives that run's bytes.
         let written = Block::decode_bounded(&out, u32::MAX).unwrap().columns;
         let mut slices: Vec<(u8, Vec<u8>)> =
