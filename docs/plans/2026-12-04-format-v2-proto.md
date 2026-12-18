@@ -2093,6 +2093,8 @@ git commit -m "sl-proto: v2 trust store with roles, thresholds, freshness and lo
 
 > **Amended 2026-12-17 (#111, owner's decision).** `Manifest::sign` returns `Result<Vec<u8>, Refusal>`, `seal_multi`'s result (Task 4's #111 amendment): an empty signer list is `Malformed`. The code below returns `Vec<u8>`, and its tests take the bytes without unwrapping; `manifest.rs` in the repository is the reference, and `v2_manifest.rs` unwraps them.
 
+> **Amended 2026-12-18 (#143, owner's decision).** An empty `protocol_versions` is `Malformed`: `from_payload` refuses it after the cap check, and `Manifest::sign` refuses it too (the encoder refuses what the decoder refuses; `to_payload` stays the raw field writer, as for the other fields). The CDDL key 6 is `[1*16 u32]`. Spec §4.2 and §7 say so, and that comparing the list with the versions the server speaks is the device's install step (`sl-core`, plan 2), since `sl-proto` does not know them. The code below does not include the check; `manifest.rs` in the repository is the reference. The test is `an_empty_protocol_versions_is_refused_by_decoder_and_encoder` in `v2_manifest.rs`. The Python verifier reads evidence, not release manifests, so it has nothing to change; no committed vector changes.
+
 - [ ] **Step 1: Write the failing test**
 
 Create `crates/sl-proto/tests/v2_manifest.rs`:

@@ -252,6 +252,29 @@ fn protocol_versions_are_capped_at_16() {
 }
 
 #[test]
+fn an_empty_protocol_versions_is_refused_by_decoder_and_encoder() {
+    assert_eq!(
+        Manifest::from_payload(&with(6, Value::Array(vec![]))),
+        Err(Refusal::Malformed)
+    );
+    let mut m = firmware(b"image");
+    m.protocol_versions = vec![];
+    assert_eq!(m.sign(&[&secret(1)]), Err(Refusal::Malformed));
+    let k = secret(1);
+    let signed = signed::seal_multi(Kind::ReleaseManifest, m.to_payload(), &[&k]).unwrap();
+    assert_eq!(
+        Manifest::open(
+            &signed,
+            &store_with(&k, Roles::ALL),
+            "pi-linux-arm64",
+            None,
+            None
+        ),
+        Err(Refusal::Malformed)
+    );
+}
+
+#[test]
 fn a_hardware_id_is_1_to_64_bytes() {
     let mut m = firmware(b"image");
     m.hardware_id = "a".repeat(64);
