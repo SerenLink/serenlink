@@ -46,7 +46,7 @@ ROLE_TRUST, ROLE_IDENTITY, ROLE_LOG = 1, 16, 32
 MAX_PATH, MAX_KEYS = 64, 6
 MAX_FLOOR_STEPS = 32  # steps of the device floor (spec 1.5)
 MAX_IDENTITY_FLOOR_STEPS = 32  # timed steps of the identity floor (spec 1.5)
-MAX_TRUST_STORE, MAX_IDENTITY_CERT, MAX_DEVICE_CERT = 32 * 1024, 10 * 1024, 1024
+MAX_TRUST_STORE, MAX_IDENTITY_CERT, MAX_DEVICE_CERT = 33 * 1024, 10 * 1024, 1024
 MAX_BLOCKS = 256 * 1024
 MAX_FRAME = MAX_BLOCKS + 8 * 1024  # a whole signed frame, as the Rust side caps it (MAX_FRAME_BYTES)
 MAX_DEPTH = 16  # levels of nesting in a payload (spec 1.2)
@@ -297,7 +297,7 @@ def parse_store(signed):
     serial 0, no identity floor whose first step is not above min_identity_serial or is from 0,
     floor steps strictly ascending in serial and in from_ms, revocation lists strictly
     ascending, and none listing what min_identity_serial or the device floor revokes."""
-    need(len(signed) <= MAX_TRUST_STORE, "trust store over 32 KiB")
+    need(len(signed) <= MAX_TRUST_STORE, "trust store over 33 KiB")
     s = payload_map(untag(signed, 98)[2], "trust store", (1, 2, 3, 4, 5, 6, 7, 9), (8, 10, 11))
     uint(s[1], "version")
     uint(s[2], "fresh_until")

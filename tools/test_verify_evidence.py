@@ -671,7 +671,7 @@ class Store(unittest.TestCase):
         self.refuses(store([key(n) for n in range(1, 8)]), "release keys")
 
     def test_over_cap(self):
-        self.refuses(store([key(1)], extra={1000: bytes(33 * 1024)}), "32 KiB")
+        self.refuses(store([key(1)], extra={1000: bytes(33 * 1024)}), "33 KiB")
 
     def test_window_backwards(self):
         k = key(2, 32)
