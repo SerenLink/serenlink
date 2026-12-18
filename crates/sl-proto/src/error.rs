@@ -4,7 +4,8 @@
 pub enum DecodeError {
     /// Input ended before the value did.
     Truncated,
-    /// A number did not fit its type.
+    /// A number did not fit its type, or is one the one encoding rules out: a varint not in
+    /// its shortest form, a v2 block column's local id lower than the previous column's.
     Overflow,
     /// An enum tag or version byte was not recognised.
     BadTag(u8),
