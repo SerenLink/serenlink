@@ -1592,6 +1592,8 @@ git commit -m "sl-proto: COSE envelope with crit, format and hybrid thresholds"
 >
 > The property test `every_accepted_store_payload_is_its_stores_encoding` now also writes key 11.
 
+> **Amended 2026-12-18 (#122, owner's decision).** `MAX_TRUST_STORE_BYTES` is 33 KiB (33,792), not 32 KiB (spec 1.5, ADR 0018), and the verifier's `MAX_TRUST_STORE` follows it. With both floors at 32 steps, a store with every list full is 33,277 bytes signed. `a_full_store_signed_by_three_keys_fits_the_cap` now fills the identity floor too.
+
 - [ ] **Step 1: Write the failing test**
 
 Create `crates/sl-proto/tests/v2_trust.rs`:

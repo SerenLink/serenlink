@@ -51,13 +51,13 @@ use super::release::{ReleaseKey, ReleaseSecret, Roles};
 use super::signed::{self, Kind};
 
 /// Three hybrid signatures (about 8 KB each) and a full payload fit.
-pub const MAX_TRUST_STORE_BYTES: usize = 32 * 1024;
+pub const MAX_TRUST_STORE_BYTES: usize = 33 * 1024;
 /// Release keys and log keys together.
 pub const MAX_RELEASE_KEYS: usize = 6;
 pub const MAX_REVOKED_IDENTITIES: usize = 64;
 pub const MAX_REVOKED_DEVICES: usize = 256;
 /// Steps of the device floor. One step a year compacts revocations for 32 years before two
-/// steps must merge; a full floor is about 600 bytes of the store's 32 KiB.
+/// steps must merge; a full floor is about 600 bytes of the store's 33 KiB.
 pub const MAX_FLOOR_STEPS: usize = 32;
 /// Steps of the identity floor, above `min_identity_serial`.
 pub const MAX_IDENTITY_FLOOR_STEPS: usize = 32;
