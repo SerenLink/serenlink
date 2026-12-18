@@ -10,6 +10,7 @@ import importlib.util
 import io
 import random
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -270,30 +271,315 @@ class Signers(unittest.TestCase):
         self.refuses([signer(a, ve.ED25519), signer(a, ve.SLH_DSA), signer(b, ve.ED25519)], "threshold not met")
 
 
-def frame(blocks, compression=0, first=0, end=0, chain=bytes(32), after=bytes(32)):
-    return {4: first, 5: end, 6: chain, 7: after, 8: compression, 10: blocks}
+def uv(n):
+    """`n` as a LEB128 varint, in its shortest form."""
+    out = b""
+    while n >= 0x80:
+        out += bytes([n & 0x7F | 0x80])
+        n >>= 7
+    return out + bytes([n])
+
+
+def zz(x):
+    return (x << 1 ^ x >> 63) & (1 << 64) - 1
+
+
+def packed(values, width=None):
+    """A bit-packed run, at the smallest width unless `width` is given."""
+    width = max(values, default=0).bit_length() if width is None else width
+    acc = sum(v << i * width for i, v in enumerate(values))
+    return bytes([width]) + acc.to_bytes((len(values) * width + 7) // 8, "little")
+
+
+def series(values):
+    if not values:
+        return b""
+    return uv(zz(values[0])) + packed([zz(b - a) for a, b in zip(values, values[1:])])
+
+
+def column(local_id, value_type, body, n, scale=None, flag=None, times=None):
+    """A column of `n` samples at times 0, 1, ... unless given; `body` is its values as written."""
+    flag = bytes([flag]) if flag is not None else b"\x00" if scale is None else bytes([1, scale & 0xFF])
+    return uv(local_id) + bytes([value_type]) + uv(n) + flag + series(list(range(n)) if times is None else times) + body
+
+
+def ints(local_id, values):
+    return column(local_id, ve.I64, series(values), len(values))
+
+
+def scaled(local_id, units, scale=-2, value_type=ve.F64):
+    return column(local_id, value_type, series(units), len(units), scale)
+
+
+def f64s(local_id, values):
+    raw, prev = b"", 0
+    for x in values:
+        bits = int.from_bytes(struct.pack("<d", x), "little")
+        raw += (bits ^ prev).to_bytes(8, "little")
+        prev = bits
+    return column(local_id, ve.F64, raw, len(values))
+
+
+def section(*records):
+    return uv(len(records)) + b"".join(records)
+
+
+def define(value_type=ve.F64, scale=0x80, kind=0, path=b"p"):
+    return uv(1) + uv(2) + uv(len(path)) + path + uv(3) + bytes([value_type]) + uv(1) + b"m" + bytes([kind, scale & 0xFF]) + uv(60_000)
+
+
+def anchor(source=1, flags=1):
+    return uv(10) + uv(20) + bytes([source, 3, flags])
+
+
+def gap(reason=1):
+    return bytes([reason, 0]) + uv(2) + uv(10) + uv(20) + uv(0) + uv(0)
+
+
+def entry(kind=2, text=b"serviced", attachments=1):
+    return uv(5) + uv(6) + bytes([kind]) + uv(len(text)) + text + uv(attachments) + bytes(32) * attachments
+
+
+def block(*columns, boot=1, version=2, defines=(), anchors=(), gaps=(), entries=()):
+    head = bytes([version]) + uv(boot) + uv(1) + uv(1_000)
+    return head + section(*defines) + section(*anchors) + section(*gaps) + section(*entries) + section(*columns)
+
+
+def records(b):
+    return ve.decode_block(b, ve.MAX_FRAME_RECORDS)["records"]
+
+
+def frame(blocks, compression=0, first=0, end=0, chain=bytes(32), after=bytes(32), boots=(1,)):
+    return {4: first, 5: end, 6: chain, 7: after, 8: compression, 9: list(boots), 10: blocks}
+
+
+def chained(*blocks, first=0, boots=(1,)):
+    """A frame of `blocks`, given as (count, encoded), with the sequence and chain they give."""
+    seq, chain, body = first, bytes(32), b""
+    for count, encoded in blocks:
+        block_hash = ve.sha(b"serenlink/v2/block\0", encoded)
+        chain = ve.sha(b"serenlink/v2/chain\0", chain, seq.to_bytes(8, "little"), count.to_bytes(4, "little"), block_hash)
+        body += uv(count) + uv(len(encoded)) + encoded
+        seq += count
+    return frame(body, first=first, end=seq, after=chain, boots=boots)
+
+
+ONE = block(ints(1, [7]))  # one record: a sample
 
 
 class Chain(unittest.TestCase):
     def test_no_blocks(self):
-        raises(self, "empty", ve.check_chain, frame(b""))
+        raises(self, "empty", ve.check_blocks, frame(b""))
 
     def test_zstd_trailing_data(self):
         z = zstandard.ZstdCompressor().compress(b"\x01\x01x")
         with self.assertRaises(zstandard.ZstdError):
-            ve.check_chain(frame(z + b"\x00", compression=1))
+            ve.check_blocks(frame(z + b"\x00", compression=1))
 
     def test_count_over_u32(self):
         blocks = bytes([0x80, 0x80, 0x80, 0x80, 0x10, 0x01]) + b"x"  # count 2^32
-        raises(self, "block framing", ve.check_chain, frame(blocks, end=1 << 32))
+        raises(self, "block framing", ve.check_blocks, frame(blocks, end=1 << 32))
 
     def test_overlong_varint(self):
-        raises(self, "overlong varint", ve.check_chain, frame(b"\x81\x00\x01x", end=1))
+        raises(self, "overlong varint", ve.check_blocks, frame(b"\x81\x00\x01x", end=1))
 
     def test_one_block(self):
-        block = ve.sha(b"serenlink/v2/block\0", b"x")
-        after = ve.sha(b"serenlink/v2/chain\0", bytes(32), (7).to_bytes(8, "little"), (3).to_bytes(4, "little"), block)
-        ve.check_chain(frame(b"\x03\x01x", first=7, end=10, after=after))
+        f = chained((1, ONE), first=7)
+        self.assertEqual(f[5], 8)
+        self.assertEqual(ve.check_blocks(f)[0]["records"], 1)
+
+    def test_zstd(self):
+        f = chained((1, ONE), (2, block(ints(1, [8, 9]))))
+        f[8], f[10] = 1, zstandard.ZstdCompressor().compress(f[10])
+        self.assertEqual(len(ve.check_blocks(f)), 2)
+
+    def test_broken_chain(self):
+        f = chained((1, ONE))
+        f[7] = bytes(32)
+        raises(self, "chain hash", ve.check_blocks, f)
+
+
+class HeaderAgainstBlocks(unittest.TestCase):
+    """Spec 3.3: every block decoded, its record count the frame's and its boot listed, and the
+    frame's counts at most 65,536, held before a block is decoded."""
+
+    def test_a_block_holding_fewer_records_than_its_count(self):
+        raises(self, "fewer records", ve.check_blocks, chained((2, ONE)))
+
+    def test_a_block_holding_more_records_than_its_count(self):
+        raises(self, "more records", ve.check_blocks, chained((1, block(ints(1, [7, 8])))))
+
+    def test_a_boot_the_header_does_not_list(self):
+        raises(self, "header does not list", ve.check_blocks, chained((1, block(ints(1, [7]), boot=4)), boots=(1, 2)))
+        ve.check_blocks(chained((1, block(ints(1, [7]), boot=4)), boots=(1, 4)))
+
+    def test_every_block_is_decoded(self):
+        raises(self, "data after the block", ve.check_blocks, chained((1, ONE), (1, ONE + b"\x00")))
+
+    def test_65536_records(self):
+        # 65,536 samples of 0 at time 0: two series of zeros, a few bytes.
+        zeros = block(column(1, ve.I64, series([0] * 65_536), 65_536, times=[0] * 65_536))
+        self.assertLessEqual(len(zeros), 20)
+        self.assertEqual(records(zeros), 65_536)
+        ve.check_blocks(chained((65_536, zeros)))
+
+    def test_over_65536_records_is_refused_before_a_block_is_decoded(self):
+        zeros = block(column(1, ve.I64, series([0] * 65_535), 65_535, times=[0] * 65_535))
+        ve.check_blocks(chained((65_535, zeros), (1, ONE)))
+        raises(self, "65,536 records", ve.check_blocks, chained((65_535, zeros), (2, block(ints(1, [7, 8])))))
+        # Blocks that do not decode at all are refused for the cap, so none was decoded.
+        raises(self, "65,536 records", ve.check_blocks, chained((65_536, b"x"), (1, b"x")))
+        raises(self, "65,536 records", ve.check_blocks, chained(*[(1 << 15, b"x")] * 2, (1, b"x")))
+
+
+class Blocks(unittest.TestCase):
+    """Spec 3.1, as crates/sl-proto/src/v2/block.rs decodes it: one encoding, or refused."""
+
+    def refuses(self, b, why):
+        raises(self, why, ve.decode_block, b, ve.MAX_FRAME_RECORDS)
+
+    def test_the_block_vector(self):
+        b = ve.decode_block((VECTORS / "block.bin").read_bytes(), 39)
+        self.assertEqual((b["boot"], b["table"], b["base"], b["records"]), (3, 1, 1_000_000, 39))
+        self.assertEqual(b["defines"], [(1, 1_303_060_001, "environment.wind.speedApparent", 7, ve.F64, "m/s", 0, -2, 60_000)])
+        self.assertEqual(b["anchors"], [(1_000_100, 1_796_000_000_000, 1, 3, True, 0)])
+        self.assertEqual(b["gaps"], [(1, 0, 2, 10, 20, 0, 0)])
+        self.assertEqual(b["entries"], [(1_000_200, 1_796_000_000_000 - 86_400_000, 2, "Engine serviced: oil, filters, impeller",
+                                         [hashlib.sha256(b"invoice").digest()])])
+        times = [1_000_000 + i * 2_000 for i in range(5)]
+        expected = [
+            (1, ve.F64, -2, [5.25 + i / 4 for i in range(5)]),
+            (2, ve.F32, None, [i * 0.5 for i in range(5)]),
+            (3, ve.I64, None, [-i * 1_000 for i in range(5)]),
+            (4, ve.BOOL, None, [i % 2 == 0 for i in range(5)]),
+            (5, ve.ENUM, None, list(range(5))),
+            (6, ve.POSITION, None, [(503_000_000 + i, -12_000_000 - i) for i in range(5)]),
+            (7, ve.BLOB, None, [bytes([i]) * 3 for i in range(5)]),
+        ]
+        self.assertEqual(b["columns"], [(i, t, s, list(zip(times, v))) for i, t, s, v in expected])
+        raises(self, "more records", ve.decode_block, (VECTORS / "block.bin").read_bytes(), 38)
+
+    def test_no_traceback_on_any_one_bit_flip_of_the_block_vector(self):
+        data = (VECTORS / "block.bin").read_bytes()
+        for i in range(len(data)):
+            for bit in range(8):
+                b = bytearray(data)
+                b[i] ^= 1 << bit
+                with self.subTest(byte=i, bit=bit):
+                    try:
+                        ve.decode_block(bytes(b), 39)
+                    except ve.Refused:
+                        pass
+
+    def test_version_truncation_and_trailing_data(self):
+        self.refuses(block(ints(1, [7]), version=1), "block version")
+        self.refuses(ONE[:-1], "truncated")
+        self.refuses(ONE + b"\x00", "data after the block")
+
+    def test_varints_in_their_shortest_form_and_32_bit_fields(self):
+        self.refuses(b"\x02\x81\x00" + ONE[2:], "overlong varint")
+        self.refuses(block(ints(1, [7]), boot=1 << 32), "over 32 bits")
+        self.refuses(block(ints(1 << 32, [7])), "over 32 bits")
+
+    def test_bit_packed_runs_at_their_smallest_width(self):
+        def bools(run, n=3):
+            return block(column(1, ve.BOOL, run, n))
+        self.assertEqual(records(bools(packed([1, 0, 1]))), 3)
+        self.refuses(bools(packed([1, 0, 1], width=2)), "wider than its values need")
+        self.refuses(bools(packed([0, 0, 0], width=1)), "wider than its values need")
+        self.refuses(bools(bytes([1, 0b1000_0101])), "padded with ones")
+        self.refuses(bools(bytes([65]) + bytes(25)), "bit-packed width")
+        self.refuses(bools(b"\x01", n=0), "bit-packed width")  # an empty run is width 0
+        self.assertEqual(records(bools(b"\x00", n=0)), 0)
+        self.refuses(bools(packed([2, 0, 1])), "neither 0 nor 1")
+
+    def test_value_ranges(self):
+        self.refuses(block(column(1, ve.ENUM, packed([1 << 32]), 1)), "enum value over 32 bits")
+        self.assertEqual(records(block(column(1, ve.ENUM, packed([(1 << 32) - 1]), 1))), 1)
+        self.refuses(block(column(1, ve.POSITION, series([1 << 31]) + series([0]), 1)), "position over 32 bits")
+        self.refuses(block(column(1, ve.POSITION, series([0]) + series([-(1 << 31) - 1]), 1)), "position over 32 bits")
+        self.assertEqual(records(block(column(1, ve.POSITION, series([-(1 << 31)]) + series([(1 << 31) - 1]), 1))), 1)
+
+    def test_series_wrap_as_i64(self):
+        # zigzag(1) is 2: the delta from i64::MAX wraps to i64::MIN, as the codec's wrapping add does.
+        b = block(column(1, ve.I64, uv(zz((1 << 63) - 1)) + packed([2]), 2))
+        self.assertEqual([v for _, v in ve.decode_block(b, 9)["columns"][0][3]], [(1 << 63) - 1, -(1 << 63)])
+
+    def test_blobs_at_most_16_kib(self):
+        def blob(size):
+            return block(column(1, ve.BLOB, uv(size) + bytes(size), 1))
+        self.assertEqual(records(blob(16 * 1024)), 1)
+        self.refuses(blob(16 * 1024 + 1), "blob over 16 KiB")
+        self.refuses(block(column(1, ve.BLOB, uv(5) + b"ab", 1)), "past its end")
+
+    def test_unknown_value_types_and_tags(self):
+        for t in (0, 8):
+            with self.subTest(value_type=t):
+                self.refuses(block(column(1, t, b"", 0)), "unknown value type")
+        self.refuses(block(defines=[define(kind=6)]), "unknown signal kind")
+        self.refuses(block(anchors=[anchor(source=0)]), "unknown anchor source")
+        self.refuses(block(anchors=[anchor(source=7)]), "unknown anchor source")
+        for flags in (0b110, 0b1000):
+            with self.subTest(flags=flags):
+                self.refuses(block(anchors=[anchor(flags=flags)]), "anchor flags")
+        self.assertEqual(records(block(anchors=[anchor(flags=0b101)])), 1)
+        for reason in (0, 9):
+            with self.subTest(reason=reason):
+                self.refuses(block(gaps=[gap(reason)]), "unknown gap reason")
+        for kind in (0, 7):
+            with self.subTest(kind=kind):
+                self.refuses(block(entries=[entry(kind)]), "unknown entry kind")
+        self.refuses(block(column(1, ve.I64, series([0]), 1, flag=2)), "column scale flag")
+
+    def test_text(self):
+        self.refuses(block(defines=[define(path=b"\xff")]), "not UTF-8")
+        self.assertEqual(records(block(entries=[entry(text=b"x" * 1024)])), 1)
+        self.refuses(block(entries=[entry(text=b"x" * 1025)]), "entry text over 1 KiB")
+        self.assertEqual(records(block(entries=[entry(attachments=8)])), 1)
+        self.refuses(block(entries=[entry(attachments=9)]), "more than 8 attachments")
+
+    def test_a_scale_only_on_a_float_and_within_18(self):
+        for scale in (-18, 18, 0):
+            with self.subTest(scale=scale):
+                self.assertEqual(records(block(defines=[define(scale=scale)])), 1)
+                self.assertEqual(records(block(scaled(1, [1], scale))), 1)
+        self.assertEqual(records(block(defines=[define(ve.F32, -2)])), 1)
+        for scale in (-19, 19, 127):
+            with self.subTest(scale=scale):
+                self.refuses(block(defines=[define(scale=scale)]), "bad scale")
+                self.refuses(block(scaled(1, [1], scale)), "bad scale")
+        self.refuses(block(defines=[define(ve.I64, -2)]), "bad scale")
+        self.refuses(block(scaled(1, [1], -2, ve.I64)), "bad scale")
+        # 0x80 is a define's "no scale", and on a column -128.
+        self.assertEqual(records(block(defines=[define(ve.I64)])), 1)
+        self.refuses(block(scaled(1, [1], -128)), "bad scale")
+
+    def test_scaled_units_have_one_encoding(self):
+        self.assertEqual(ve.decode_block(block(scaled(1, [525, -1])), 9)["columns"][0][3], [(1_000, 5.25), (1_001, -0.01)])
+        self.assertEqual(records(block(scaled(1, [1 << 24], 0, ve.F32))), 1)
+        # An f32 holds 2^24 + 1 units as 2^24, and units past 9e15 are not exact in an f64.
+        self.refuses(block(scaled(1, [(1 << 24) + 1], 0, ve.F32)), "second encoding")
+        self.assertEqual(records(block(scaled(1, [9 * 10**15], 0))), 1)
+        self.refuses(block(scaled(1, [9 * 10**15 + 1], 0)), "second encoding")
+        self.refuses(block(scaled(1, [1 << 62], 18)), "second encoding")
+
+    def test_a_column_written_like_its_signals_previous_column(self):
+        self.refuses(block(ints(1, [1]), ints(1, [2])), "previous column")
+        self.refuses(block(ints(1, [1]), ints(2, [2]), ints(1, [3])), "previous column")
+        self.refuses(block(scaled(1, [1]), scaled(1, [2])), "previous column")
+        self.refuses(block(f64s(1, [0.5]), f64s(1, [1.5])), "previous column")
+        # Another value type or scale stays apart: scale -2, raw, scale -2 is three columns.
+        self.assertEqual(records(block(scaled(1, [1]), f64s(1, [0.5]), scaled(1, [2]))), 3)
+        self.assertEqual(records(block(scaled(1, [1]), scaled(1, [2], -3))), 2)
+        self.assertEqual(records(block(ints(1, [1]), column(1, ve.BOOL, packed([1]), 1))), 2)
+
+    def test_records_are_held_to_the_frames_count_as_they_are_read(self):
+        b = block(ints(1, [0] * 9), defines=[define()], anchors=[anchor()], gaps=[gap()], entries=[entry()])
+        self.assertEqual(ve.decode_block(b, 13)["records"], 13)
+        self.assertEqual(ve.decode_block(b, 20)["records"], 13)
+        for allowance in (0, 3, 12):
+            with self.subTest(allowance=allowance):
+                raises(self, "more records", ve.decode_block, b, allowance)
 
 
 def store(keys, thresholds=(1, 1, 1, 1, 1), extra=None):
