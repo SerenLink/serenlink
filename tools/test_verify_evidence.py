@@ -94,6 +94,19 @@ class Vectors(unittest.TestCase):
         p.write_bytes(b)
         self.refused("bad frame signature")
 
+    def test_a_frame_over_264_kib(self):
+        # Rust's signed::open_one refuses a frame over MAX_FRAME_BYTES before reading it.
+        p, u, payload, sig = statement_parts((self.d / "evidence.cose").read_bytes())
+        overhead = len(statement(p, {}, b"", sig)) + 4  # a payload of 64 KiB or more has a 5-byte head
+
+        def signed_frame_of(size):
+            (self.d / "evidence.cose").write_bytes(statement(p, u, bytes(size - overhead), sig))
+            self.assertEqual(len(statement(p, {}, bytes(size - overhead), sig)), size)
+        signed_frame_of(ve.MAX_FRAME)
+        self.refused("bad frame signature")
+        signed_frame_of(ve.MAX_FRAME + 1)
+        self.refused("frame over 264 KiB")
+
     def test_wrong_pin(self):
         code, out, _ = run(self.d, "00")
         self.assertEqual(code, 1)
@@ -340,8 +353,8 @@ def entry(kind=2, text=b"serviced", attachments=1):
     return uv(5) + uv(6) + bytes([kind]) + uv(len(text)) + text + uv(attachments) + bytes(32) * attachments
 
 
-def block(*columns, boot=1, version=2, defines=(), anchors=(), gaps=(), entries=()):
-    head = bytes([version]) + uv(boot) + uv(1) + uv(1_000)
+def block(*columns, boot=1, version=2, base=1_000, defines=(), anchors=(), gaps=(), entries=()):
+    head = bytes([version]) + uv(boot) + uv(1) + uv(base)
     return head + section(*defines) + section(*anchors) + section(*gaps) + section(*entries) + section(*columns)
 
 
@@ -373,8 +386,23 @@ class Chain(unittest.TestCase):
 
     def test_zstd_trailing_data(self):
         z = zstandard.ZstdCompressor().compress(b"\x01\x01x")
-        with self.assertRaises(zstandard.ZstdError):
-            ve.check_blocks(frame(z + b"\x00", compression=1))
+        raises(self, "bad zstd payload", ve.check_blocks, frame(z + b"\x00", compression=1))
+
+    def test_zstd_output_over_256_kib(self):
+        # A frame header stating its content size: python-zstandard would allocate it whole,
+        # whatever max_output_size says. Single segment, an 8-byte size, one empty raw block.
+        def claiming(size):
+            return b"\x28\xb5\x2f\xfd\xe0" + size.to_bytes(8, "little") + b"\x01\x00\x00"
+        for size in (ve.MAX_BLOCKS + 1, 64 << 20, 1 << 40):
+            with self.subTest(size=size):
+                raises(self, "zstd frame over 256 KiB", ve.check_blocks, frame(claiming(size), compression=1))
+        raises(self, "bad zstd payload", ve.check_blocks, frame(claiming(5), compression=1))
+        # Without a stated size, decompression stops at the cap.
+        unsized = zstandard.ZstdCompressor(write_content_size=False)
+        raises(self, "bad zstd payload", ve.check_blocks, frame(unsized.compress(bytes(ve.MAX_BLOCKS + 1)), compression=1))
+        f = chained((1, ONE))
+        f[8], f[10] = 1, unsized.compress(f[10])
+        ve.check_blocks(f)
 
     def test_count_over_u32(self):
         blocks = bytes([0x80, 0x80, 0x80, 0x80, 0x10, 0x01]) + b"x"  # count 2^32
@@ -480,6 +508,11 @@ class Blocks(unittest.TestCase):
         self.refuses(b"\x02\x81\x00" + ONE[2:], "overlong varint")
         self.refuses(block(ints(1, [7]), boot=1 << 32), "over 32 bits")
         self.refuses(block(ints(1 << 32, [7])), "over 32 bits")
+        # A sample count, and a series' first value.
+        flag_and_times = b"\x00" + series([0])
+        self.refuses(block(uv(1) + bytes([ve.I64]) + b"\x81\x00" + flag_and_times + series([7])), "overlong varint")
+        self.assertEqual(records(block(uv(1) + bytes([ve.I64]) + b"\x01" + flag_and_times + series([0]))), 1)
+        self.refuses(block(uv(1) + bytes([ve.I64]) + b"\x01" + flag_and_times + b"\x80\x00\x00"), "overlong varint")
 
     def test_bit_packed_runs_at_their_smallest_width(self):
         def bools(run, n=3):
@@ -505,6 +538,15 @@ class Blocks(unittest.TestCase):
         b = block(column(1, ve.I64, uv(zz((1 << 63) - 1)) + packed([2]), 2))
         self.assertEqual([v for _, v in ve.decode_block(b, 9)["columns"][0][3]], [(1 << 63) - 1, -(1 << 63)])
 
+    def test_times_wrap_as_u64(self):
+        # A time is the base plus an i64 offset, wrapping past 2^64 either way, as the codec's
+        # wrapping_add does.
+        def times(base, offsets):
+            b = block(column(1, ve.BOOL, packed([0] * len(offsets)), len(offsets), times=offsets), base=base)
+            return [t for t, _ in ve.decode_block(b, 9)["columns"][0][3]]
+        self.assertEqual(times((1 << 64) - 1, [0, 2]), [(1 << 64) - 1, 1])
+        self.assertEqual(times(1_000, [-2_000]), [(1 << 64) - 1_000])
+
     def test_blobs_at_most_16_kib(self):
         def blob(size):
             return block(column(1, ve.BLOB, uv(size) + bytes(size), 1))
@@ -519,7 +561,7 @@ class Blocks(unittest.TestCase):
         self.refuses(block(defines=[define(kind=6)]), "unknown signal kind")
         self.refuses(block(anchors=[anchor(source=0)]), "unknown anchor source")
         self.refuses(block(anchors=[anchor(source=7)]), "unknown anchor source")
-        for flags in (0b110, 0b1000):
+        for flags in (0b110, 0b111, 0b1000):
             with self.subTest(flags=flags):
                 self.refuses(block(anchors=[anchor(flags=flags)]), "anchor flags")
         self.assertEqual(records(block(anchors=[anchor(flags=0b101)])), 1)
@@ -535,6 +577,9 @@ class Blocks(unittest.TestCase):
         self.refuses(block(defines=[define(path=b"\xff")]), "not UTF-8")
         self.assertEqual(records(block(entries=[entry(text=b"x" * 1024)])), 1)
         self.refuses(block(entries=[entry(text=b"x" * 1025)]), "entry text over 1 KiB")
+        # The cap is in bytes, not characters.
+        self.assertEqual(records(block(entries=[entry(text="é".encode() * 512)])), 1)
+        self.refuses(block(entries=[entry(text="é".encode() * 513)]), "entry text over 1 KiB")
         self.assertEqual(records(block(entries=[entry(attachments=8)])), 1)
         self.refuses(block(entries=[entry(attachments=9)]), "more than 8 attachments")
 
@@ -557,6 +602,10 @@ class Blocks(unittest.TestCase):
     def test_scaled_units_have_one_encoding(self):
         self.assertEqual(ve.decode_block(block(scaled(1, [525, -1])), 9)["columns"][0][3], [(1_000, 5.25), (1_001, -0.01)])
         self.assertEqual(records(block(scaled(1, [1 << 24], 0, ve.F32))), 1)
+        # An F32 column decodes to the f32 nearest its units: 5.25 is one, 0.01 is not.
+        f32 = ve.decode_block(block(scaled(1, [525, 1], -2, ve.F32)), 9)["columns"][0][3]
+        self.assertEqual(f32, [(1_000, 5.25), (1_001, struct.unpack("<f", struct.pack("<f", 0.01))[0])])
+        self.assertNotEqual(f32[1][1], 0.01)
         # An f32 holds 2^24 + 1 units as 2^24, and units past 9e15 are not exact in an f64.
         self.refuses(block(scaled(1, [(1 << 24) + 1], 0, ve.F32)), "second encoding")
         self.assertEqual(records(block(scaled(1, [9 * 10**15], 0))), 1)
