@@ -5932,6 +5932,8 @@ Validate against the schema: `sl-proto/cddl/check.sh` (needs the `cddl` tool).
 Check from Python: `tools/verify_evidence.py sl-proto/vectors $(cat sl-proto/vectors/trust-store.pin)`.
 ```
 
+> **Amended 2026-12-18 (#95).** `check.sh` lists each vector's rule once, in an array `checks`, and before validating anything fails on a `vectors/*.cbor` file without a line there, or a line without its file, so a new vector cannot go unchecked. It runs under the flake's pinned nixpkgs, as CI's `cddl` job and AGENTS.md run it: `nix shell --inputs-from . nixpkgs#cddl -c crates/sl-proto/cddl/check.sh` replaces `nix-shell -p cddl --run ...` here, in Step 5 and in Task 16 Step 3, and the vectors README names that command. On a failure it sets the tool's `CDDL_UNUSED_OK` and drops Ruby's and Bundler's warnings about the gem environment, so only what the tool says of the vector is shown. The script below does not include it; `check.sh` in the repository is the reference.
+
 Create `crates/sl-proto/cddl/check.sh`:
 
 ```bash
