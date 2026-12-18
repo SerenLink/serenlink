@@ -4,9 +4,12 @@
 //! packed. A float column whose signal declares a decimal resolution (`scale`) is written as
 //! integers in units of 10^scale; if any value is not finite or out of range the column is
 //! written raw (XOR with the previous value, as v1). Varints must be in their shortest form,
-//! so a block has exactly one encoding. For the same reason a column is never written with the
-//! value type and scale of its signal's previous column, adjacent or not: the encoder merges it
-//! into that column, and the decoder refuses it. A blob holds at most [`MAX_BLOB`] bytes.
+//! so a block has exactly one encoding. For the same reason columns are written in order of
+//! local id, each signal's in the order given (that order carries meaning), and a column is
+//! never written with the value type and scale of its signal's previous column: the encoder
+//! sorts the columns and merges such a column into that one, and the decoder refuses a column
+//! whose local id is lower than the previous column's, or written like it with the same local
+//! id. A blob holds at most [`MAX_BLOB`] bytes.
 //! Defines carry `scale` (only on a float signal, within [`MAX_SCALE`]) and `heartbeat_ms`
 //! (spec 3.2); anchors carry validity and leap flags. Section 5 holds logbook entries (ADR
 //! 0015): service, crew, laid-up periods, incidents and notes, signed and receipted like
@@ -17,9 +20,9 @@
 //! attachments over their caps, a blob over its cap, more records than a `u32` counts. It
 //! also refuses a sample whose value is not its column's type (spec 3.1: a column holds one
 //! value type), which no bytes can hold, as `BadTag` of the column's value type. Any other
-//! block is written so it decodes: a column scale it cannot write is written raw, and a
-//! column written like its signal's previous column is merged into it.
-use alloc::collections::BTreeMap;
+//! block is written so it decodes: a column scale it cannot write is written raw, columns are
+//! written stably sorted by local id, and a column written like its signal's previous column
+//! is merged into it.
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -119,7 +122,8 @@ pub struct Column {
     /// column asked to be scaled is written raw when a value is not finite or does not fit;
     /// it then decodes with `scale: None`, its values exact. A column written with the value
     /// type and scale of its signal's previous column (the last before it with its local id,
-    /// adjacent or not) is merged into that column by `encode`.
+    /// adjacent or not) is merged into that column by `encode`, which writes the columns
+    /// stably sorted by local id.
     pub scale: Option<i8>,
     pub samples: Vec<(u64, Value)>,
 }
@@ -333,10 +337,12 @@ impl Block {
     /// than `u32::MAX` records (`TooManyRecords`). So is a sample whose value is not its
     /// column's type, which `push_sample` never builds but a column built by hand can
     /// (`BadTag` of the column's value type, in the decoder's order: at the samples of the
-    /// column it is written in, in sample order). A column written with the value type and
-    /// scale of its signal's previous column, adjacent or not (built by hand, or kept apart by
-    /// `push_sample` but both written raw), is written as part of that column, which decodes
-    /// as both columns' samples in order, where the first of them is.
+    /// column it is written in, in sample order). Columns are written stably sorted by local
+    /// id, so a block decodes with its signals in that order, each signal's columns in the
+    /// order given. A column written with the value type and scale of its signal's previous
+    /// column, adjacent or not (built by hand, or kept apart by `push_sample` but both written
+    /// raw), is written as part of that column, which decodes as both columns' samples in
+    /// order.
     pub fn encode(&self, out: &mut Vec<u8>) -> Result<(), DecodeError> {
         let runs = runs(&self.columns);
         self.check(&runs, u64::from(u32::MAX))?;
@@ -559,10 +565,16 @@ impl Block {
             });
         }
 
-        // Each signal's previous column, as written: its value type and scale.
-        let mut prev = BTreeMap::new();
+        // The previous column, as written: its local id, value type and scale. Columns come in
+        // order of local id, so a signal's previous column, if any, is this one.
+        let mut prev = None;
         for _ in 0..r.count()? {
             let local_id = r.u32()?;
+            // The encoder writes columns in order of local id: one lower than the previous
+            // column's is refused where it is read, as a number out of its range.
+            if prev.is_some_and(|(id, _, _)| local_id < id) {
+                return Err(DecodeError::Overflow);
+            }
             let value_type = r.value_type()?;
             let n = r.records()?;
             let scale = match r.u8()? {
@@ -577,7 +589,8 @@ impl Block {
                 other => return Err(DecodeError::BadTag(other)),
             };
             // The encoder would have written this column as part of its signal's previous one.
-            if prev.insert(local_id, (value_type, scale)) == Some((value_type, scale)) {
+            let column = (local_id, value_type, scale);
+            if prev.replace(column) == Some(column) {
                 return Err(DecodeError::BadTag(value_type as u8));
             }
             let base = block.base_mono_ms;
@@ -610,22 +623,26 @@ impl Block {
 }
 
 /// Columns of one signal written alike: one local id, value type and scale as written
-/// (`scaled` gives it, with the units when the run is scaled). A column written like its
-/// signal's previous run, adjacent or not, joins it. The encoder writes a run as one column,
-/// where its first column is.
+/// (`scaled` gives it, with the units when the run is scaled). The encoder writes a run as one
+/// column.
 struct Run<'a> {
     columns: Vec<&'a Column>,
     scaled: Option<(i8, Vec<i64>)>,
 }
 
+/// The runs `encode` writes, in its order: the columns stably sorted by local id, so each
+/// signal's are together and in the order given, and a column written like its signal's
+/// previous run (adjacent once sorted) joined to it.
 fn runs(columns: &[Column]) -> Vec<Run<'_>> {
+    let mut sorted: Vec<&Column> = columns.iter().collect();
+    sorted.sort_by_key(|c| c.local_id);
     let mut runs: Vec<Run<'_>> = Vec::new();
-    // Each signal's last run, by index.
-    let mut last = BTreeMap::new();
-    for c in columns {
+    for c in sorted {
         let scaled = scaled(c);
-        if let Some(&i) = last.get(&c.local_id) {
-            let run: &mut Run<'_> = &mut runs[i];
+        if let Some(run) = runs
+            .last_mut()
+            .filter(|r| r.columns[0].local_id == c.local_id)
+        {
             let merged = match (&mut run.scaled, scaled.as_ref()) {
                 _ if run.columns[0].value_type != c.value_type => false,
                 (None, None) => true,
@@ -640,7 +657,6 @@ fn runs(columns: &[Column]) -> Vec<Run<'_>> {
                 continue;
             }
         }
-        last.insert(c.local_id, runs.len());
         runs.push(Run {
             columns: vec![c],
             scaled,
