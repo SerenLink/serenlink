@@ -123,12 +123,17 @@ a rule that changes what a device must do (a threshold, `fresh_until`, a hardwar
 floor) can never be silently skipped by old firmware (the fix for A1), while an informational
 field can be added freely.
 
-**Ignored values.** A value under a key from 1000 may be any CBOR item that is well-formed and
-valid (RFC 8949 §5.3, `SEC/D54_RFC-8949-CBOR.md §21`), in deterministic encoding like the rest
-of the payload. A bignum (tag 2 or 3) holds a byte string (RFC 8949 §3.4.3,
-`SEC/D54_RFC-8949-CBOR.md §15`): a verifier refuses a tag 2 or 3 over anything else as malformed.
-A bignum's size is not limited beyond the payload's own cap: a negative bignum of 16 bytes is
-accepted whatever its magnitude, 2^127 and more included.
+**Ignored values.** A value under a key from 1000 may be any CBOR item that is well-formed
+(RFC 8949 §5.3, `SEC/D54_RFC-8949-CBOR.md §21`), in deterministic encoding like the rest of the
+payload, and of CBOR's generic data model but for `undefined` and the simple values other than
+`false`, `true` and `null`, which a verifier refuses as malformed. A tag other than 2 and 3 is
+opaque: it is kept as read, and its content is checked as any other item, not against the tag,
+so a date tag over an integer, or tag 55799 over anything, is accepted. A bignum (tag 2 or 3)
+holds a byte string (RFC 8949 §3.4.3, `SEC/D54_RFC-8949-CBOR.md §15`): a verifier refuses a tag 2
+or 3 over anything else as malformed. A bignum's size is not limited beyond the payload's own
+cap: a negative bignum of 16 bytes is accepted whatever its magnitude, 2^127 and more included.
+A NaN has one encoding, `f97e00` (RFC 8949 §4.2.2): a verifier refuses any other, with a
+payload, a sign bit or in more bytes, as not in deterministic encoding.
 
 **Nesting.** A payload nests at most 16 levels deep. Its depth is the largest number of arrays,
 maps and tags held one inside another, on any path down from the payload's own map, which counts,
@@ -553,12 +558,15 @@ its current trust and artifacts:
   malformed;
 - a payload nested more than 16 levels deep (section 1.2), refused as malformed;
 - a tag 2 or 3 (a bignum) over anything but a byte string (section 1.2), refused as malformed;
+- `undefined`, or a simple value other than `false`, `true` and `null` (section 1.2), refused
+  as malformed;
 - a block define with a `scale` on a signal that is not F32 or F64, or beyond ±18 (section 3.1),
   refused as malformed;
 - version not newer;
 - non-empty unprotected header, the body's or a signer's (except an evidence statement's
   receipts and time);
-- a protected header or payload not in deterministic encoding, or a varint not in its shortest form,
+- a protected header or payload not in deterministic encoding (a NaN other than `f97e00`
+  included, section 1.2), or a varint not in its shortest form,
   or a bit-packed run not at its smallest width, or a trust store not in its one encoding
   (section 1.5), or a block column written like its signal's previous column, or with a lower
   `local_id` than the column before it (section 3.1);
