@@ -294,3 +294,102 @@ fn map_keys_and_empty_containers_count() {
         assert_eq!(decode(&b, 1000, &[]).err(), Some(Refusal::Malformed));
     }
 }
+
+// Spec 1.2 (#114): a value under an ignored key is in CBOR's generic data model, in
+// deterministic encoding: no `undefined`, no simple value but false, true and null, tags other
+// than 2 and 3 opaque, and a NaN only as `f97e00`. The independent verifier's `IgnoredValues`
+// tests the same values.
+
+#[test]
+fn undefined_is_malformed() {
+    for x in [
+        &[0xf7][..],               // undefined
+        &[0x81, 0xf7],             // [undefined]
+        &[0xa1, 0xf7, 0x00],       // {undefined: 0}
+        &[0xc6, 0xf7],             // 6(undefined)
+        &[0xd9, 0xd9, 0xf7, 0xf7], // 55799(undefined)
+    ] {
+        assert_eq!(
+            decode(&extension(x), 100, &[]).err(),
+            Some(Refusal::Malformed),
+            "{x:02x?}"
+        );
+    }
+}
+
+#[test]
+fn a_simple_value_other_than_false_true_or_null_is_malformed() {
+    for x in [
+        &[0xe0][..],   // simple(0)
+        &[0xf0],       // simple(16)
+        &[0xf3],       // simple(19)
+        &[0xf8, 0x20], // simple(32)
+        &[0xf8, 0xff], // simple(255)
+        &[0x81, 0xf0], // [simple(16)]
+    ] {
+        assert_eq!(
+            decode(&extension(x), 100, &[]).err(),
+            Some(Refusal::Malformed),
+            "{x:02x?}"
+        );
+    }
+    for x in [0xf4, 0xf5, 0xf6] {
+        assert!(decode(&extension(&[x]), 100, &[]).is_ok(), "{x:02x}");
+    }
+    // false in two bytes is not well-formed (RFC 8949 §3.3).
+    assert!(decode(&extension(&[0xf8, 0x14]), 100, &[]).is_err());
+}
+
+#[test]
+fn a_tag_other_than_2_or_3_is_opaque() {
+    // Its content is not checked against the tag, and the tag is kept as read.
+    for x in [
+        &[0xc0, 0x01][..],                     // 0(1): a date over an integer
+        &[0xc1, 0x61, 0x61],                   // 1("a"): an epoch date over text
+        &[0xc4, 0x00],                         // 4(0): a decimal fraction over an integer
+        &[0xc1, 0x01],                         // 1(1): a valid epoch date
+        &[0xd9, 0xd9, 0xf7, 0x00],             // 55799(0): self-described CBOR
+        &[0xd8, 0x18, 0x00],                   // 24(0): encoded CBOR over an integer
+        &[0xd8, 0x1c, 0x01],                   // 28(1): a shareable value
+        &[0xd9, 0x01, 0x02, 0x80],             // 258([]): a set
+        &[0xc1, 0xc1, 0x01],                   // 1(1(1))
+        &[0xa1, 0xc0, 0x81, 0x01, 0xf6],       // {0([1]): null}
+        &[0xd9, 0x03, 0xe8, 0xf9, 0x7e, 0x00], // 1000(NaN)
+    ] {
+        let m = decode(&extension(x), 100, &[1000]).unwrap_or_else(|e| panic!("{x:02x?}: {e:?}"));
+        assert_eq!(cbor::encode(m.req(1000).unwrap()), x, "{x:02x?}");
+    }
+    // What the tag holds is still deterministic: 1(1.0 in four bytes), 0({1: 0, 0: 0}).
+    for x in [
+        &[0xc1, 0xfa, 0x3f, 0x80, 0x00, 0x00][..],
+        &[0xc0, 0xa2, 0x01, 0x00, 0x00, 0x00],
+    ] {
+        assert_eq!(
+            decode(&extension(x), 100, &[]).err(),
+            Some(Refusal::NonCanonical),
+            "{x:02x?}"
+        );
+    }
+}
+
+#[test]
+fn a_nan_is_deterministic_only_as_f97e00() {
+    assert!(decode(&extension(&[0xf9, 0x7e, 0x00]), 100, &[]).is_ok());
+    for x in [
+        &[0xf9, 0x7e, 0x01][..],               // a payload
+        &[0xf9, 0x7f, 0xff],                   // a payload
+        &[0xf9, 0x7c, 0x01],                   // signalling
+        &[0xf9, 0xfe, 0x00],                   // negative
+        &[0xfa, 0x7f, 0xc0, 0x00, 0x00],       // in four bytes
+        &[0xfa, 0x7f, 0xc0, 0x00, 0x01],       // a payload half cannot hold
+        &[0xfb, 0x7f, 0xf8, 0, 0, 0, 0, 0, 0], // in eight bytes
+        &[0xfb, 0x7f, 0xf8, 0, 0, 0, 0, 0, 1], // a payload single cannot hold
+        &[0x81, 0xf9, 0x7e, 0x01],             // [NaN with a payload]
+    ] {
+        assert_eq!(
+            decode(&extension(x), 100, &[]).err(),
+            Some(Refusal::NonCanonical),
+            "{x:02x?}"
+        );
+    }
+}

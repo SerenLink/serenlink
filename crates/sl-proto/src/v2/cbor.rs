@@ -14,7 +14,7 @@
 //! limited to 128 bits. ciborium's own reader differs on both (it keeps a bignum tag over
 //! anything as a plain tag, and refuses a negative bignum past `i128`), so `read` builds the
 //! value from ciborium's low-level decoder instead; everything but bignums it reads as
-//! ciborium does.
+//! ciborium does, but `undefined`, which ciborium reads as null and spec 1.2 does not allow.
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
@@ -88,15 +88,17 @@ pub fn decode(bytes: &[u8], cap: usize, known: &[u64]) -> Result<Map, Refusal> {
 
 /// Read one CBOR item from the front of `bytes`, nested at most [`MAX_DEPTH`] deep, and leave
 /// the rest in `bytes`: deeper is `Malformed`, refused before anything recurses over it, and so
-/// is a bignum tag over anything but a byte string.
+/// is a bignum tag over anything but a byte string, `undefined` and any simple value but false,
+/// true and null (spec 1.2).
 pub(crate) fn read(bytes: &mut &[u8]) -> Result<Value, Refusal> {
     item(&mut Decoder::from(bytes), MAX_DEPTH)
 }
 
 type Reader<'a, 'b> = Decoder<&'a mut &'b [u8]>;
 
-/// One item, with `levels` more levels of nesting allowed for it. Apart from bignums, this is
-/// ciborium's `Value` deserialization: the same headers give the same value or a refusal.
+/// One item, with `levels` more levels of nesting allowed for it. Apart from bignums and
+/// `undefined`, this is ciborium's `Value` deserialization: the same headers give the same value
+/// or a refusal.
 fn item(dec: &mut Reader, levels: usize) -> Result<Value, Refusal> {
     Ok(match pull(dec)? {
         Header::Positive(n) => Value::Integer(n.into()),
@@ -134,7 +136,8 @@ fn item(dec: &mut Reader, levels: usize) -> Result<Value, Refusal> {
         Header::Float(f) => Value::Float(f),
         Header::Simple(simple::FALSE) => Value::Bool(false),
         Header::Simple(simple::TRUE) => Value::Bool(true),
-        Header::Simple(simple::NULL | simple::UNDEFINED) => Value::Null,
+        Header::Simple(simple::NULL) => Value::Null,
+        // Spec 1.2: no `undefined` (ciborium reads it as null) and no other simple value.
         Header::Simple(_) | Header::Break => return Err(Refusal::Malformed),
     })
 }
@@ -217,10 +220,14 @@ fn text_string(dec: &mut Reader, len: Option<usize>) -> Result<String, Refusal> 
     Ok(out)
 }
 
+/// The NaN of `f97e00`, as an `f64`: positive, quiet, no payload.
+const CANONICAL_NAN: u64 = 0x7ff8_0000_0000_0000;
+
 /// Re-encoding reproduces lengths and integer forms, but not map key order: a `Value::Map`
 /// keeps its entries as read. So every map, at any depth and under any key (ignored ones
 /// included), must have strictly ascending keys in the bytewise order of their encodings
-/// (RFC 8949 §4.2.1), which also rules out duplicates.
+/// (RFC 8949 §4.2.1), which also rules out duplicates. Nor does it make a NaN canonical: one
+/// with a payload or its sign bit set re-encodes as read, and spec 1.2 allows only `f97e00`.
 pub(crate) fn deterministic(value: &Value) -> Result<(), Refusal> {
     match value {
         Value::Map(entries) => {
@@ -238,6 +245,10 @@ pub(crate) fn deterministic(value: &Value) -> Result<(), Refusal> {
         }
         Value::Array(items) => items.iter().try_for_each(deterministic),
         Value::Tag(_, inner) => deterministic(inner),
+        // Spec 1.2: a NaN has one encoding, `f97e00`. ciborium writes a NaN's payload and sign
+        // back as read, and writes this one NaN as `f97e00`, so re-encoding refuses its longer
+        // forms.
+        Value::Float(f) if f.is_nan() && f.to_bits() != CANONICAL_NAN => Err(Refusal::NonCanonical),
         _ => Ok(()),
     }
 }
@@ -517,6 +528,21 @@ mod tests {
         }
     }
 
+    /// Whether the item ciborium read from the front of `b`, leaving `left` bytes, holds an
+    /// `undefined`: some `f7` in it that, made `f6` (null), leaves ciborium's reading
+    /// unchanged. ciborium reads both as null; an `f7` anywhere else (in an integer, a length, a
+    /// string, a float) changes what is read when changed.
+    fn holds_undefined(b: &[u8], read: &Value, left: usize) -> bool {
+        (0..b.len() - left).filter(|i| b[*i] == 0xf7).any(|i| {
+            let mut changed = b.to_vec();
+            changed[i] = 0xf6;
+            let mut rest = &changed[..];
+            let again: Result<Value, _> =
+                coset::cbor::de::from_reader_with_recursion_limit(&mut rest, MAX_DEPTH);
+            again.is_ok_and(|v| encode(&v) == encode(read) && rest == &b[b.len() - left..])
+        })
+    }
+
     #[test]
     fn a_bignum_over_an_indefinite_length_byte_string_is_its_value() {
         // 2(_ h'01'), 3(_ h'00', h'01'): a level, as ciborium counts it, then the integer.
@@ -546,9 +572,10 @@ mod tests {
         #![proptest_config(ProptestConfig::with_cases(5000))]
 
         /// `read` decodes as ciborium's own reader does, refusals, nesting bound and bytes
-        /// left over included, but for bignums: a tag 2 or 3 over anything but a byte string is
-        /// refused, a bignum is its value (`bignum`) whatever its size, and the one thing `read`
-        /// accepts that ciborium refuses is a negative bignum of 16 bytes past `i128`.
+        /// left over included, but for bignums and `undefined`: a tag 2 or 3 over anything but a
+        /// byte string is refused, a bignum is its value (`bignum`) whatever its size, the one
+        /// thing `read` accepts that ciborium refuses is a negative bignum of 16 bytes past
+        /// `i128`, and an item holding `undefined`, which ciborium reads as null, is refused.
         #[test]
         fn read_decodes_as_ciborium_does(b in deep(), cut in any::<prop::sample::Index>(), whole in any::<bool>()) {
             let b = if whole { &b[..] } else { &b[..cut.index(b.len() + 1)] };
@@ -556,12 +583,17 @@ mod tests {
             let read = read(&mut ours);
             let reference: Result<Value, _> =
                 coset::cbor::de::from_reader_with_recursion_limit(&mut theirs, MAX_DEPTH);
+            let undefined = reference
+                .as_ref()
+                .is_ok_and(|r| holds_undefined(b, r, theirs.len()));
             match (read, reference.map(intended)) {
                 (Ok(a), Ok(Some(r))) => {
+                    prop_assert!(!undefined, "read {a:?} holding undefined");
                     prop_assert_eq!(format!("{a:?}"), format!("{r:?}"));
                     prop_assert_eq!(ours.len(), theirs.len());
                 }
                 (Err(e), Err(_) | Ok(None)) => prop_assert_eq!(e, Refusal::Malformed),
+                (Err(e), Ok(Some(_))) if undefined => prop_assert_eq!(e, Refusal::Malformed),
                 (Ok(a), Err(_)) => prop_assert!(past_i128(&a), "read {a:?}, ciborium refused"),
                 (a, r) => prop_assert!(false, "read {a:?}, ciborium {r:?}"),
             }
