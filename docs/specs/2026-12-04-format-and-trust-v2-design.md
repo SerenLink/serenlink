@@ -200,14 +200,15 @@ payload must fit):
 | `fresh_until` | UTC; a device treats the store as stale after it, and checks against time not supplied by the gateway (GNSS anchors), section 3.1 |
 | `release_keys` | `[{ed25519_pub, slhdsa_pub, roles, valid_from?, valid_until?}]`, up to 6; roles: `trust`, `firmware`, `tables`, `config`, `identity`, `log`. A key holding `log` holds no other role: it is the online log key (section 3.5), never a release key. Only a log key carries a validity window (UTC ms), which bounds the checkpoints it may sign; a window on any other key is refused, since nothing would hold it. A `valid_from` of 0 is written by leaving the field out. No two keys share a half |
 | `thresholds` | per role, between 1 and the number of keys holding that role; 1 today |
-| `min_identity_serial`, `revoked_identity_serials` | identity certificate revocation, up to 64, strictly ascending |
+| `min_identity_serial`, `identity_floor`, `revoked_identity_serials` | identity certificate revocation. `revoked_identity_serials`, up to 64, strictly ascending, are revoked whatever the time. `identity_floor`, optional, is a list of 1 to 32 steps `[serial, from_ms]` above `min_identity_serial`, and the two read as one floor, `[[min_identity_serial, 0]] ++ identity_floor`, under the rules of `device_floor` below: an identity serial is revoked from the `from_ms` of the first step whose serial is above it, so below `min_identity_serial` whatever the time, and above the last step the floor does not revoke it. The time compared is the receipted registration time of the device certificate the identity signed: device certificates registered before the step keep their standing, and so do their devices' later frames; without a proven time the identity is refused (ADR 0018) |
 | `revoked_devices`, `device_floor` | device certificate revocation. `revoked_devices` is `[[serial, from_ms]]`, up to 256, strictly ascending by serial, each revocation effective from `from_ms`. `device_floor`, optional, is a list of 1 to 32 steps `[serial, from_ms]`, strictly ascending in serial and in `from_ms`, the first serial at least 1: a device serial is revoked from the `from_ms` of the first step whose serial is above it, as if it were listed with that time, and above the last step the floor does not revoke it; absent, there is no floor. Frames registered before a revocation's or the floor's `from_ms` keep their standing, which only a receipted registration time can show; without one the device is refused. 32 steps, one a year, compact revocations for 32 years before two steps must merge |
 | `min_full_version` | the oldest protocol version given full service (section 4.3) |
 | `appliance_tls_root` | DER, ECDSA P-256 (section 5.2); absent until the appliance exists |
 
 A store has one encoding: the same keys and the same listed revocations are written one way only. An
 explicit `valid_from` of 0, an empty `device_floor` or one with a step at serial 0 (which revokes
-nothing), floor steps not strictly ascending in both serial and `from_ms` (a lower step whose
+nothing), an empty `identity_floor` or one whose first step is not above `min_identity_serial`
+(which revokes nothing more) or is from 0 (which is `min_identity_serial` written another way), floor steps not strictly ascending in both serial and `from_ms` (a lower step whose
 `from_ms` is not earlier than a higher step's would make the floor revoke lower serials later than
 higher ones, and only on ascending steps does "the first step above a serial" give the same time as
 "any step above it"), a revocation list out of order or repeating a serial, or a listed revocation
@@ -222,8 +223,10 @@ A successor store is accepted only if it meets the current store's `trust` thres
 own, as TUF requires of a new root, so a store cannot name keys that never signed it. Revocation
 only grows: a successor's `min_identity_serial` is never below the current store's, and a serial
 leaves `revoked_identity_serials` only once it is below the successor's `min_identity_serial`.
-Every device serial the current `device_floor` revokes, the successor's revokes from the same
-time or earlier; since the time a floor revokes a serial from never falls as the serial rises, it
+Every identity serial the current identity floor revokes (`[[min_identity_serial, 0]] ++
+identity_floor`), and every device serial the current `device_floor` revokes, the successor's
+floor revokes from the same time or earlier, so raising `min_identity_serial` over a step is
+growth; since the time a floor revokes a serial from never falls as the serial rises, it
 is enough that for each current step `[s, t]` the successor revokes serial `s − 1` from `t` or
 earlier. A device revocation's `from_ms` never moves later, and the revocation leaves
 `revoked_devices` only once the successor's `device_floor` covers it. Moving a `from_ms` earlier
@@ -555,8 +558,8 @@ its current trust and artifacts:
   malformed;
 - a trust store successor that revokes less than the current store: a lower
   `min_identity_serial`, a revoked identity serial dropped at or above the successor's
-  `min_identity_serial`, a successor's `device_floor` that revokes some serial later than the
-  current store's does (dropped, lowered or moved later), or a device revocation moved later or
+  `min_identity_serial`, a successor's identity floor or `device_floor` that revokes some serial
+  later than the current store's does (dropped, lowered or moved later), or a device revocation moved later or
   dropped where the successor's `device_floor` does not cover it (section 1.5), refused as
   malformed;
 - a payload nested more than 16 levels deep (section 1.2), refused as malformed;
@@ -580,7 +583,8 @@ its current trust and artifacts:
 size, tree size or time not matching the checkpoint's protected header, a log key not in the
 trust store or holding another role, a checkpoint outside its log key's window, only one half of
 a hybrid log key, a registration after its checkpoint, a device certificate not receipted under
-the same checkpoint before the frame, a device revoked (listed, or below the store's
+the same checkpoint before the frame, an identity revoked (listed, or by the identity floor) at or
+before the device certificate's registration, a device revoked (listed, or below the store's
 `device_floor`) at or before the registration, or an anchor that is not a later checkpoint
 consistent with the evidence's: the evidence is refused, with the reason.
 
