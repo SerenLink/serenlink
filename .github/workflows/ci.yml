@@ -59,10 +59,13 @@ jobs:
       # a full key match never save a new one (#82). Hashing the root manifest into `key` starts
       # a new cache on any change to it; `key` is also in the restore key, so that first run
       # builds the dependencies cold.
+      # rust-cache also hashes `rustc -vV`; run through the dev shell, that is the flake's
+      # toolchain, the one the checks build with, not the runner image's (#129).
       - if: steps.attest.outputs.attested != 'true'
         uses: Swatinem/rust-cache@v2
         with:
           key: ${{ hashFiles('Cargo.toml') }}
+          cmd-format: nix develop -c {0}
       - name: Format, clippy, tests (with zstd), no_std
         if: steps.attest.outputs.attested != 'true'
         run: nix develop -c scripts/ci-checks.sh rust
