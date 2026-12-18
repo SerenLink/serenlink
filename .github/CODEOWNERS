@@ -32,3 +32,4 @@ pyvenv.cfg                   @serenlink/owners
 /AGENTS.md                   @serenlink/owners
 /CLAUDE.md                   @serenlink/owners
 /flake.nix                   @serenlink/owners
+/flake.lock                  @serenlink/owners
