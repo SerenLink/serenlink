@@ -755,7 +755,7 @@ fn the_device_floor_never_falls_nor_moves_later() {
     ] {
         next.device_floor = f;
         assert_eq!(
-            current.accept_successor(&next.sign(&[&a])),
+            current.accept_successor(&next.sign(&[&a]).unwrap()),
             Err(Refusal::Malformed),
             "{:?}",
             next.device_floor
@@ -765,7 +765,7 @@ fn the_device_floor_never_falls_nor_moves_later() {
     for f in [floor(&[(5, 5_000)]), floor(&[(6, 4_000)])] {
         next.device_floor = f;
         assert_eq!(
-            current.accept_successor(&next.sign(&[&a])),
+            current.accept_successor(&next.sign(&[&a]).unwrap()),
             Ok(next.clone())
         );
     }
@@ -793,7 +793,7 @@ fn a_successor_floor_revokes_each_old_steps_range_no_later() {
     ] {
         next.device_floor = f;
         assert_eq!(
-            current.accept_successor(&next.sign(&[&a])),
+            current.accept_successor(&next.sign(&[&a]).unwrap()),
             Err(Refusal::Malformed),
             "{:?}",
             next.device_floor
@@ -812,7 +812,7 @@ fn a_successor_floor_revokes_each_old_steps_range_no_later() {
     ] {
         next.device_floor = f;
         assert_eq!(
-            current.accept_successor(&next.sign(&[&a])),
+            current.accept_successor(&next.sign(&[&a]).unwrap()),
             Ok(next.clone())
         );
     }
@@ -835,7 +835,7 @@ fn a_device_revocation_leaves_only_when_the_new_floor_covers_it() {
     ] {
         next.device_floor = f;
         assert_eq!(
-            current.accept_successor(&next.sign(&[&a])),
+            current.accept_successor(&next.sign(&[&a]).unwrap()),
             Err(Refusal::Malformed),
             "{:?}",
             next.device_floor
@@ -848,7 +848,7 @@ fn a_device_revocation_leaves_only_when_the_new_floor_covers_it() {
     ] {
         next.device_floor = f;
         assert_eq!(
-            current.accept_successor(&next.sign(&[&a])),
+            current.accept_successor(&next.sign(&[&a]).unwrap()),
             Ok(next.clone())
         );
     }
