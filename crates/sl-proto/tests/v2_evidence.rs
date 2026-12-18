@@ -18,6 +18,7 @@ use sl_proto::v2::receipt::{
 use sl_proto::v2::refusal::Refusal;
 use sl_proto::v2::release::{ReleaseSecret, Roles};
 use sl_proto::v2::signed::FORMAT_LABEL;
+use sl_proto::v2::trust::{FloorStep, TrustStore};
 
 const T0: u64 = 1_796_000_000_000;
 const CERT_MS: u64 = T0 + 500;
@@ -115,6 +116,26 @@ fn evidence_verifies_with_both_halves_of_the_log_key() {
     // Whatever the certificate's hardware id, no attestation means a software-held key.
     assert_eq!(v.key_protection, KeyProtection::Software);
     assert_eq!(v.lag_ms(), None);
+}
+
+#[test]
+fn an_identity_floor_counts_from_the_device_certificates_registration() {
+    // The world's identity is serial 2; a floor step at 3 revokes it from `from_ms`. Its device
+    // certificate, registered at CERT_MS, keeps its standing for later frames when the step is
+    // later than CERT_MS, and loses it otherwise, whatever the frame's own time.
+    let w = world();
+    let (frames, tree) = log_of_frames(&w, registered);
+    let (f, c) = bundle(&w, &w.log, &frames, &tree, 2, registered(2), &BOTH);
+    let floored = |from_ms| TrustStore {
+        identity_floor: vec![FloorStep { serial: 3, from_ms }],
+        ..w.store.clone()
+    };
+    assert!(verify_evidence(&f, &c, &w.identity_cert, None, &floored(CERT_MS + 1)).is_ok());
+    assert!(CERT_MS + 1 < registered(2));
+    assert_eq!(
+        verify_evidence(&f, &c, &w.identity_cert, None, &floored(CERT_MS)).err(),
+        Some(Refusal::Revoked)
+    );
 }
 
 #[test]
