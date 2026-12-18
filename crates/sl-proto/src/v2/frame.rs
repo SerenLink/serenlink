@@ -321,17 +321,19 @@ pub fn open(signed_frame: &[u8], device_public: &[u8; 32]) -> Result<Frame, Refu
 }
 
 /// Frame ← device certificate ← identity certificate ← trust store, with no trust in
-/// SerenLink's server. `registered_ms` is the frame's proven registration time, if any
-/// (evidence, Task 12): device revocations take effect from their stated time only when the
-/// time is proven.
+/// SerenLink's server. `registered_ms` is the frame's proven registration time and
+/// `cert_registered_ms` the device certificate's, if any (evidence, Task 12): device
+/// revocations take effect from their stated time for the frame, identity revocations for the
+/// certificate the identity signed, and only when the time is proven.
 pub fn verify_chain_at(
     frame: &[u8],
     device_cert: &[u8],
     identity_cert: &[u8],
     store: &TrustStore,
     registered_ms: Option<u64>,
+    cert_registered_ms: Option<u64>,
 ) -> Result<(Frame, DeviceCert), Refusal> {
-    let identity = IdentityCert::open(identity_cert, store, None, None)?;
+    let identity = IdentityCert::open_at(identity_cert, store, None, None, cert_registered_ms)?;
     let device = DeviceCert::open(device_cert, &identity.public_key)?;
     if !identity.hardware_ids.is_empty() && !identity.hardware_ids.contains(&device.hardware_id) {
         return Err(Refusal::WrongHardware);
@@ -352,5 +354,5 @@ pub fn verify_chain(
     identity_cert: &[u8],
     store: &TrustStore,
 ) -> Result<(Frame, DeviceCert), Refusal> {
-    verify_chain_at(frame, device_cert, identity_cert, store, None)
+    verify_chain_at(frame, device_cert, identity_cert, store, None, None)
 }
