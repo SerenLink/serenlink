@@ -81,7 +81,7 @@ release-manifest = {
   3 => hardware-id,
   4 => uint .ge 1,                  ; body size
   5 => bstr .size 32,               ; SHA-256 of the body
-  6 => [0*16 u32],                  ; protocol versions the firmware speaks
+  6 => [1*16 u32],                  ; protocol versions the firmware speaks
   extensions
 }
 
