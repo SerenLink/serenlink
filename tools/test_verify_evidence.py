@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from collections.abc import Mapping
 from unittest import mock
 from pathlib import Path
 
@@ -1015,6 +1016,49 @@ class Bignums(unittest.TestCase):
                     zero = bytes([0xc0 | tag, 0x40 | size]) + bytes(size)
                     raises(self, "not deterministic", ve.payload_map, nested(1, leaf=zero), "x", ())
             ve.payload_map(nested(1, leaf=bignum(tag, 17)), "x", ())
+
+
+
+class IgnoredValues(unittest.TestCase):
+    """Spec 1.2 (#114): a value under an ignored key is in CBOR's generic data model, in
+    deterministic encoding: no `undefined`, no simple value but false, true and null, tags other
+    than 2 and 3 opaque, and a NaN only as `f97e00`. Task 2's `v2_cbor.rs` tests the same values."""
+
+    def test_undefined(self):
+        for x in ("f7", "81f7", "a1f700", "c6f7", "d9d9f7f7"):
+            with self.subTest(x=x):
+                raises(self, "undefined", ve.payload_map, nested(1, leaf=bytes.fromhex(x)), "x", ())
+
+    def test_a_simple_value_other_than_false_true_or_null(self):
+        for x in ("e0", "f0", "f3", "f820", "f8ff", "81f0"):
+            with self.subTest(x=x):
+                raises(self, "simple value", ve.payload_map, nested(1, leaf=bytes.fromhex(x)), "x", ())
+        for x in (b"\xf4", b"\xf5", b"\xf6"):
+            ve.payload_map(nested(1, leaf=x), "x", ())
+        # false in two bytes is not well-formed (RFC 8949 3.3).
+        with self.assertRaises(cbor2.CBORDecodeError):
+            ve.payload_map(nested(1, leaf=b"\xf8\x14"), "x", ())
+
+    def test_a_tag_other_than_2_or_3_is_opaque(self):
+        # Its content is not checked against the tag, and the tag is kept as read: cbor2 would
+        # refuse 0(1), make 1(1) a datetime and drop 55799.
+        for x in ("c001", "c16161", "c400", "c101", "d9d9f700", "d81800", "d81c01", "d9010280",
+                  "c1c101", "a1c08101f6", "d903e8f97e00"):
+            with self.subTest(x=x):
+                m = ve.payload_map(nested(1, leaf=bytes.fromhex(x)), "x", (), (1000,))
+                self.assertIsInstance(m[1000], (cbor2.CBORTag, Mapping))
+                self.assertEqual(ve.deterministic(m[1000]).hex(), x)
+        # What the tag holds is still deterministic: 1(1.0 in four bytes), 0({1: 0, 0: 0}).
+        for x in ("c1fa3f800000", "c0a201000000"):
+            with self.subTest(x=x):
+                raises(self, "deterministic", ve.payload_map, nested(1, leaf=bytes.fromhex(x)), "x", ())
+
+    def test_a_nan_only_as_f97e00(self):
+        ve.payload_map(nested(1, leaf=b"\xf9\x7e\x00"), "x", ())
+        for x in ("f97e01", "f97fff", "f97c01", "f9fe00", "fa7fc00000", "fa7fc00001",
+                  "fb7ff8000000000000", "fb7ff8000000000001", "81f97e01"):
+            with self.subTest(x=x):
+                raises(self, "not deterministic", ve.payload_map, nested(1, leaf=bytes.fromhex(x)), "x", ())
 
 
 def longest_consistency_proof():

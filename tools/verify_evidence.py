@@ -21,8 +21,6 @@ Written from the spec, not the Rust. Known differences:
   themselves and stay within 9e15. As in the Rust, a column's scale is not checked against its
   signal's define, which may differ or be absent (#48). The data facts of "What a verifier
   reports" are not reported yet.
-- An ignored extension value (key 1000 and up) under a tag cbor2 decodes itself (a date, say)
-  may not re-encode to its bytes and is then refused as not deterministic.
 - The Rust side's own size limits on receipts, statements and anchors are not applied.
 - RFC 3161 tokens are listed, not verified.
 - The trust store chain is the one DIR holds: a successor left out is not noticed, so the
@@ -132,11 +130,35 @@ def head(major, n):
             return bytes([major << 5 | ai]) + n.to_bytes(size, "big")
 
 
+class Opaque(Mapping):
+    """cbor2's semantic decoders, one for every tag but a bignum's (2 and 3): each keeps the tag
+    as read, over its content decoded as any other item (spec 1.2: tags other than 2 and 3 are
+    opaque). Left to itself, cbor2 refuses some tags over content they do not admit (`0(1)`),
+    and decodes others into what it cannot write back as read (`1(1)` a datetime, `55799(0)`
+    its content), so their bytes could not be checked against a re-encoding."""
+
+    def __getitem__(self, tag):
+        if tag in (2, 3):
+            raise KeyError(tag)
+        return lambda value, immutable: cbor2.CBORTag(tag, value)
+
+    def __iter__(self):
+        return iter(())
+
+    def __len__(self):
+        return 0
+
+
 def deterministic(item):
     """The RFC 8949 §4.2.1 encoding of a decoded item. cbor2's canonical mode sorts map keys
-    length-first (RFC 7049), so maps are written in the order read, their keys checked bytewise.
-    Maps inside tags decode as cbor2's frozendict, hence Mapping. Any value is allowed here, as
-    ignored extensions may hold anything; the fields read are type-checked where they are used."""
+    length-first (RFC 7049), so maps are written in the order read, their keys checked bytewise,
+    and tags are written here too. Maps inside tags decode as cbor2's frozendict, hence Mapping.
+    An ignored extension may hold any value of CBOR's generic data model (spec 1.2): not
+    `undefined` nor a simple value but false, true and null, and a NaN only as `f97e00`, which
+    is how cbor2's canonical mode writes every NaN. The fields read are type-checked where they
+    are used."""
+    need(item is not cbor2.undefined, "undefined is not allowed")
+    need(not isinstance(item, cbor2.CBORSimpleValue), "a simple value other than false, true and null")
     if isinstance(item, Mapping):
         keys = [deterministic(k) for k in item]
         need(all(a < b for a, b in zip(keys, keys[1:])), "map keys not in deterministic order")
@@ -151,7 +173,7 @@ def deterministic(item):
 def canonical(data):
     """Decode, refusing anything that is not deterministic CBOR (sorted keys included)."""
     bstr(data, "encoded item")
-    item = cbor2.loads(data)
+    item = cbor2.loads(data, semantic_decoders=Opaque())
     need(deterministic(item) == data, "not deterministic CBOR")
     return item
 
