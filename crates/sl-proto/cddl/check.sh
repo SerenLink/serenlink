@@ -26,17 +26,19 @@ checks=(
 
 # Coverage first: a vector without a check, or a check without its vector, fails the run before
 # anything is validated.
-listed=" "
-for entry in "${checks[@]}"; do listed+="${entry#* } "; done
 uncovered=0
 for path in "$vectors"/*.cbor; do
-  file="${path##*/}"
-  if [[ $listed != *" $file "* ]]; then
+  file="${path##*/}" covered=0
+  for entry in "${checks[@]}"; do
+    read -r _ listed <<< "$entry"
+    if [[ $listed == "$file" ]]; then covered=1; fi
+  done
+  if [[ $covered == 0 ]]; then
     echo "FAIL  $file has no check: add it to \`checks\` in $0"; uncovered=1
   fi
 done
 for entry in "${checks[@]}"; do
-  file="${entry#* }"
+  read -r _ file <<< "$entry"
   if [[ ! -f "$vectors/$file" ]]; then
     echo "FAIL  $file is in \`checks\` but not in vectors/"; uncovered=1
   fi
