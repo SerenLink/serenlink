@@ -454,25 +454,6 @@ fn columns_written_raw_merge_with_a_raw_neighbour_of_their_signal() {
 }
 
 #[test]
-fn decode_refuses_a_column_written_like_its_signals_previous_column() {
-    // Columns of signals 1, 2 and 3, then signal 3's id rewritten as 1: signal 1's previous
-    // column is two columns back, written alike. The third column starts where a block of the
-    // first two alone ends. Its local id is lower than the column before it, so it is refused
-    // there (#121), before its value type and scale are read.
-    let first = column(1, None, vec![(0, Value::I64(5))]);
-    let second = column(2, None, vec![(1, Value::Bool(true))]);
-    let third = column(3, None, vec![(2, Value::I64(6))]);
-    let at = encoded(&block_of(vec![first.clone(), second.clone()])).len();
-    let mut buf = encoded(&block_of(vec![first, second, third]));
-    assert_eq!(buf[at], 3);
-    buf[at] = 1;
-    assert_eq!(
-        Block::decode_bounded(&buf, u32::MAX),
-        Err(DecodeError::Overflow)
-    );
-}
-
-#[test]
 fn a_column_unlike_its_signals_previous_column_round_trips() {
     // Each column of signal 1 differs from signal 1's column before it, though not from an
     // earlier one: push_sample builds these, and they stay apart.
@@ -592,6 +573,8 @@ fn decode_refuses_a_column_whose_local_id_is_lower_than_the_previous_columns() {
     ] {
         assert!(Block::decode_bounded(&with_columns(&ordered), u32::MAX).is_ok());
     }
+    // The last: signal 1's second column, after signal 2's, is also written like signal 1's
+    // previous column (#101), but its local id is read, and refused, first.
     for unordered in [
         vec![two.clone(), one.clone()],
         vec![two.clone(), two_again.clone(), one.clone()],
@@ -1407,5 +1390,33 @@ proptest! {
             Block::decode_bounded(&with_columns(&[hi, lo]), u32::MAX),
             Err(DecodeError::Overflow)
         );
+    }
+
+    /// A block's columns, as written, given back in any order: the decoder refuses them, or
+    /// takes them and they re-encode to exactly those bytes (spec 3.1: one encoding, #121).
+    /// Covers columns of several signals, a signal's own columns moved about, and merging.
+    #[test]
+    fn columns_written_in_any_order_decode_only_in_their_one_encoding(
+        columns in prop::collection::vec(any_column(), 0..6),
+        keys in prop::collection::vec(any::<u8>(), 6),
+    ) {
+        let b = block_of(columns);
+        let mut out = Vec::new();
+        prop_assume!(b.encode(&mut out).is_ok());
+        // Each column as decoded is one run, so written alone it gives that run's bytes.
+        let written = Block::decode_bounded(&out, u32::MAX).unwrap().columns;
+        let mut slices: Vec<(u8, Vec<u8>)> =
+            written.iter().zip(&keys).map(|(c, k)| (*k, column_bytes(c))).collect();
+        prop_assert_eq!(
+            with_columns(&slices.iter().map(|s| s.1.clone()).collect::<Vec<_>>()),
+            out
+        );
+        slices.sort_by_key(|s| s.0);
+        let shuffled = with_columns(&slices.into_iter().map(|s| s.1).collect::<Vec<_>>());
+        if let Ok(back) = Block::decode_bounded(&shuffled, u32::MAX) {
+            let mut again = Vec::new();
+            back.encode(&mut again).unwrap();
+            prop_assert_eq!(again, shuffled);
+        }
     }
 }
