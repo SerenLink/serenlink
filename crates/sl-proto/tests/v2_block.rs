@@ -457,7 +457,8 @@ fn columns_written_raw_merge_with_a_raw_neighbour_of_their_signal() {
 fn decode_refuses_a_column_written_like_its_signals_previous_column() {
     // Columns of signals 1, 2 and 3, then signal 3's id rewritten as 1: signal 1's previous
     // column is two columns back, written alike. The third column starts where a block of the
-    // first two alone ends.
+    // first two alone ends. Its local id is lower than the column before it, so it is refused
+    // there (#121), before its value type and scale are read.
     let first = column(1, None, vec![(0, Value::I64(5))]);
     let second = column(2, None, vec![(1, Value::Bool(true))]);
     let third = column(3, None, vec![(2, Value::I64(6))]);
@@ -467,7 +468,7 @@ fn decode_refuses_a_column_written_like_its_signals_previous_column() {
     buf[at] = 1;
     assert_eq!(
         Block::decode_bounded(&buf, u32::MAX),
-        Err(DecodeError::BadTag(ValueType::I64 as u8))
+        Err(DecodeError::Overflow)
     );
 }
 
@@ -485,7 +486,7 @@ fn a_column_unlike_its_signals_previous_column_round_trips() {
     b.push_sample(1, None, 4, Value::Enum(5));
     b.push_sample(1, None, 5, Value::I64(6));
     assert_eq!(b.columns.len(), 8);
-    assert_eq!(round_trip(&b), b);
+    assert_eq!(round_trip(&b), by_local_id(&b));
 }
 
 #[test]
@@ -552,6 +553,157 @@ fn a_refusal_in_a_merged_column_comes_where_its_signals_previous_column_is_read(
             blob_holding_an_int,
             int_holding_a_bool
         ])),
+        DecodeError::BadTag(ValueType::I64 as u8)
+    );
+}
+
+/// `b` with its columns stably sorted by local id: how `encode` writes them (spec 3.1, #121).
+fn by_local_id(b: &Block) -> Block {
+    let mut sorted = b.clone();
+    sorted.columns.sort_by_key(|c| c.local_id);
+    sorted
+}
+
+/// A column as `encode` writes it, alone, in a block of `block_of`.
+fn column_bytes(c: &Column) -> Vec<u8> {
+    let prefix = encoded(&block_of(Vec::new())).len();
+    encoded(&block_of(vec![c.clone()]))[prefix..].to_vec()
+}
+
+/// A block of `block_of` holding columns written as `columns`, in that order, unchecked.
+fn with_columns(columns: &[Vec<u8>]) -> Vec<u8> {
+    let mut buf = encoded(&block_of(Vec::new()));
+    // The column count, the empty block's last byte, as a one-byte varint.
+    assert!(columns.len() < 0x80);
+    *buf.last_mut().unwrap() = columns.len() as u8;
+    buf.extend(columns.concat());
+    buf
+}
+
+#[test]
+fn decode_refuses_a_column_whose_local_id_is_lower_than_the_previous_columns() {
+    let one = column_bytes(&column(1, None, vec![(0, Value::I64(5))]));
+    let two = column_bytes(&column(2, None, vec![(1, Value::Bool(true))]));
+    let two_again = column_bytes(&column(2, None, vec![(2, Value::Enum(3))]));
+    for ordered in [
+        vec![one.clone(), two.clone()],
+        vec![two.clone(), two_again.clone()],
+        vec![one.clone(), two.clone(), two_again.clone()],
+    ] {
+        assert!(Block::decode_bounded(&with_columns(&ordered), u32::MAX).is_ok());
+    }
+    for unordered in [
+        vec![two.clone(), one.clone()],
+        vec![two.clone(), two_again.clone(), one.clone()],
+        vec![one.clone(), two.clone(), one.clone()],
+    ] {
+        assert_eq!(
+            Block::decode_bounded(&with_columns(&unordered), u32::MAX),
+            Err(DecodeError::Overflow)
+        );
+    }
+}
+
+#[test]
+fn a_column_out_of_order_is_refused_before_the_rest_of_its_header_is_read() {
+    // Signal 1's column holds three samples, over what is left of an allowance of three after
+    // signal 2's one, and its value type byte is unknown: its local id is refused first.
+    let two = column_bytes(&column(2, None, vec![(0, Value::I64(5))]));
+    let mut one = column_bytes(&column(
+        1,
+        None,
+        vec![(0, Value::I64(1)), (1, Value::I64(2)), (2, Value::I64(3))],
+    ));
+    assert_eq!(one[1], ValueType::I64 as u8);
+    let buf = with_columns(&[two.clone(), one.clone()]);
+    assert_eq!(Block::decode_bounded(&buf, 3), Err(DecodeError::Overflow));
+    one[1] = 0xff;
+    assert_eq!(
+        Block::decode_bounded(&with_columns(&[two, one]), u32::MAX),
+        Err(DecodeError::Overflow)
+    );
+}
+
+#[test]
+fn encode_writes_columns_in_local_id_order() {
+    let a = column(1, Some(-2), vec![(0, Value::F64(1.25))]);
+    let b = column(2, None, vec![(1, Value::I64(7))]);
+    let c = column(3, None, vec![(2, Value::Bool(true))]);
+    let ordered = block_of(vec![a.clone(), b.clone(), c.clone()]);
+    for columns in [
+        vec![c.clone(), b.clone(), a.clone()],
+        vec![b.clone(), a.clone(), c.clone()],
+        vec![c.clone(), a.clone(), b.clone()],
+    ] {
+        let unordered = block_of(columns);
+        assert_eq!(encoded(&unordered), encoded(&ordered));
+        assert_eq!(round_trip(&unordered), ordered);
+    }
+}
+
+#[test]
+fn a_signals_columns_keep_their_written_order() {
+    // Signal 2's columns come first as built, and each signal's differ in type or scale from
+    // the one before: sorted by local id, each signal's columns stay in the order given.
+    let mut b = Block::new(1, 1, 0);
+    b.push_sample(2, None, 0, Value::Bool(true));
+    b.push_sample(1, Some(-2), 0, Value::F64(1.25));
+    b.push_sample(2, None, 1, Value::I64(7));
+    b.push_sample(1, None, 1, Value::F64(1.5));
+    b.push_sample(2, None, 2, Value::Bool(false));
+    b.push_sample(1, Some(-2), 2, Value::F64(2.75));
+    assert_eq!(b.columns.len(), 6);
+    let back = round_trip(&b);
+    assert_eq!(back, by_local_id(&b));
+    let ids_and_types: Vec<_> = back
+        .columns
+        .iter()
+        .map(|c| (c.local_id, c.value_type, c.scale))
+        .collect();
+    assert_eq!(
+        ids_and_types,
+        [
+            (1, ValueType::F64, Some(-2)),
+            (1, ValueType::F64, None),
+            (1, ValueType::F64, Some(-2)),
+            (2, ValueType::Bool, None),
+            (2, ValueType::I64, None),
+            (2, ValueType::Bool, None),
+        ]
+    );
+}
+
+#[test]
+fn columns_sorted_by_local_id_then_merge_with_their_signals_previous_column() {
+    // Signal 2's two raw I64 columns, with signal 1's between them, are one column once
+    // sorted, written after signal 1's.
+    let merged = block_of(vec![
+        column(1, None, vec![(1, Value::Bool(true))]),
+        column(2, None, vec![(0, Value::I64(7)), (2, Value::I64(8))]),
+    ]);
+    let by_hand = block_of(vec![
+        column(2, None, vec![(0, Value::I64(7))]),
+        column(1, None, vec![(1, Value::Bool(true))]),
+        column(2, None, vec![(2, Value::I64(8))]),
+    ]);
+    assert_eq!(encoded(&by_hand), encoded(&merged));
+    assert_eq!(round_trip(&by_hand), merged);
+}
+
+#[test]
+fn a_refusal_comes_where_the_decoder_reads_its_column_in_local_id_order() {
+    // Signal 2's blob holding an int is built first, but signal 1's column holding a bool is
+    // written, and read, first.
+    let blob_holding_an_int = Column {
+        local_id: 2,
+        value_type: ValueType::Blob,
+        scale: None,
+        samples: vec![(1, Value::I64(1))],
+    };
+    let int_holding_a_bool = mismatched(ValueType::I64, None, ValueType::Bool);
+    assert_eq!(int_holding_a_bool.local_id, 1);
+    assert_eq!(
+        refused(&block_of(vec![blob_holding_an_int, int_holding_a_bool])),
         DecodeError::BadTag(ValueType::I64 as u8)
     );
 }
@@ -803,20 +955,21 @@ fn push_sample_never_builds_a_column_holding_another_type() {
                 .all(|(_, v)| v.value_type() == c.value_type)
         );
     }
-    // Signal 2's columns that are not floats are written raw, so they decode unscaled.
+    // Signal 2's columns that are not floats are written raw, so they decode unscaled. Signal
+    // 1's columns are written before signal 2's.
     let samples = |b: &Block| -> Vec<(u32, u64, Value)> {
         b.columns
             .iter()
             .flat_map(|c| c.samples.iter().map(|(t, v)| (c.local_id, *t, v.clone())))
             .collect()
     };
-    assert_eq!(samples(&round_trip(&b)), samples(&b));
+    assert_eq!(samples(&round_trip(&b)), samples(&by_local_id(&b)));
 }
 
 #[test]
 fn a_sample_of_another_type_is_refused_where_the_decoder_reads_the_samples() {
-    let over_cap = || Column {
-        local_id: 2,
+    let over_cap = |local_id| Column {
+        local_id,
         value_type: ValueType::Blob,
         scale: None,
         samples: vec![(0, Value::Blob(vec![0xab; MAX_BLOB + 1]))],
@@ -829,16 +982,15 @@ fn a_sample_of_another_type_is_refused_where_the_decoder_reads_the_samples() {
     b.entries.clear();
     b.defines.push(define(ValueType::I64, Some(3)));
     assert_eq!(refused(&b), DecodeError::BadTag(3));
-    // In column order, and in sample order within a column.
+    // In order of local id, whatever order the columns are given in, and in sample order
+    // within a column.
     let blob = ValueType::Blob as u8;
-    assert_eq!(
-        refused(&block_of(vec![wrong(), over_cap()])),
-        DecodeError::BadTag(blob)
-    );
-    assert_eq!(
-        refused(&block_of(vec![over_cap(), wrong()])),
-        DecodeError::BadLength
-    );
+    for columns in [vec![wrong(), over_cap(2)], vec![over_cap(2), wrong()]] {
+        assert_eq!(refused(&block_of(columns)), DecodeError::BadTag(blob));
+    }
+    for columns in [vec![over_cap(0), wrong()], vec![wrong(), over_cap(0)]] {
+        assert_eq!(refused(&block_of(columns)), DecodeError::BadLength);
+    }
     let mut c = wrong();
     c.samples.push((2, Value::Blob(vec![0xab; MAX_BLOB + 1])));
     assert_eq!(
@@ -870,6 +1022,9 @@ fn a_sample_of_another_type_is_refused_in_columns_the_encoder_merges() {
     assert_eq!(merged.columns.len(), 1);
     assert_eq!(merged.columns[0].samples.len(), 4);
 }
+
+/// How many signals a generated block's columns belong to.
+const SIGNALS: u32 = 3;
 
 fn value_type() -> impl Strategy<Value = ValueType> {
     prop::sample::select(vec![
@@ -925,8 +1080,9 @@ fn sample_value(column_type: ValueType) -> BoxedStrategy<Value> {
     .boxed()
 }
 
+/// A column of one of `SIGNALS` signals.
 fn any_column() -> impl Strategy<Value = Column> {
-    (0u32..2, value_type(), scale()).prop_flat_map(|(local_id, value_type, scale)| {
+    (0..SIGNALS, value_type(), scale()).prop_flat_map(|(local_id, value_type, scale)| {
         prop::collection::vec((any::<u64>(), sample_value(value_type)), 0..5).prop_map(
             move |samples| Column {
                 local_id,
@@ -1103,12 +1259,14 @@ fn written_scale(c: &Column) -> Option<i8> {
         .filter(|s| float && (-MAX_SCALE..=MAX_SCALE).contains(s) && c.samples.iter().all(alone))
 }
 
-/// `b`'s columns as the decoder reads them (spec 3.1): a column written like its signal's
-/// previous column (the same local id, value type and written scale), adjacent or not, is
-/// written as part of it.
+/// `b`'s columns as the decoder reads them (spec 3.1): in order of local id, each signal's
+/// columns in the order given (#121), and a column written like its signal's previous column
+/// (the same local id, value type and written scale) written as part of it.
 fn layout(b: &Block) -> Vec<Vec<&Column>> {
+    let mut columns: Vec<&Column> = b.columns.iter().collect();
+    columns.sort_by_key(|c| c.local_id);
     let mut runs: Vec<(ValueType, Option<i8>, Vec<&Column>)> = Vec::new();
-    for c in &b.columns {
+    for c in columns {
         let written = (c.value_type, written_scale(c));
         match runs
             .iter_mut()
@@ -1215,5 +1373,39 @@ proptest! {
                 prop_assert_eq!(&again[..], &out[1..]);
             }
         }
+    }
+
+    /// Spec 3.1 (#121): signals' columns are written in order of local id, so moving one
+    /// signal's columns before or after another's, each signal's kept in order, changes
+    /// nothing `encode` gives, refusal or bytes.
+    #[test]
+    fn the_order_columns_of_different_signals_are_given_in_changes_nothing(
+        b in any_block(),
+        keys in prop::collection::vec(any::<u8>(), SIGNALS as usize),
+    ) {
+        let mut moved = b.clone();
+        moved.columns.sort_by_key(|c| keys[c.local_id as usize]);
+        let write = |b: &Block| {
+            let mut out = Vec::new();
+            b.encode(&mut out).map(|()| out)
+        };
+        prop_assert_eq!(write(&moved), write(&b));
+    }
+
+    /// The decoder takes two signals' columns in order of local id and refuses them the
+    /// other way round, at the second column's local id (#121).
+    #[test]
+    fn the_decoder_refuses_columns_out_of_local_id_order(x in any_column(), y in any_column()) {
+        prop_assume!(x.local_id != y.local_id);
+        let (lo, hi) = if x.local_id < y.local_id { (x, y) } else { (y, x) };
+        prop_assume!(block_of(vec![lo.clone()]).encode(&mut Vec::new()).is_ok());
+        prop_assume!(block_of(vec![hi.clone()]).encode(&mut Vec::new()).is_ok());
+        let (lo, hi) = (column_bytes(&lo), column_bytes(&hi));
+        let ordered = Block::decode_bounded(&with_columns(&[lo.clone(), hi.clone()]), u32::MAX);
+        prop_assert_eq!(ordered.map(|b| b.columns.len()), Ok(2));
+        prop_assert_eq!(
+            Block::decode_bounded(&with_columns(&[hi, lo]), u32::MAX),
+            Err(DecodeError::Overflow)
+        );
     }
 }
