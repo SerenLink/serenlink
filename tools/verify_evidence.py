@@ -13,8 +13,10 @@ Written from the spec, not the Rust. Known differences:
 - Ed25519 here is `cryptography`'s verify, which is not the strict verification the Rust side
   uses, so it can accept a few signatures Rust refuses.
 - A zstd payload must be a single zstd frame; SerenLink writes one, a longer stream is refused.
-- Blocks are hashed into the chain but not decoded: record counts, boots and the record cap of
-  spec 3.3 are not checked here yet, nor the data facts of "What a verifier reports".
+- Blocks are decoded and held to the header (spec 3.3), but the block's byte layout (field
+  order, enum values, anchor flags) and the rule that scaled units encode back to themselves are
+  not in the spec (#132): they follow crates/sl-proto/src/v2/block.rs. The data facts of "What a
+  verifier reports" are not reported yet.
 - An ignored extension value (key 1000 and up) under a tag cbor2 decodes itself (a date, say)
   may not re-encode to its bytes and is then refused as not deterministic.
 - The Rust side's own size limits on receipts, statements and anchors are not applied.
@@ -23,6 +25,8 @@ Written from the spec, not the Rust. Known differences:
   version used is printed, to be checked against SerenLink's published stores.
 """
 import hashlib
+import math
+import struct
 import sys
 from collections.abc import Mapping
 from pathlib import Path
@@ -463,24 +467,247 @@ def sha(prefix, *parts):
     return hashlib.sha256(prefix + b"".join(parts)).digest()
 
 
-def check_chain(frame):
+# Block codec v2 (spec 3.1). The spec gives the encodings and the one-encoding rules; the layout
+# (field order, enum values, anchor flags) and the exactness of scaled units are the Rust codec's,
+# crates/sl-proto/src/v2/block.rs, which this follows field for field.
+BLOCK_VERSION, MAX_FRAME_RECORDS = 2, 65_536
+MAX_BLOB, MAX_ENTRY_TEXT, MAX_ATTACHMENTS, MAX_SCALE, MAX_SCALED = 16 * 1024, 1024, 8, 18, 9.0e15
+F32, F64, I64, BOOL, ENUM, POSITION, BLOB = range(1, 8)
+VALUE_TYPES, SIGNAL_KINDS, ANCHOR_SOURCES, GAP_REASONS, ENTRY_KINDS = range(1, 8), range(6), range(1, 7), range(1, 9), range(1, 7)
+NO_SCALE = 0x80
+I32 = 1 << 31
+
+
+def unzigzag(u):
+    return (u >> 1) ^ -(u & 1)
+
+
+def wrap64(x):
+    """`x` as an i64, wrapped as the codec's wrapping arithmetic does."""
+    x &= U64 - 1
+    return x - U64 if x >> 63 else x
+
+
+def pow10(e):
+    p = 1.0
+    for _ in range(e):  # by repeated products, as the codec does, so the results agree to the bit
+        p *= 10.0
+    return p
+
+
+def to_units(x, scale):
+    """`x` in units of 10^scale, rounded half away from zero; None beyond MAX_SCALED, where an f64
+    no longer holds every integer (and so the truncation and the fraction below are exact)."""
+    p = pow10(abs(scale))
+    q = x * p if scale <= 0 else x / p
+    if not math.isfinite(q) or not -MAX_SCALED <= q <= MAX_SCALED:
+        return None
+    t = int(q)
+    f = q - t
+    return t + 1 if f >= 0.5 else t - 1 if f <= -0.5 else t
+
+
+def from_units(q, scale, value_type):
+    """The value `q` units stand for. Units that do not encode back to `q` (an f32 above 2^24
+    units, units beyond MAX_SCALED) would give the column a second encoding, so are refused."""
+    p = pow10(abs(scale))
+    x = float(q) / p if scale <= 0 else float(q) * p
+    if value_type == F32:
+        try:
+            x = struct.unpack("<f", struct.pack("<f", x))[0]
+        except OverflowError:
+            x = math.inf
+    need(to_units(x, scale) == q, "scaled units with a second encoding")
+    return x
+
+
+class BlockReader:
+    """A block's bytes, and the records it may still hold: the count the frame gives it."""
+
+    def __init__(self, buf, records):
+        self.buf, self.pos, self.left = buf, 0, records
+
+    def bytes(self, n):
+        need(n <= len(self.buf) - self.pos, "block truncated")
+        self.pos += n
+        return self.buf[self.pos - n:self.pos]
+
+    def u8(self):
+        return self.bytes(1)[0]
+
+    def u64(self):
+        value, self.pos = varint(self.buf, self.pos)
+        return value
+
+    def u32(self):
+        value = self.u64()
+        need(value < U32, "block field over 32 bits")
+        return value
+
+    def count(self):
+        """A count or length: never more than the bytes left."""
+        n = self.u64()
+        need(n <= len(self.buf) - self.pos, "block count past its end")
+        return n
+
+    def records(self):
+        """A count of records, taken from what the block may still hold, so the frame's counts
+        bound what is decoded: a packed run of zeros takes a byte for any number of samples."""
+        n = self.u64()
+        need(n <= self.left, "block holds more records than the frame gives it")
+        self.left -= n
+        return n
+
+    def one_of(self, allowed, what):
+        b = self.u8()
+        need(b in allowed, f"unknown {what} {b}")
+        return b
+
+    def string(self):
+        try:
+            return self.bytes(self.count()).decode()
+        except UnicodeDecodeError:
+            raise Refused("block text not UTF-8") from None
+
+    def scale(self, value_type, none=None):
+        """A scale byte, as an i8: only a float carries one, within MAX_SCALE. The byte `none`
+        stands for no scale."""
+        b = self.u8()
+        if b == none:
+            return None
+        s = b - 256 if b & 0x80 else b
+        need(-MAX_SCALE <= s <= MAX_SCALE and value_type in (F32, F64), f"bad scale {s} for value type {value_type}")
+        return s
+
+    def unpack(self, n):
+        """Spec 3.1: a bit-packed run, at the smallest width that holds its largest value."""
+        width = self.u8()
+        need(width <= 64 and (n or not width), f"bad bit-packed width {width}")
+        if not width:
+            return [0] * n
+        total = n * width
+        raw = self.bytes((total + 7) // 8)
+        mask = (1 << width) - 1
+        values = [int.from_bytes(raw[i * width >> 3:((i + 1) * width + 7) >> 3], "little") >> (i * width & 7) & mask
+                  for i in range(n)]
+        need(not total & 7 or not raw[-1] >> (total & 7), "bit-packed run padded with ones")
+        need(max(values).bit_length() == width, "bit-packed run wider than its values need")
+        return values
+
+    def series(self, n):
+        """Spec 3.1: the first value as a zigzag varint, then the deltas, zigzagged and packed."""
+        if not n:
+            return []
+        out = [unzigzag(self.u64())]
+        for d in self.unpack(n - 1):
+            out.append(wrap64(out[-1] + unzigzag(d)))
+        return out
+
+    def raw(self, value_type, n):
+        if value_type in (F32, F64):
+            size, fmt = (4, "<f") if value_type == F32 else (8, "<d")
+            values, prev = [], 0
+            for _ in range(n):
+                prev ^= int.from_bytes(self.bytes(size), "little")
+                values.append(struct.unpack(fmt, prev.to_bytes(size, "little"))[0])
+            return values
+        if value_type == I64:
+            return self.series(n)
+        if value_type == BOOL:
+            values = self.unpack(n)
+            need(all(v < 2 for v in values), "a bool that is neither 0 nor 1")
+            return [v == 1 for v in values]
+        if value_type == ENUM:
+            values = self.unpack(n)
+            need(all(v < U32 for v in values), "enum value over 32 bits")
+            return values
+        if value_type == POSITION:
+            values = list(zip(self.series(n), self.series(n)))
+            need(all(-I32 <= c < I32 for pair in values for c in pair), "position over 32 bits")
+            return values
+        values = []
+        for _ in range(n):
+            length = self.count()
+            need(length <= MAX_BLOB, "blob over 16 KiB")
+            values.append(self.bytes(length))
+        return values
+
+
+def decode_block(buf, records):
+    """Spec 3.1: a block holding at most `records` records, in its one encoding. Returns it as a
+    dict; "records" is how many it holds (defines, anchors, gaps, entries and samples)."""
+    r = BlockReader(buf, records)
+    need(r.u8() == BLOCK_VERSION, "block version is not 2")
+    b = {"boot": r.u32(), "table": r.u32(), "base": r.u64(), "defines": [], "anchors": [], "gaps": [], "entries": [], "columns": []}
+    for _ in range(r.records()):
+        local_id, stable_key, path, source = r.u32(), r.u64(), r.string(), r.u64()
+        value_type = r.one_of(VALUE_TYPES, "value type")
+        unit, kind = r.string(), r.one_of(SIGNAL_KINDS, "signal kind")
+        scale = r.scale(value_type, none=NO_SCALE)
+        b["defines"].append((local_id, stable_key, path, source, value_type, unit, kind, scale, r.u32()))
+    for _ in range(r.records()):
+        mono, utc, source, quality = r.u64(), r.u64(), r.one_of(ANCHOR_SOURCES, "anchor source"), r.u8()
+        flags = r.u8()
+        need(flags < 8 and flags >> 1 != 3, f"bad anchor flags {flags}")
+        b["anchors"].append((mono, utc, source, quality, bool(flags & 1), flags >> 1))
+    for _ in range(r.records()):
+        reason, lost_class = r.one_of(GAP_REASONS, "gap reason"), r.u8()
+        b["gaps"].append((reason, lost_class, r.u32(), r.u64(), r.u64(), r.u64(), r.u64()))
+    for _ in range(r.records()):
+        mono, utc, kind, text = r.u64(), r.u64(), r.one_of(ENTRY_KINDS, "entry kind"), r.string()
+        need(len(text.encode()) <= MAX_ENTRY_TEXT, "entry text over 1 KiB")
+        n = r.u64()
+        need(n <= MAX_ATTACHMENTS, "more than 8 attachments")
+        b["entries"].append((mono, utc, kind, text, [r.bytes(32) for _ in range(n)]))
+    previous = {}  # each signal's previous column, as written: its value type and scale
+    for _ in range(r.count()):
+        local_id, value_type, n = r.u32(), r.one_of(VALUE_TYPES, "value type"), r.records()
+        flag = r.one_of((0, 1), "column scale flag")
+        scale = r.scale(value_type) if flag else None
+        need(previous.get(local_id) != (value_type, scale), "a column written like its signal's previous column")
+        previous[local_id] = (value_type, scale)
+        times = [(b["base"] + t) % U64 for t in r.series(n)]
+        values = [from_units(q, scale, value_type) for q in r.series(n)] if flag else r.raw(value_type, n)
+        b["columns"].append((local_id, value_type, scale, list(zip(times, values))))
+    need(r.pos == len(buf), "data after the block")
+    b["records"] = records - r.left
+    return b
+
+
+def frame_blocks(frame):
+    """Spec 3.3: the frame's blocks as (count, encoded). Their counts sum to at most 65,536,
+    checked before any block is decoded: bytes alone cannot bound a frame."""
     if frame[8] == 0:
-        blocks = frame[10]
+        body = frame[10]
     else:
-        blocks = zstandard.ZstdDecompressor().decompress(frame[10], max_output_size=MAX_BLOCKS, allow_extra_data=False)
-    need(0 < len(blocks) <= MAX_BLOCKS, "frame blocks empty or over 256 KiB")
-    pos, seq, chain = 0, frame[4], frame[6]
-    while pos < len(blocks):
-        count, pos = varint(blocks, pos)
-        length, pos = varint(blocks, pos)
-        need(0 < count < U32 and pos + length <= len(blocks), "bad block framing")
-        block = sha(b"serenlink/v2/block\0", blocks[pos:pos + length])
+        body = zstandard.ZstdDecompressor().decompress(frame[10], max_output_size=MAX_BLOCKS, allow_extra_data=False)
+    need(0 < len(body) <= MAX_BLOCKS, "frame blocks empty or over 256 KiB")
+    pos, blocks = 0, []
+    while pos < len(body):
+        count, pos = varint(body, pos)
+        length, pos = varint(body, pos)
+        need(0 < count < U32 and pos + length <= len(body), "bad block framing")
+        blocks.append((count, body[pos:pos + length]))
         pos += length
+    need(sum(count for count, _ in blocks) <= MAX_FRAME_RECORDS, "frame over 65,536 records")
+    return blocks
+
+
+def check_blocks(frame):
+    """Spec 3.3: every block decodes to the record count the frame gives it and a boot the header
+    lists, and the blocks give the header's end sequence and chain hash. Returns them decoded."""
+    seq, chain, decoded = frame[4], frame[6], []
+    for count, encoded in frame_blocks(frame):
+        block = decode_block(encoded, count)
+        need(block["records"] == count, "a block holds fewer records than the frame gives it")
+        need(block["boot"] in frame[9], f"block of boot {block['boot']}, which the header does not list")
+        decoded.append(block)
         need(seq < U64, "sequence number over 64 bits")
-        chain = sha(b"serenlink/v2/chain\0", chain, seq.to_bytes(8, "little"), count.to_bytes(4, "little"), block)
+        chain = sha(b"serenlink/v2/chain\0", chain, seq.to_bytes(8, "little"), count.to_bytes(4, "little"), sha(b"serenlink/v2/block\0", encoded))
         seq += count
     need(seq == frame[5], "end sequence does not match the blocks")
     need(chain == frame[7], "chain hash does not match the blocks")
+    return decoded
 
 
 def open_checkpoint_sig(protected, sig, root, log_keys):
@@ -578,7 +805,7 @@ def main(d, pin):
     signed_frame, registered, cp, index = receipts_for(read("evidence.cose"), frame_entry, log_keys)
     frame = frame_payload(signed_frame)
     need(frame[1] == device[2], "frame from another device")
-    check_chain(frame)
+    check_blocks(frame)
     need(cert_cp == cp and cert_ms <= registered and cert_index < index, "device certificate not logged before the frame")
     need(device_ok(store, device[4], registered), "device certificate revoked")
 
