@@ -13,10 +13,14 @@ Written from the spec, not the Rust. Known differences:
 - Ed25519 here is `cryptography`'s verify, which is not the strict verification the Rust side
   uses, so it can accept a few signatures Rust refuses.
 - A zstd payload must be a single zstd frame; SerenLink writes one, a longer stream is refused.
-- Blocks are decoded and held to the header (spec 3.3), but the block's byte layout (field
-  order, enum values, anchor flags) and the rule that scaled units encode back to themselves are
-  not in the spec (#132): they follow crates/sl-proto/src/v2/block.rs. The data facts of "What a
-  verifier reports" are not reported yet.
+- Blocks are decoded and held to the header (spec 3.3), but much of the block codec is not in
+  the spec (#132) and follows crates/sl-proto/src/v2/block.rs: the byte layout (field order,
+  enum values, anchor flags), a define's no-scale byte 0x80, a column's own scale flag and scale
+  byte, the value ranges refused (a bool other than 0 or 1, an enum over u32, a position over
+  i32, header, define, gap and column fields over u32), and that scaled units encode back to
+  themselves and stay within 9e15. As in the Rust, a column's scale is not checked against its
+  signal's define, which may differ or be absent (#48). The data facts of "What a verifier
+  reports" are not reported yet.
 - An ignored extension value (key 1000 and up) under a tag cbor2 decodes itself (a date, say)
   may not re-encode to its bytes and is then refused as not deterministic.
 - The Rust side's own size limits on receipts, statements and anchors are not applied.
@@ -45,6 +49,7 @@ MAX_PATH, MAX_KEYS = 64, 6
 MAX_FLOOR_STEPS = 32  # steps of the device floor (spec 1.5)
 MAX_TRUST_STORE, MAX_IDENTITY_CERT, MAX_DEVICE_CERT = 32 * 1024, 10 * 1024, 1024
 MAX_BLOCKS = 256 * 1024
+MAX_FRAME = MAX_BLOCKS + 8 * 1024  # a whole signed frame, as the Rust side caps it (MAX_FRAME_BYTES)
 MAX_DEPTH = 16  # levels of nesting in a payload (spec 1.2)
 U32, U64 = 1 << 32, 1 << 64
 CONTENT = {
@@ -467,9 +472,9 @@ def sha(prefix, *parts):
     return hashlib.sha256(prefix + b"".join(parts)).digest()
 
 
-# Block codec v2 (spec 3.1). The spec gives the encodings and the one-encoding rules; the layout
-# (field order, enum values, anchor flags) and the exactness of scaled units are the Rust codec's,
-# crates/sl-proto/src/v2/block.rs, which this follows field for field.
+# Block codec v2 (spec 3.1). The spec gives the encodings and the one-encoding rules; the rest
+# (the layout, the scale bytes, value ranges, the exactness of scaled units: the module docstring
+# lists it) is the Rust codec's, crates/sl-proto/src/v2/block.rs, which this follows field for field.
 BLOCK_VERSION, MAX_FRAME_RECORDS = 2, 65_536
 MAX_BLOB, MAX_ENTRY_TEXT, MAX_ATTACHMENTS, MAX_SCALE, MAX_SCALED = 16 * 1024, 1024, 8, 18, 9.0e15
 F32, F64, I64, BOOL, ENUM, POSITION, BLOB = range(1, 8)
@@ -674,13 +679,21 @@ def decode_block(buf, records):
     return b
 
 
+def unzstd(data):
+    """One zstd frame, of at most MAX_BLOCKS bytes. python-zstandard trusts a content size the
+    frame header states over max_output_size, so that size is held to the cap first."""
+    try:
+        size = zstandard.get_frame_parameters(data).content_size
+        need(size == zstandard.CONTENTSIZE_UNKNOWN or size <= MAX_BLOCKS, "zstd frame over 256 KiB")
+        return zstandard.ZstdDecompressor().decompress(data, max_output_size=MAX_BLOCKS, allow_extra_data=False)
+    except zstandard.ZstdError as e:
+        raise Refused(f"bad zstd payload: {e}") from None
+
+
 def frame_blocks(frame):
     """Spec 3.3: the frame's blocks as (count, encoded). Their counts sum to at most 65,536,
     checked before any block is decoded: bytes alone cannot bound a frame."""
-    if frame[8] == 0:
-        body = frame[10]
-    else:
-        body = zstandard.ZstdDecompressor().decompress(frame[10], max_output_size=MAX_BLOCKS, allow_extra_data=False)
+    body = frame[10] if frame[8] == 0 else unzstd(frame[10])
     need(0 < len(body) <= MAX_BLOCKS, "frame blocks empty or over 256 KiB")
     pos, blocks = 0, []
     while pos < len(body):
@@ -784,6 +797,7 @@ def main(d, pin):
     need(not identity[4] or device[3] in identity[4], "device hardware outside the identity's scope")
 
     def frame_payload(signed):
+        need(len(signed) <= MAX_FRAME, "frame over 264 KiB")
         f = payload_map(open_sign1(signed, "frame", device[1]), "frame", range(1, 11))
         bstr(f[1], "frame device id", 16)
         bstr(f[2], "epoch", 16)
