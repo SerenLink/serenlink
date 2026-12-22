@@ -1586,25 +1586,41 @@ fn any_block() -> impl Strategy<Value = Block> {
         )
 }
 
-/// The scale `c` is written with: spec 3.1 writes a column scaled only if every value can be,
-/// else raw. Whether a value can be is read from the codec, one sample at a time, not from the
-/// encoder's code. A sample of another type than its column, which `encode` refuses, cannot be.
-fn written_scale(c: &Column) -> Option<i8> {
-    let float = matches!(c.value_type, ValueType::F32 | ValueType::F64);
-    let fits = |s| alone(c, s).is_some_and(|c| c.scale.is_some());
-    c.scale
-        .filter(|s| float && (-MAX_SCALE..=MAX_SCALE).contains(s) && c.samples.iter().all(fits))
+/// What `v` reads as once written at `scale`, if it fits: spec 3.1's scaling, worked out here
+/// with `std`'s rounding and parsed powers of ten, not with the codec.
+fn rescaled(v: &Value, scale: i8) -> Option<Value> {
+    let p: f64 = format!("1e{}", scale.unsigned_abs()).parse().unwrap();
+    let units = |x: f64| {
+        let q = if scale <= 0 { x * p } else { x / p };
+        // `+ 0.0`: units are integers, which have no -0.
+        (q.is_finite() && q.abs() <= 9.0e15).then(|| q.round() + 0.0)
+    };
+    let stands_for = |u: f64| if scale <= 0 { u / p } else { u * p };
+    match v {
+        Value::F64(x) => {
+            let u = units(*x)?;
+            let y = stands_for(u);
+            (units(y) == Some(u)).then_some(Value::F64(y))
+        }
+        Value::F32(x) => {
+            let u = units(f64::from(*x))?;
+            let y = stands_for(u) as f32;
+            (units(f64::from(y)) == Some(u)).then_some(Value::F32(y))
+        }
+        _ => None,
+    }
 }
 
-/// `c` with the one sample `s`, as it decodes in a block of its own, if `encode` writes it.
-fn alone(c: &Column, s: &(u64, Value)) -> Option<Column> {
-    let one = Column {
-        samples: vec![s.clone()],
-        ..c.clone()
-    };
-    let mut out = Vec::new();
-    block_of(vec![one]).encode(&mut out).ok()?;
-    Block::decode_bounded(&out, u32::MAX).unwrap().columns.pop()
+/// The scale `c` is written with: spec 3.1 writes a column scaled only if every value fits,
+/// else raw. A sample of another type than its column, which `encode` refuses, does not.
+fn written_scale(c: &Column) -> Option<i8> {
+    c.scale.filter(|s| {
+        (-MAX_SCALE..=MAX_SCALE).contains(s)
+            && matches!(c.value_type, ValueType::F32 | ValueType::F64)
+            && c.samples
+                .iter()
+                .all(|(_, v)| v.value_type() == c.value_type && rescaled(v, *s).is_some())
+    })
 }
 
 /// `b`'s columns as the decoder reads them (spec 3.1): in order of local id, each signal's
@@ -1741,11 +1757,11 @@ proptest! {
                     prop_assert_eq!((got.local_id, got.value_type), (run[0].local_id, run[0].value_type));
                     let scale = written_scale(run[0]);
                     prop_assert_eq!(got.scale, scale);
-                    // Every sample, in time order: exact in a raw column, else as it decodes
-                    // when written alone. Compared as text, where a NaN equals itself.
-                    let want: Vec<_> = in_time_order(run).into_iter().map(|(c, s)| match scale {
-                        Some(_) => alone(c, s).unwrap().samples[0].clone(),
-                        None => s.clone(),
+                    // Every sample, in time order: exact in a raw column, else rescaled.
+                    // Compared as text, where a NaN equals itself.
+                    let want: Vec<_> = in_time_order(run).into_iter().map(|(_, (t, v))| match scale {
+                        Some(s) => (*t, rescaled(v, s).unwrap()),
+                        None => (*t, v.clone()),
                     }).collect();
                     prop_assert_eq!(format!("{:?}", got.samples), format!("{want:?}"));
                 }
