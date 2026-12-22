@@ -54,7 +54,9 @@ ADR 0013 asks, without a format bump and without changing the committed vectors.
 The costs:
 
 - Two keys describe one floor.
-- A listed identity revocation still has no time, so it withdraws everything (#138).
+- A listed identity revocation still has no time, so it withdraws everything (#138). Since
+  2026-12-22 it has one (ADR 0023).
 - A merge at the cap loses standing over one range, as for devices.
 - A store with every list and both floors full is about 33,277 bytes signed, over ADR 0002's
   32 KiB. The trust store's cap is 33 KiB, so a full store still fits (the owner, 2026-12-18).
+  ADR 0023 raises it to 34 KiB.

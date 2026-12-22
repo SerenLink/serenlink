@@ -106,8 +106,9 @@ impl IdentityCert {
     }
 
     /// `open` for a device certificate registered at `registered_ms`, its proven (receipted)
-    /// registration time, if any: the identity floor revokes an identity from its step's
-    /// `from_ms`, so device certificates registered before keep their standing (ADR 0018).
+    /// registration time, if any: a step of the identity floor, or a listed revocation,
+    /// revokes an identity from its `from_ms`, so device certificates registered before keep
+    /// their standing (ADR 0018, ADR 0023).
     pub fn open_at(
         signed_cert: &[u8],
         store: &TrustStore,
