@@ -32,7 +32,7 @@ Out of scope:
 |---|---|---|
 | E1 | No urgent class. Every class seals every 5 s and frames every 60 s | ADR 0019 |
 | E2 | A frame is built and signed when it is sent, from the log's sealed blocks. It is never stored on the device | ADR 0020 |
-| E3 | A frame that arrives intact and cannot be accepted is kept in quarantine, then acknowledged. Past the quota it is not acknowledged | ADR 0021 |
+| E3 | A frame that arrives intact and cannot be accepted is kept in quarantine, then acknowledged. A class whose quarantine is full gets no credit | ADR 0021 |
 | E4 | `Hold` pauses uploads of every class. Being over quota does not change the state | ADR 0022 |
 | E5 | Upload order is oldest first within a class, and P0 before P1 before P2 | one contiguous mark per class is what trimming, the chain and resync rest on |
 | E6 | The V3 servers speak protocol 2 only. `sl-core` moves to format 2 in place, and the v1 modules are deleted at the end of this slice | the v2 server keeps serving protocol 1 until the boat moves (M3) |
@@ -70,7 +70,7 @@ these changes.
 |---|---|
 | Header | magic, version 2, boot id, sealed-at (monotonic ms), first sequence, record count, block length, chain before the block (32 bytes), block hash (32 bytes), CRC of the block, CRC of the header |
 | Block | the encoded block, uncompressed |
-| Trailer | magic, first sequence, record count, block length, CRC of the trailer |
+| Trailer | magic, first sequence, record count, block length, chain after the block (32 bytes), CRC of the trailer |
 
 - Hashes are the format spec's full SHA-256. The chain after a block is computed from the header.
 - Blocks are stored uncompressed: codec v2 already packs them, and a frame compresses all its
@@ -79,27 +79,32 @@ these changes.
 - The boot id and the sealed-at time let the framer list a frame's boots, and the recorder find
   when the last boot ended, without decoding a block.
 
-**A rotted newest record is declared.** In v2, a newest record whose header rots reads as a torn
-write and is dropped in silence (hunt residual 1). The trailer settles it. After the last readable
-record:
+**A rotted newest record is declared.** Today a newest record whose header rots in one bit is
+repaired and declared, but one that rots in more reads as a torn write and is dropped in silence
+(hunt residual 1). The one-bit repair stays, and the trailer settles the rest. After the last
+readable record:
 
 - a complete record whose block fails its CRC is corruption, as today;
-- an unreadable header with a valid trailer at the end of the log, whose sequence does not go back
-  and whose length fits, is corruption too. Its range is declared, and trailers are walked
-  backwards for as long as they join up;
-- anything else is a torn write, which was never reported as sealed, and is cut.
+- otherwise the log looks for the last valid trailer in the bytes that remain, one whose sequence
+  does not go back and whose length fits. If there is one, everything from the end of the last
+  readable record to the end that trailer names is declared lost to corruption, whatever lies
+  between. The next record takes its sequence and its chain from that trailer;
+- with no such trailer, the bytes are a torn write, which was never reported as sealed, and are
+  cut. Bytes after the last valid trailer are cut in the same way.
 
 A torn write that happens to leave its trailer intact is declared as lost, though it was never
-sealed. Declaring too much is allowed; declaring too little is not. A record that rots in its
-header *and* its trailer still reads as torn; this is accepted.
+sealed. Declaring too much is allowed; declaring too little is not. What still reads as torn is the
+newest record rotted in its header *and* its trailer; this is accepted.
 
 **Metadata** keeps its two alternating copies, with 32-byte chains, and gains the boot id and
 sealed-at time of the newest record, for when the log is empty. A log or metadata of another
 version is an error at `open`, never an empty log. There is no migration from v1: the boat starts a
-new log at cutover.
+new log at cutover. The M3 cutover plan must drain the old log to the v2 server first, or record
+what was left in it.
 
 The declaration reserve, eviction order, declare-before-destroy and the persisted summary of
-declared losses stay as they are. The reserve is recomputed for the new record size.
+declared losses stay, with one change: a gap that names no lost records, as `power_off` does, is
+carried through eviction and kept in the summary like any other. Today both drop it. The reserve is recomputed for the new record size.
 
 ### 4.2 Recorder
 
@@ -118,15 +123,17 @@ declared losses stay as they are. The reserve is recomputed for the new record s
 - **One define and one value type per signal and block.** A sample whose define differs from the
   one in force, value type included, seals the open block first; the new define goes in the next
   one. The encoder would otherwise refuse the whole block.
-- **Defines** are written once per boot and class, and again when the block that carried them is
-  lost. The server keeps them for each device and boot.
+- **Defines** are written the first time a class uses the signal in a boot, again when the define
+  changes, and again when the block that carried it is lost before upload. The server keeps them for each device and boot.
 - **Logbook entries** go in through `Device::entry`, in class P0. One that breaks the format's
   limits is refused to the caller and never reaches a block.
-- **`power_off` gap.** At the first tick of a boot, the recorder declares the time since the
-  device was last known to be recording: from the newest record's boot and sealed-at time to now.
-  The reason is `update_reboot` when the shell says the restart was for an update. A clean stop
-  makes the same gap, since the device was off all the same. With no earlier record there is no
-  gap.
+- **`power_off` gap.** `open` reads the boot id and sealed-at time of the newest record before
+  anything is written. The new boot's first durable block, in P0, declares the time from there to
+  now, and any loss found at `open` goes in the same block. Nothing in any class is sealed before
+  it. So a second power cut cannot hide the first outage: either the block is durable, or the next
+  boot measures from the same record. The reason is `update_reboot` when the shell says the restart
+  was for an update. A clean stop makes the same gap, since the device was off all the same. With
+  no earlier record there is no gap.
 - **Time anchors** carry the validity flag and leap indicator the shell gives. A server anchor is
   always marked valid; its quality is the round trip, as today.
 
@@ -134,8 +141,8 @@ declared losses stay as they are. The reserve is recomputed for the new record s
 
 A frame holds consecutive records of one class, from a start sequence. It ends before the first
 record that would:
-- take its blocks over 256 KiB (or the device's own lower limit, for small devices), or its
-  records over 65,536;
+- take its body over 256 KiB (or the device's own lower limit, for small devices), counting each
+  block's own count and length fields, as `frame::seal` does, or its records over 65,536;
 - bring in a 17th boot;
 - not follow on, because sequences between are missing (evicted, dropped or rotted).
 
@@ -147,16 +154,23 @@ recorder declares it lost, as it does any block it cannot store. The blocks are 
 as one zstd frame when the device has zstd and that is smaller, else left as they are. The header's
 `chain_before` is the first record's, the epoch is the current one, and the device key signs.
 
+Whatever the log holds, if a class has an unsent record, the framer returns a frame that `seal`
+accepts. This is a property test: a framer that failed here would block the class for ever.
+
 ### 4.4 When a frame goes
 
 A class is **due** when it has unsent records and any of these holds:
-- its oldest unsent record was sealed 60 s ago or more;
-- its unsent records would fill a frame;
+- its oldest unsent record was sealed 60 s ago or more, or in an earlier boot, whose clock does not
+  compare with this one's;
+- the next frame would be cut short by a size limit, the boot limit or missing sequences, so
+  waiting would add nothing to it;
 - the session has just become active and the class has not sent since.
 
 So a live device sends one frame per class a minute, and one that reconnects sends its backlog in
-full frames, then what is newest, without waiting. The session sends due classes in class order,
-and a class that is due and waiting for credit holds back the classes below it. A frame is built
+full frames, then what is newest, without waiting. The session sends due classes in class order.
+A class that is due, out of credit and waiting for an Ack holds back the classes below it. One with
+no credit and nothing in flight does not: the server is taking nothing from it (section 5.3), and
+the other classes must not wait for it. A frame is built
 only when there is credit to send it.
 
 Before a clean stop the shell flushes the recorder and may ask the session to send at once
@@ -171,8 +185,8 @@ anything, marks bounded by what was sent, lineage by chain, `Resync` on divergen
   cover the hostname and the device's hardware id.
 - `UpdateRequired` puts the session in a new phase, `UpdateOnly`. The control lane works; nothing
   is uploaded, and the recorder goes on recording.
-- An unknown message, field or enum value in a session message is skipped and counted, never an
-  error. An unknown device state is treated as `Hold`.
+- Once a session is active or update-only, an unknown message, field or enum value is skipped and
+  counted, never an error. An unknown device state is treated as `Hold`.
 - **Install check.** The control lane refuses a firmware manifest when none of its protocol
   versions is one the server speaks. The device knows those from `Welcome` or `UpdateRequired`.
 - **Freshness.** A manifest's `fresh_until` is checked against the latest valid GNSS anchor, never
@@ -210,7 +224,7 @@ Frame ...          ------->
 | 7 | `Rewind` | down | unchanged |
 | 8 | `Credit` | down | unchanged; bytes of signed frames |
 | 9 | `Resync` | up | unchanged |
-| 10 | `Offer` | down | tag 1 retired; tag 2, repeated bytes: signed manifests |
+| 10 | `Offer` | down | floor; tag 1 retired; tag 2, repeated bytes: signed manifests |
 | 11, 12, 13 | `Fetch`, `Chunk`, `Report` | up, down, up | floor; unchanged |
 | 14 | `Frame` | up | new |
 | 15 | `UpdateRequired` | down | floor; new |
@@ -231,27 +245,63 @@ Frame ...          ------->
 | 4 | `cursor_seq` | optional in the encoding, required: where the upload cursor stood, as in v2's `Batch` |
 | 5 | `chain_after` | 32 bytes |
 | 6 | `frame` | the signed frame, at most 264 KiB |
-| 7 | `check` | the first 8 bytes of SHA-256 over a context of its own and every other field, `frame` included |
+| 7 | `check` | over tags 1 to 6, as below |
 
 Fields 1 to 3 and 5 repeat the signed header. They let the server place a frame it cannot open, so
 that quarantine can move the mark. In a frame it can open, they must equal the header's.
 
-`UpdateRequired`: tag 1, repeated protocol versions the server speaks; tag 2, optional signed
-firmware manifest for the device's hardware. A plugin gets none, since it updates through its App
-Store, and reports that an update is needed. `Welcome` gains the same version list at tag 7,
-covered by its check.
+`UpdateRequired`: tag 1, repeated protocol versions the server speaks. An `Offer` follows it, with
+whatever trust store and firmware the device should have. A plugin is offered no firmware, since it
+updates through its App Store, and reports that an update is needed. `Welcome` gains the same
+version list at tag 7.
 
-Every check's context string is new for protocol 2. The strings the device and the server sign in
-`Auth` and `Challenge` do not change.
+**Checks.** `Welcome`, `Ack`, `Rewind` and `Frame` each carry a check: the first 8 bytes of SHA-256
+over a context string and then the message's fields, in ascending tag order. Integers are written
+little-endian at their declared width (an enum as `int32`), a byte string after its length as a
+`u32`, a list after its count as a `u32`, and a `Mark` as its own fields in tag order. The contexts
+are `serenlink-p2-welcome`, `serenlink-p2-ack`, `serenlink-p2-rewind` and `serenlink-p2-frame`.
 
-### 5.2 Version and floor
+A check covers exactly the fields this spec lists for its message, so a device can still check a
+message that a later server has added a field to. A field added later is outside the check; if
+damage to it could do harm, it brings a check of its own. The strings the device and the server
+sign in `Auth` and `Challenge` do not change.
 
-The server picks the highest protocol version both sides speak. When there is none, or the highest
-is below the trust store's `min_full_version`, it answers `Auth` with `UpdateRequired` in place of
-`Welcome`, and then serves only `Fetch`, `Chunk` and `Report`.
+### 5.2 Opening a session
+
+Each table is worked through in order, and the first answer applies.
+
+`Hello`:
+
+| Finding | Answer |
+|---|---|
+| Device id not 16 bytes; hardware id not 1 to 64 bytes; more than 3 cursors, or more than 8 protocol versions | close |
+| Otherwise, a device the server does not know included | `Challenge` |
+
+`Auth`:
+
+| Finding | Answer |
+|---|---|
+| Unknown device | close |
+| Bad signature | alert, close |
+| Device is `Revoked` | alert, close |
+| Hardware id is not the device certificate's | alert, close |
+| No protocol version in common, or the highest is below the trust store's `min_full_version` | `UpdateRequired`, then `Offer`; the session is update-only |
+| Otherwise | the epoch is settled as in v2, then `Welcome`, a `Credit` for each class that gets one, in class order, and `Offer` if there is anything to offer |
+
+Nothing about a device is revealed, and no alert names it, before its signature has verified, a bad
+signature apart.
+
+An update-only session takes `Fetch` and `Report`, and sends `Offer` and `Chunk`. In an active or
+update-only session the server skips and counts an unknown message, and a `Report` of an unknown
+kind or outcome. Before that, anything but the message expected closes the session.
 
 The floor's messages are marked as such in `wire.rs` and pinned by committed byte vectors in this
 slice. They may still change until M6, as every format may; from M6 they are frozen.
+
+An old device can only follow the floor if its trust store still vouches for the server. When
+release keys rotate, the server's identity certificate and the next trust store must keep a
+signature from a key that devices in the field already hold. That is a rule for the key ceremony,
+and goes to its spec (M3).
 
 ### 5.3 Accepting a frame
 
@@ -259,7 +309,7 @@ The server checks each `Frame` in this order. The first answer applies.
 
 | Finding | Answer |
 |---|---|
-| Unknown class; missing check or cursor; wrong field size; `end_seq` not above `first_seq` | close |
+| Unknown class; missing check or cursor; wrong field size; `end_seq` not above `first_seq`, or more than 65,536 above it | close |
 | The check does not match | damaged in transit: alert, close, no Ack. Repeats make the device wait, as in v2 |
 | No credit outstanding, or the device's state takes no data | close |
 | New (`end_seq` above the mark), and `cursor_seq` is not the mark | out of order: alert, close |
@@ -273,16 +323,32 @@ The server checks each `Frame` in this order. The first answer applies.
   still holds.
 - Resends are compared by chain, not by bytes: the same records may be grouped or compressed
   differently the second time (E2).
+- An unknown class closes the session, though unknown values are skipped elsewhere: the server can
+  neither store such a frame nor acknowledge it.
+- A `first_seq` above the mark, with the right cursor, is a jump the device made over records it no
+  longer holds. It is stored. The device has already declared the loss, in a gap made durable before
+  the records went.
 - An honest device never overlaps the mark: a session starts at the mark, and frames hold whole
   records.
 - Opening a frame is the costly step. It needs only the device's public key, so the check function
   is pure, and a shell may run it off the core's thread, as v2's does.
 
 **Quarantine.** The bytes are kept exactly as received, with the refusal's reason and an alert;
-the mark moves to `end_seq`, and the class's chain to `chain_after`. The quota is 8 MiB per device
-and class, counted over what is kept *now*, so it falls when kept frames are released. A frame that
-does not fit is not acknowledged: the server alerts, closes and makes the device wait. The device
-still holds the records and declares any it must later evict.
+the mark moves to `end_seq`, and the class's chain to `chain_after`.
+
+The quota is 8 MiB per device and class, counted over what is kept *now*, so it falls when kept
+frames are released. It is held by credit, not by refusing a frame: while less than one whole frame
+(264 KiB) of it is left, the server grants the class no credit, neither at the start of a session
+nor in return for a frame. It grants what it withheld once kept frames are released. Frames already
+covered by credit are still kept, so the quota can be passed by at most the grant and one frame.
+Nothing is discarded, the device keeps what it has not sent, and the other classes go on.
+
+A frame whose signature is bad but whose outer fields are right leaves the chain right, so the next
+frame follows on. A device that also states a wrong `chain_after` gets a conflict and a fresh epoch
+at its next frame, and if it goes on, reaches the epoch limit and `Hold`. Only a faulty device does
+this, and it keeps its data.
+
+**Rewind.** Nothing in this slice makes a server send one. The device still honours it.
 
 ### 5.4 Device states
 
@@ -309,8 +375,7 @@ What changes at its edges:
   boot ids, status, refusal reason and time of arrival. Nothing is re-encoded.
 - A device record holds its public key, hardware id and device certificate. The certificate is
   issued and kept by the server and goes to a verifier with the evidence; the device is not sent
-  it, since nothing on the device uses it. A `Hello` whose hardware id is not the certificate's is
-  refused with an alert.
+  it, since nothing on the device uses it.
 - Artifacts are kept by kind, hardware id and version. The fleet's default is per kind and hardware
   id; a device may have pins.
 - The store contract tests ship with the crate, so slice B runs them on PostgreSQL.
@@ -334,6 +399,7 @@ savepoints behind it; nothing here assumes them.
   - faults inside a frame: a damaged envelope, a bad signature under an intact check, an unknown
     codec, outer fields that disagree with the header;
   - rot of a newest record's header or trailer. v2's known failing seeds for residual 1 must pass;
+  - a second power cut straight after a boot, before its first block;
   - ops for `Hold`, `UpdateRequired`, a full quarantine and its release.
 - **v2's findings** come across as regression tests. One that no longer applies is dropped, and the
   PR says why.
@@ -346,7 +412,7 @@ server has not said is backed up, or skip records it has not sent.
 
 | Level | What |
 |---|---|
-| Unit and property | the log (any single damaged region is declared or was never sealed), record on change against a model, the framer against `frame::open` |
+| Unit and property | the log (any single damaged region is declared or was never sealed, unless it takes the newest record's header and trailer both), record on change against a model, the framer against `frame::open` |
 | Vectors | every protocol 2 message, the floor's marked; committed, owner-gated |
 | Totality | arbitrary bytes into `Envelope`, `Frame` and the log's `open` never panic; fuzz targets for the first two |
 | Contract | the store tests on `MemStore`; the protocol suite on both servers |
@@ -361,7 +427,11 @@ is stored on both servers with identical bytes sent, the hunt is green in CI, 10
 
 Made with this spec:
 - **Format spec 2:** capabilities name compression ids and codec versions; signed frames are not
-  one of them.
+  one of them. An unknown class in an upload closes the session.
+- **Format spec 3.3:** the 256 KiB includes each block's count and length; blocks are framed when
+  they are sent.
+- **Format spec 4.2:** `UpdateRequired` names the server's versions, and the offer that follows names
+  the manifests.
 - **Format spec 3.5:** the leaf index and registration time join the Ack in M5.
 - **Format spec 7:** a quarantined frame is acknowledged once kept (E3). The old text said both
   "as today" and "does not acknowledge", and v2 acknowledged.
@@ -381,3 +451,5 @@ Made by their own issues, code and verifier included: format spec 1.5 for #138, 
 | Compression of each block in the log | 4.1 |
 | Configuration signed by the identity key for one device | 4.5 |
 | Comparing resends by block hash | 5.3 |
+| Discarding a bad frame's bytes past the quarantine quota | 5.3 |
+| Closing at `Hello` when no protocol version is shared | 5.2 |
