@@ -486,7 +486,8 @@ first block and after the last, compression id, the boot ids covered (1 to 16, e
   carry the anchors, a verifier checks content, order, continuity and time with one signature
   per frame.
 - **Header against blocks.** A verifier decodes every block: its record count must equal the
-  count the frame gives it, and its boot must be one the header lists. Every boot id the header
+  count the frame gives it, and its boot must be one the header lists. A block the frame gives a
+  record count of 0, or of 2^32 or more, is refused as malformed. Every boot id the header
   lists must be the boot of at least one block: one that no block uses is refused as malformed,
   like a block whose boot is not listed.
 - **Record cap.** The counts the frame gives its blocks sum to at most 65,536, and a verifier
@@ -582,10 +583,34 @@ receipted, and against SerenLink only once anchored and the anchor's time-stamps
 **What a verifier reports** with each verified frame (ADR 0013): the device id and hardware id;
 how its key is protected, which is "software-held" for every device until verified attestation
 exists (a hardware id is the device's claim, not proof); the data's UTC range from its valid
-time anchors, and how many samples had none; `registered_ms` and the lag between them; whether
+time anchors, and how many samples have no UTC time; `registered_ms` and the lag between them; whether
 the record is anchored, with the checkpoint and the tokens (the server's claim of time versus
 independent time); the gaps and the logbook entries. Receipts prevent after-the-fact fabrication; nothing prevents a live
 false feed into a software-key device, and the report says so.
+
+**The data's UTC range and the lag** follow one rule, so two verifiers report the same numbers:
+
+- **Which anchors.** Only the frame's own time anchors whose valid flag is set, and for a sample
+  only those of its boot: the anchors of every block of that boot in the frame, wherever the block
+  stands.
+- **Which one.** The latest of them, by monotonic time, at or before the sample's; if there is
+  none, the earliest after it. Of anchors tied on that monotonic time, the last in the frame's
+  order when they are at or before the sample, the first when they are after it. The frame's order
+  is its blocks in order, and each block's anchors in order.
+- **The sample's UTC time** is the anchor's UTC time plus the sample's monotonic time minus the
+  anchor's, in milliseconds, with no rate and nothing fitted between anchors. The server's offset
+  and rate (section 3.1) are for display, not for this report.
+- **No UTC time.** A sample whose boot has no valid anchor in the frame has none; nor has one whose
+  result is below 0, or 2^64 or more (no other anchor is tried). The report counts these samples,
+  and they are outside the range.
+- **The range** is the lowest and the highest UTC time of the frame's samples. Gaps, logbook entries
+  and the anchors themselves do not widen it. If no sample has a UTC time there is no range, and the
+  report says so.
+- **The lag** is `registered_ms` minus the highest UTC time, in milliseconds, and signed: it is
+  negative when the last sample's time is later than the registration, which a wrong clock or a
+  false anchor gives. A verifier reports a negative lag as it is and does not refuse the frame for
+  it. There is no lag, and the report says so, when there is no range or when the difference does
+  not fit a signed 64-bit integer: anchors are the device's word, and can say any time.
 
 ## 4. Evolution
 
