@@ -2,7 +2,7 @@ mod common;
 
 use common::{World, deep, secret, signed_frame, under_1000, with_unprotected, world};
 use sl_proto::v2::alg::Alg;
-use sl_proto::v2::cbor::MAX_DEPTH;
+use sl_proto::v2::cbor::{self, MAX_DEPTH};
 use sl_proto::v2::coset::cbor::value::Value;
 use sl_proto::v2::coset::{
     CoseSign1, Header, Label, RegisteredLabelWithPrivate, TaggedCborSerializable,
@@ -13,11 +13,12 @@ use sl_proto::v2::identity::IdentityCert;
 use sl_proto::v2::merkle::{Hash, MemTree, node_hash, verify_consistency};
 use sl_proto::v2::receipt::{
     CHECKPOINT_MS_LABEL, Checkpoint, KeyProtection, LogEntry, MAX_ANCHOR_BYTES, MAX_RECEIPT_BYTES,
-    MAX_STATEMENT_BYTES, TREE_SIZE_LABEL, anchor, attach, receipt, verify_evidence,
+    MAX_STATEMENT_BYTES, RECEIPTS_LABEL, REGISTERED_MS_LABEL, TREE_SIZE_LABEL, anchor, attach,
+    receipt, verify_evidence,
 };
 use sl_proto::v2::refusal::Refusal;
 use sl_proto::v2::release::{ReleaseSecret, Roles};
-use sl_proto::v2::signed::FORMAT_LABEL;
+use sl_proto::v2::signed::{FORMAT_LABEL, Kind, seal_one};
 use sl_proto::v2::trust::{FloorStep, IdentityRevocation, TrustStore};
 
 const T0: u64 = 1_796_000_000_000;
@@ -64,6 +65,33 @@ fn receipts(
     algs.iter()
         .map(|a| receipt(&cp.sign(log, *a), index, &path).unwrap())
         .collect()
+}
+
+/// A transparent statement as given: `attach`'s own checks bypassed.
+fn hand_attached(object: &[u8], registered_ms: u64, receipts: &[Vec<u8>]) -> Vec<u8> {
+    let mut s = CoseSign1::from_tagged_slice(object).unwrap();
+    s.unprotected.rest = vec![
+        (Label::Int(RECEIPTS_LABEL), byte_strings(receipts)),
+        (
+            Label::Int(REGISTERED_MS_LABEL),
+            Value::Integer(registered_ms.into()),
+        ),
+    ];
+    s.to_tagged_vec().unwrap()
+}
+
+/// An anchor as given: `anchor`'s own checks bypassed.
+fn hand_anchor(checkpoints: &[Vec<u8>], consistency: &[Hash], tokens: &[Vec<u8>]) -> Vec<u8> {
+    let path: Vec<Vec<u8>> = consistency.iter().map(|h| h.to_vec()).collect();
+    cbor::encode(&cbor::map(vec![
+        (1, byte_strings(checkpoints)),
+        (2, byte_strings(&path)),
+        (3, byte_strings(tokens)),
+    ]))
+}
+
+fn byte_strings(items: &[Vec<u8>]) -> Value {
+    Value::Array(items.iter().map(|i| Value::Bytes(i.clone())).collect())
 }
 
 /// Two placeholder time-stamp tokens: spec 3.5 asks for two independent authorities.
@@ -159,8 +187,15 @@ fn a_listed_identity_revocation_counts_from_the_device_certificates_registration
 fn one_half_alone_is_not_evidence() {
     let w = world();
     let (frames, tree) = log_of_frames(&w, registered);
+    let (_, c) = bundle(&w, &w.log, &frames, &tree, 2, registered(2), &BOTH);
+    let cp = checkpoint(&tree);
     for alg in BOTH {
-        let (f, c) = bundle(&w, &w.log, &frames, &tree, 2, registered(2), &[alg]);
+        let half = receipts(&w.log, &cp, &tree, 4, &[alg]);
+        assert_eq!(
+            attach(&frames[2], registered(2), &half),
+            Err(Refusal::ThresholdNotMet)
+        );
+        let f = hand_attached(&frames[2], registered(2), &half);
         assert_eq!(
             verify_evidence(&f, &c, &w.identity_cert, None, &w.store).err(),
             Some(Refusal::ThresholdNotMet)
@@ -269,7 +304,7 @@ fn an_anchor_must_be_a_later_consistent_checkpoint() {
     let proof = tree
         .consistency_proof(from.tree_size, daily.tree_size)
         .unwrap();
-    let a = anchor(&signed, &proof, &tokens());
+    let a = anchor(&signed, &proof, &tokens()).unwrap();
     let v = verify_evidence(&f, &c, &w.identity_cert, Some(&a), &w.store).unwrap();
     let report = v.anchor.unwrap();
     assert_eq!(report.checkpoint, daily);
@@ -286,7 +321,7 @@ fn an_anchor_must_be_a_later_consistent_checkpoint() {
         root: other.root(),
     };
     let signed: Vec<Vec<u8>> = BOTH.iter().map(|a| forged.sign(&w.log, *a)).collect();
-    let a = anchor(&signed, &other.consistency_proof(7, 8).unwrap(), &tokens());
+    let a = anchor(&signed, &other.consistency_proof(7, 8).unwrap(), &tokens()).unwrap();
     assert_eq!(
         verify_evidence(&f, &c, &w.identity_cert, Some(&a), &w.store).err(),
         Some(Refusal::BrokenChain)
@@ -469,11 +504,19 @@ fn receipts_are_exactly_ed25519_then_slh_dsa() {
         verify_evidence(&mixed, &c, &w.identity_cert, None, &store).err(),
         Some(Refusal::ThresholdNotMet)
     );
-    // More than the two halves is refused.
-    assert_eq!(
-        at(&[Alg::Ed25519, Alg::SlhDsaSha2_128s, Alg::Ed25519]).err(),
-        Some(Refusal::Malformed)
-    );
+    // More than the two halves is refused, and so is none.
+    for algs in [&[Alg::Ed25519, Alg::SlhDsaSha2_128s, Alg::Ed25519][..], &[]] {
+        assert_eq!(at(algs), Err(Refusal::Malformed));
+        let r = receipts(&w.log, &cp, &tree, 4, algs);
+        let f = hand_attached(&frames[2], registered(2), &r);
+        assert_eq!(
+            verify_evidence(&f, &c, &w.identity_cert, None, &w.store).err(),
+            Some(Refusal::Malformed)
+        );
+    }
+    // The two, in order, are what `attach` writes.
+    let r = receipts(&w.log, &cp, &tree, 4, &BOTH);
+    assert_eq!(at(&BOTH), Ok(hand_attached(&frames[2], registered(2), &r)));
 }
 
 #[test]
@@ -501,15 +544,36 @@ fn an_anchor_is_both_halves_in_order_with_two_tokens() {
         &signed(&[Alg::SlhDsaSha2_128s, Alg::Ed25519]),
         &proof,
         &tokens(),
-    );
+    )
+    .unwrap();
     assert_eq!(check(&swapped), Some(Refusal::NonCanonical));
-    let twice = anchor(&signed(&[Alg::Ed25519, Alg::Ed25519]), &proof, &tokens());
+    let twice = anchor(&signed(&[Alg::Ed25519, Alg::Ed25519]), &proof, &tokens()).unwrap();
     assert_eq!(check(&twice), Some(Refusal::ThresholdNotMet));
-    let one_token = anchor(&signed(&BOTH), &proof, &tokens()[..1]);
-    assert_eq!(check(&one_token), Some(Refusal::Malformed));
-    let no_token = anchor(&signed(&BOTH), &proof, &[]);
-    assert_eq!(check(&no_token), Some(Refusal::Malformed));
-    assert_eq!(check(&anchor(&signed(&BOTH), &proof, &tokens())), None);
+    // Fewer or more than two checkpoints, or two to four tokens: neither written nor read.
+    let both = signed(&BOTH);
+    let three = [&both[..], &both[..1]].concat();
+    let five = vec![b"token".to_vec(); 5];
+    for (name, checkpoints, tokens) in [
+        ("no checkpoint", &[][..], &tokens()[..]),
+        ("one checkpoint", &both[..1], &tokens()),
+        ("three checkpoints", &three, &tokens()),
+        ("no token", &both, &[]),
+        ("one token", &both, &tokens()[..1]),
+        ("five tokens", &both, &five),
+    ] {
+        assert_eq!(
+            anchor(checkpoints, &proof, tokens),
+            Err(Refusal::Malformed),
+            "{name}"
+        );
+        let a = hand_anchor(checkpoints, &proof, tokens);
+        assert_eq!(check(&a), Some(Refusal::Malformed), "{name}");
+    }
+    for tokens in [&tokens()[..], &five[..4]] {
+        let a = anchor(&both, &proof, tokens).unwrap();
+        assert_eq!(a, hand_anchor(&both, &proof, tokens));
+        assert_eq!(check(&a), None);
+    }
 }
 
 /// An edit to a protected header.
@@ -646,12 +710,24 @@ fn receipts_statements_and_anchors_are_capped() {
     // At its cap each is read, and refused as the zeros it is; a byte over, for its size.
     for (over, refusal) in [(0, Refusal::Malformed), (1, Refusal::TooLarge)] {
         let r = vec![vec![0; MAX_RECEIPT_BYTES + over]; 2];
-        let padded = attach(&frames[2], registered(2), &r).unwrap();
+        let padded = hand_attached(&frames[2], registered(2), &r);
+        let written = if over == 0 {
+            Ok(padded.clone())
+        } else {
+            Err(Refusal::TooLarge)
+        };
+        assert_eq!(attach(&frames[2], registered(2), &r), written);
         assert_eq!(opened(&padded, &c, None), Some(refusal), "receipt");
         let statement = vec![0; MAX_STATEMENT_BYTES + over];
         assert_eq!(opened(&statement, &c, None), Some(refusal), "frame");
         assert_eq!(opened(&f, &statement, None), Some(refusal), "certificate");
-        let a = anchor(&vec![vec![0; MAX_RECEIPT_BYTES + over]; 2], &[], &tokens());
+        let a = hand_anchor(&r, &[], &tokens());
+        let written = if over == 0 {
+            Ok(a.clone())
+        } else {
+            Err(Refusal::TooLarge)
+        };
+        assert_eq!(anchor(&r, &[], &tokens()), written);
         assert_eq!(opened(&f, &c, Some(&a)), Some(refusal), "checkpoint");
     }
     // An anchor of zeros is one item with others after it.
@@ -659,6 +735,33 @@ fn receipts_statements_and_anchors_are_capped() {
         let a = vec![0; MAX_ANCHOR_BYTES + over];
         assert_eq!(opened(&f, &c, Some(&a)), Some(refusal), "anchor");
     }
+    // Nor does `receipt`: a checkpoint within the cap, whose proof takes it past.
+    let cp = checkpoint(&tree);
+    let path = tree.inclusion_proof(4, cp.tree_size).unwrap();
+    let mut long = CoseSign1::from_tagged_slice(&cp.sign(&w.log, Alg::Ed25519)).unwrap();
+    long.signature = vec![0; MAX_RECEIPT_BYTES - 512];
+    let grown = |pad: usize| {
+        let mut s = long.clone();
+        s.signature.extend(vec![0; pad]);
+        let signed = s.to_tagged_vec().unwrap();
+        assert!(signed.len() <= MAX_RECEIPT_BYTES);
+        receipt(&signed, 4, &path)
+    };
+    let room = MAX_RECEIPT_BYTES - grown(0).unwrap().len();
+    assert_eq!(grown(room).map(|r| r.len()), Ok(MAX_RECEIPT_BYTES));
+    assert_eq!(grown(room + 1), Err(Refusal::TooLarge));
+    // `attach` and `anchor` write nothing over the caps: an object that fills a statement by
+    // itself, and time-stamp tokens that fill an anchor.
+    let r = receipts(&w.log, &checkpoint(&tree), &tree, 4, &BOTH);
+    let huge = seal_one(Kind::Frame, vec![0; MAX_STATEMENT_BYTES], &w.device);
+    assert_eq!(attach(&huge, registered(2), &r), Err(Refusal::TooLarge));
+    let a = |size: usize| anchor(&r, &[], &[vec![0; size], vec![0; 1024]]);
+    let used = a(MAX_ANCHOR_BYTES / 2).unwrap().len() - MAX_ANCHOR_BYTES / 2;
+    assert_eq!(
+        a(MAX_ANCHOR_BYTES - used).map(|a| a.len()),
+        Ok(MAX_ANCHOR_BYTES)
+    );
+    assert_eq!(a(MAX_ANCHOR_BYTES - used + 1), Err(Refusal::TooLarge));
 }
 
 #[test]
@@ -717,14 +820,15 @@ fn an_anchors_consistency_path_holds_up_to_65_hashes() {
     assert_eq!(proof.len(), 65);
     // Within the 64 KiB cap with four time-stamp tokens of 13 KiB: one with its authority's
     // certificates is a few KiB.
-    let a = anchor(&signed, &proof, &vec![vec![0x30; 13 * 1024]; 4]);
+    let a = anchor(&signed, &proof, &vec![vec![0x30; 13 * 1024]; 4]).unwrap();
     assert_eq!(opened(&a).unwrap().unwrap().checkpoint, daily);
     // A 66th hash is over the parser's cap, not an inconsistent anchor.
     let mut longer = proof.clone();
     longer.push([0; 32]);
-    let a = anchor(&signed, &longer, &tokens());
+    assert_eq!(anchor(&signed, &longer, &tokens()), Err(Refusal::Malformed));
+    let a = hand_anchor(&signed, &longer, &tokens());
     assert_eq!(opened(&a), Err(Refusal::Malformed));
-    let a = anchor(&signed, &proof[..64], &tokens());
+    let a = anchor(&signed, &proof[..64], &tokens()).unwrap();
     assert_eq!(opened(&a), Err(Refusal::BrokenChain));
 }
 
@@ -746,7 +850,26 @@ fn a_frame_or_certificate_at_leaf_0_is_refused() {
         tree.push(&entries[1 - first]);
         let cp = checkpoint(&tree);
         let shift = u64::from(genesis);
-        let at = |i: usize| receipts(&w.log, &cp, &tree, (i ^ first) as u64 + shift, &BOTH);
+        let at = |i: usize| {
+            let index = (i ^ first) as u64 + shift;
+            if index > 0 {
+                return receipts(&w.log, &cp, &tree, index, &BOTH);
+            }
+            // `receipt` writes none for leaf 0, so another leaf's gets leaf 0's proof.
+            let path = tree.inclusion_proof(0, cp.tree_size).unwrap();
+            let signed = cp.sign(&w.log, Alg::Ed25519);
+            assert_eq!(receipt(&signed, 0, &path), Err(Refusal::Malformed));
+            let path: Vec<Vec<u8>> = path.iter().map(|h| h.to_vec()).collect();
+            let proof = cbor::encode(&Value::Array(vec![
+                cbor::uint(cp.tree_size),
+                cbor::uint(0),
+                byte_strings(&path),
+            ]));
+            receipts(&w.log, &cp, &tree, 1, &BOTH)
+                .iter()
+                .map(|r| with_proof(r, proof.clone()))
+                .collect()
+        };
         let c = attach(&w.device_cert, CERT_MS, &at(0)).unwrap();
         let f = attach(&f, registered(0), &at(1)).unwrap();
         verify_evidence(&f, &c, &w.identity_cert, None, &w.store).err()

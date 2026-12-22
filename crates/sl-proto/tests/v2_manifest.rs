@@ -27,6 +27,11 @@ fn store_with(key: &ReleaseSecret, roles: Roles) -> TrustStore {
     }
 }
 
+/// `m` signed as given: `Manifest::sign`'s own checks bypassed.
+fn hand_signed(m: &Manifest, key: &ReleaseSecret) -> Vec<u8> {
+    signed::seal_multi(Kind::ReleaseManifest, m.to_payload(), &[key]).unwrap()
+}
+
 fn firmware(body: &[u8]) -> Manifest {
     Manifest {
         kind: ArtifactKind::Firmware,
@@ -141,9 +146,10 @@ fn a_body_over_its_kind_limit_is_refused() {
     m.kind = ArtifactKind::Configuration;
     m.fresh_until_ms = Some(u64::MAX);
     m.size = 64 * 1024 + 1;
+    assert_eq!(m.sign(&[&k]), Err(Refusal::TooLarge));
     assert_eq!(
         Manifest::open(
-            &m.sign(&[&k]).unwrap(),
+            &hand_signed(&m, &k),
             &store_with(&k, Roles::ALL),
             "pi-linux-arm64",
             None,
@@ -200,8 +206,9 @@ fn tables_and_config_manifests_must_carry_fresh_until() {
             Manifest::from_payload(&m.to_payload()),
             Err(Refusal::Malformed)
         );
+        assert_eq!(m.sign(&[&k]), Err(Refusal::Malformed));
         assert_eq!(
-            Manifest::open(&m.sign(&[&k]).unwrap(), &s, "pi-linux-arm64", None, None),
+            Manifest::open(&hand_signed(&m, &k), &s, "pi-linux-arm64", None, None),
             Err(Refusal::Malformed)
         );
         m.fresh_until_ms = Some(1_000);
@@ -228,9 +235,10 @@ fn an_empty_body_is_refused() {
         Manifest::from_payload(&m.to_payload()),
         Err(Refusal::Malformed)
     );
+    assert_eq!(m.sign(&[&k]), Err(Refusal::Malformed));
     assert_eq!(
         Manifest::open(
-            &m.sign(&[&k]).unwrap(),
+            &hand_signed(&m, &k),
             &store_with(&k, Roles::ALL),
             "pi-linux-arm64",
             None,
@@ -250,6 +258,7 @@ fn protocol_versions_are_capped_at_16() {
         Manifest::from_payload(&m.to_payload()),
         Err(Refusal::TooLarge)
     );
+    assert_eq!(m.sign(&[&secret(1)]), Err(Refusal::TooLarge));
 }
 
 #[test]
@@ -283,7 +292,7 @@ fn an_empty_protocol_versions_is_refused_by_decoder_and_encoder() {
     m.protocol_versions = vec![];
     assert_eq!(m.sign(&[&secret(1)]), Err(Refusal::Malformed));
     let k = secret(1);
-    let signed = signed::seal_multi(Kind::ReleaseManifest, m.to_payload(), &[&k]).unwrap();
+    let signed = hand_signed(&m, &k);
     assert_eq!(
         Manifest::open(
             &signed,
@@ -301,16 +310,14 @@ fn a_hardware_id_is_1_to_64_bytes() {
     let mut m = firmware(b"image");
     m.hardware_id = "a".repeat(64);
     assert!(Manifest::from_payload(&m.to_payload()).is_ok());
-    m.hardware_id = "a".repeat(65);
-    assert_eq!(
-        Manifest::from_payload(&m.to_payload()),
-        Err(Refusal::Malformed)
-    );
-    m.hardware_id = String::new();
-    assert_eq!(
-        Manifest::from_payload(&m.to_payload()),
-        Err(Refusal::Malformed)
-    );
+    for id in ["a".repeat(65), String::new()] {
+        m.hardware_id = id;
+        assert_eq!(
+            Manifest::from_payload(&m.to_payload()),
+            Err(Refusal::Malformed)
+        );
+        assert_eq!(m.sign(&[&secret(1)]), Err(Refusal::Malformed));
+    }
 }
 
 #[test]
@@ -436,4 +443,12 @@ fn a_manifest_one_byte_over_32_kib_is_too_large() {
         Manifest::open(&over, &s, "pi-linux-arm64", None, None),
         Err(Refusal::TooLarge)
     );
+}
+
+#[test]
+fn a_manifest_signed_past_32_kib_is_refused_when_signing() {
+    // Each hybrid signature is about 8 KB: a fifth goes past what `open` reads.
+    let keys = [1, 2, 3, 4, 5].map(secret);
+    let signers: Vec<&ReleaseSecret> = keys.iter().collect();
+    assert_eq!(firmware(b"image").sign(&signers), Err(Refusal::TooLarge));
 }

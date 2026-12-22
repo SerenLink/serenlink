@@ -56,6 +56,7 @@ pub struct Manifest {
 }
 
 impl Manifest {
+    /// The payload as the fields stand, unchecked: `sign` checks it.
     pub fn to_payload(&self) -> Vec<u8> {
         let mut fields = vec![
             (1, uint(self.kind as u64)),
@@ -126,17 +127,18 @@ impl Manifest {
         })
     }
 
-    /// No signer at all is `Malformed` (see [`signed::seal_multi`]), and so is an empty
-    /// `protocol_versions`; versions out of order or repeated are `NonCanonical`: the encoder
-    /// refuses what [`Manifest::from_payload`] refuses, and sorts nothing.
+    /// It refuses what a reader would: whatever [`Manifest::from_payload`] refuses, with its
+    /// refusal (it sorts nothing), and as `TooLarge` a body over [`max_body`] or a manifest over
+    /// [`MAX_MANIFEST_BYTES`] once signed, as [`Manifest::open`] does. No signer at all is
+    /// `Malformed` (see [`signed::seal_multi`]).
     pub fn sign(&self, signers: &[&ReleaseSecret]) -> Result<Vec<u8>, Refusal> {
-        if self.protocol_versions.is_empty() {
-            return Err(Refusal::Malformed);
+        let payload = self.to_payload();
+        Self::from_payload(&payload)?;
+        if self.size > max_body(self.kind) {
+            return Err(Refusal::TooLarge);
         }
-        if !cbor::ascending(self.protocol_versions.iter()) {
-            return Err(Refusal::NonCanonical);
-        }
-        signed::seal_multi(Kind::ReleaseManifest, self.to_payload(), signers)
+        let signed = signed::seal_multi(Kind::ReleaseManifest, payload, signers)?;
+        signed::capped(signed, MAX_MANIFEST_BYTES)
     }
 
     /// A manifest `store` vouches for, for `hardware_id`, newer than `current_version` (the

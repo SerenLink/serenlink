@@ -187,7 +187,7 @@ fn a_device_certificate_is_small_and_bound_to_its_issuer() {
         hardware_id: "signalk-wasm".into(),
         serial: 10,
     };
-    let signed = cert.sign(&issuer);
+    let signed = cert.sign(&issuer).unwrap();
     assert!(
         signed.len() <= MAX_DEVICE_CERT_BYTES,
         "{} bytes",
@@ -224,4 +224,86 @@ fn an_identity_certificate_one_byte_over_32_kib_is_too_large() {
         IdentityCert::open(&over, &store, None, None),
         Err(Refusal::TooLarge)
     );
+}
+
+#[test]
+fn an_identity_certificates_limits_hold_for_decoder_and_encoder() {
+    let k = secret(1);
+    let names = |n: usize| (0..n).map(|i| format!("h{i:02}")).collect::<Vec<_>>();
+    let with = |hostnames: Vec<String>, hardware_ids: Vec<String>| IdentityCert {
+        hostnames,
+        ..identity(2, hardware_ids)
+    };
+    let one = || names(1);
+    for cert in [
+        with(names(8), names(16)),
+        with(vec!["a".repeat(253)], vec!["a".repeat(64)]),
+    ] {
+        let signed = cert.sign(&[&k]).unwrap();
+        assert_eq!(
+            IdentityCert::open(&signed, &store_with(&k), None, None),
+            Ok(cert)
+        );
+    }
+    for (name, cert, want) in [
+        ("no hostname", with(vec![], vec![]), Refusal::Malformed),
+        ("9 hostnames", with(names(9), vec![]), Refusal::TooLarge),
+        (
+            "an empty hostname",
+            with(vec![String::new()], vec![]),
+            Refusal::Malformed,
+        ),
+        (
+            "a hostname of 254 bytes",
+            with(vec!["a".repeat(254)], vec![]),
+            Refusal::Malformed,
+        ),
+        ("a scope of 17", with(one(), names(17)), Refusal::TooLarge),
+        (
+            "an empty hardware id",
+            with(one(), vec![String::new()]),
+            Refusal::Malformed,
+        ),
+        (
+            "a hardware id of 65 bytes",
+            with(one(), vec!["a".repeat(65)]),
+            Refusal::Malformed,
+        ),
+    ] {
+        assert_eq!(
+            IdentityCert::from_payload(&cert.to_payload()),
+            Err(want),
+            "{name}"
+        );
+        assert_eq!(cert.sign(&[&k]), Err(want), "sign: {name}");
+    }
+}
+
+#[test]
+fn an_identity_certificate_signed_past_32_kib_is_refused_when_signing() {
+    // Each hybrid signature is about 8 KB: a fifth goes past what `open` reads.
+    let keys = [1, 2, 3, 4, 5].map(secret);
+    let signers: Vec<&ReleaseSecret> = keys.iter().collect();
+    assert_eq!(identity(2, vec![]).sign(&signers), Err(Refusal::TooLarge));
+}
+
+#[test]
+fn a_device_certificates_hardware_id_is_1_to_64_bytes_for_decoder_and_encoder() {
+    let issuer = KeySigner::from_seed([9; 32]);
+    let with = |hardware_id: String| DeviceCert {
+        public_key: KeySigner::from_seed([5; 32]).public_key(),
+        device_id: [7; 16],
+        hardware_id,
+        serial: u64::MAX,
+    };
+    let longest = with("a".repeat(64));
+    let signed = longest.sign(&issuer).unwrap();
+    assert_eq!(DeviceCert::open(&signed, &issuer.public_key()), Ok(longest));
+    for cert in [with(String::new()), with("a".repeat(65))] {
+        assert_eq!(
+            DeviceCert::from_payload(&cert.to_payload()),
+            Err(Refusal::Malformed)
+        );
+        assert_eq!(cert.sign(&issuer), Err(Refusal::Malformed));
+    }
 }

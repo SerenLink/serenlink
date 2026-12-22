@@ -16,7 +16,7 @@ use alloc::vec::Vec;
 use coset::cbor::value::Value;
 use sha2::{Digest, Sha256};
 
-use super::block::{Block, Entry, boot_id, get_varint};
+use super::block::{Block, Entry, get_varint};
 use super::cbor::{self, bytes, map, uint};
 use super::device_cert::DeviceCert;
 use super::identity::IdentityCert;
@@ -103,12 +103,13 @@ pub struct Frame {
 }
 
 /// Sign `blocks` as one frame. `header.end_seq` and `header.chain_after` are computed from
-/// the blocks; the values passed in are ignored. It refuses what `open` would refuse of the
+/// the blocks; the values passed in are ignored. It refuses what `open` would refuse. Of the
 /// boot ids: as `NonCanonical`, ids not strictly ascending (it does not sort them); as
 /// `Malformed`, none listed, more than 16, a block whose boot is not listed, a listed boot no
-/// block uses. A block that does not name its boot is refused as `open` refuses it: another
-/// version byte is `Unsupported`, an overlong varint `NonCanonical`, and one truncated or with a
-/// boot id over `u32` `Malformed`.
+/// block uses. Each block is decoded, within the frame's record cap: one that does not decode is
+/// refused as `open` refuses it (another version byte is `Unsupported`, a second encoding
+/// `NonCanonical`, anything else `Malformed`), and one whose count is not its records is
+/// `Malformed`.
 pub fn seal(
     header: &FrameHeader,
     blocks: &[SealedBlock],
@@ -143,11 +144,11 @@ pub fn seal(
     if body.len() > MAX_FRAME_BLOCKS_BYTES {
         return Err(Refusal::TooLarge);
     }
-    let boots = blocks
-        .iter()
-        .map(|b| boot_id(&b.encoded).map_err(block_refusal))
-        .collect::<Result<Vec<_>, _>>()?;
-    if boots.iter().any(|b| !header.boot_ids.contains(b)) || !all_used(&header.boot_ids, &boots) {
+    let mut boots = Vec::with_capacity(blocks.len());
+    for b in blocks {
+        boots.push(checked_block(&b.encoded, b.count, &header.boot_ids)?.boot_id);
+    }
+    if !all_used(&header.boot_ids, &boots) {
         return Err(Refusal::Malformed);
     }
     let packed = compress(header.compression, &body).map_err(|_| Refusal::Unsupported)?;
@@ -172,10 +173,21 @@ pub fn seal(
         ),
         (10, bytes(&packed)),
     ]));
-    if payload.len() > MAX_FRAME_BYTES {
-        return Err(Refusal::TooLarge);
+    signed::capped(
+        signed::seal_one(Kind::Frame, payload, device),
+        MAX_FRAME_BYTES,
+    )
+}
+
+/// Decode a block against what its frame says of it: it holds exactly `count` records and
+/// belongs to a boot the header lists. `count` is the decoder's allowance, so a caller caps it
+/// first.
+fn checked_block(encoded: &[u8], count: u32, boot_ids: &[u32]) -> Result<Block, Refusal> {
+    let block = Block::decode_bounded(encoded, count).map_err(block_refusal)?;
+    if block.record_count() != count || !boot_ids.contains(&block.boot_id) {
+        return Err(Refusal::Malformed);
     }
-    Ok(signed::seal_one(Kind::Frame, payload, device))
+    Ok(block)
 }
 
 /// Whether every boot id a header lists is the boot of at least one block: `used` holds the
@@ -320,13 +332,8 @@ pub fn open(signed_frame: &[u8], device_public: &[u8; 32]) -> Result<Frame, Refu
             .ok_or(Refusal::Malformed)?;
         let encoded = body[pos..end].to_vec();
         pos = end;
-        // The header's claims are checked against the blocks themselves: each block holds
-        // exactly its count of records and belongs to a boot the header lists.
-        let block = Block::decode_bounded(&encoded, count).map_err(block_refusal)?;
-        if block.record_count() != count || !header.boot_ids.contains(&block.boot_id) {
-            return Err(Refusal::Malformed);
-        }
-        decoded.push(block);
+        // The header's claims are checked against the blocks themselves.
+        decoded.push(checked_block(&encoded, count, &header.boot_ids)?);
         chain = chain_hash(&chain, seq, count, &block_hash(&encoded));
         blocks.push(SealedBlock {
             first_seq: seq,

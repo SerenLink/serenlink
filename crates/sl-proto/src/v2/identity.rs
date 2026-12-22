@@ -50,6 +50,7 @@ fn texts(values: &[Value], max_count: usize, max_len: usize) -> Result<Vec<Strin
 }
 
 impl IdentityCert {
+    /// The payload as the fields stand, unchecked: `sign` checks it.
     pub fn to_payload(&self) -> Vec<u8> {
         cbor::encode(&map(vec![
             (1, bytes(&self.public_key)),
@@ -83,14 +84,15 @@ impl IdentityCert {
         })
     }
 
-    /// No signer at all is `Malformed` (see [`signed::seal_multi`]). Hostnames or a scope out of
-    /// order or repeated are `NonCanonical`, as [`IdentityCert::from_payload`] refuses them:
-    /// they are never sorted here.
+    /// It refuses what a reader would: whatever [`IdentityCert::from_payload`] refuses, with its
+    /// refusal (hostnames or a scope out of order are never sorted here), and as `TooLarge` a
+    /// certificate over [`MAX_IDENTITY_CERT_BYTES`] once signed. No signer at all is `Malformed`
+    /// (see [`signed::seal_multi`]).
     pub fn sign(&self, signers: &[&ReleaseSecret]) -> Result<Vec<u8>, Refusal> {
-        if !cbor::ascending(self.hostnames.iter()) || !cbor::ascending(self.hardware_ids.iter()) {
-            return Err(Refusal::NonCanonical);
-        }
-        signed::seal_multi(Kind::IdentityCert, self.to_payload(), signers)
+        let payload = self.to_payload();
+        Self::from_payload(&payload)?;
+        let signed = signed::seal_multi(Kind::IdentityCert, payload, signers)?;
+        signed::capped(signed, MAX_IDENTITY_CERT_BYTES)
     }
 
     /// A certificate `store` vouches for. `hostname` and `hardware_id`, when given, must be

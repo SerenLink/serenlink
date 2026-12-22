@@ -208,7 +208,8 @@ fn vectors() -> Vec<(&'static str, Vec<u8>)> {
             b"placeholder a, not an RFC 3161 token".to_vec(),
             b"placeholder b, not an RFC 3161 token".to_vec(),
         ],
-    );
+    )
+    .unwrap();
     let trust_store = w.store.sign(&[&w.release]).unwrap();
     let pin = Sha256::digest(&trust_store)
         .iter()
