@@ -49,7 +49,7 @@ MAX_IDENTITY_FLOOR_STEPS = 32  # timed steps of the identity floor (spec 1.5)
 MAX_TRUST_STORE, MAX_IDENTITY_CERT, MAX_DEVICE_CERT = 33 * 1024, 32 * 1024, 1024
 MAX_BLOCKS = 256 * 1024
 MAX_FRAME = MAX_BLOCKS + 8 * 1024  # a whole signed frame, as the Rust side caps it (MAX_FRAME_BYTES)
-MAX_DEPTH = 16  # levels of nesting in a payload (spec 1.2)
+MAX_DEPTH = 16  # levels of nesting in a payload (spec 1.2), and in any other CBOR read here
 U32, U64 = 1 << 32, 1 << 64
 CONTENT = {
     k: f"application/x.serenlink.{k}+cbor"
@@ -168,13 +168,56 @@ def deterministic(item):
         return head(4, len(item)) + b"".join(deterministic(i) for i in item)
     if isinstance(item, cbor2.CBORTag):
         return head(6, item.tag) + deterministic(item.value)
-    return cbor2.dumps(item, canonical=True)
+    try:
+        return cbor2.dumps(item, canonical=True)
+    except cbor2.CBORError as e:
+        raise Refused(f"not an item CBOR can write: {e}") from None
+
+
+def argument(data, pos):
+    """A CBOR head at `pos`: (major type, argument, position after it). Lengths are definite,
+    as deterministic CBOR requires; anything else is refused."""
+    need(pos < len(data), "truncated CBOR")
+    major, ai = data[pos] >> 5, data[pos] & 31
+    need(ai < 28, "indefinite length or reserved CBOR head")
+    size = 1 << (ai - 24) if ai >= 24 else 0
+    need(pos + 1 + size <= len(data), "truncated CBOR")
+    n = int.from_bytes(data[pos + 1:pos + 1 + size], "big") if size else ai
+    return major, n, pos + 1 + size
+
+
+def nesting(data):
+    """Spec 1.2: a payload nests at most MAX_DEPTH levels, a level being each array, map and tag
+    held one inside another, map keys included; a bignum (tag 2 or 3 over a byte string of at
+    most 16 bytes) is an integer, not a level. Read from the bytes, before cbor2 decodes them:
+    cbor2 turns some tags into other types (a bignum of any size into an int, a date into a
+    datetime), which would hide levels."""
+    todo, pos = [1], 0  # items left to read at each open level, the item itself at the bottom
+    while todo:
+        if not todo[-1]:
+            todo.pop()
+            continue
+        todo[-1] -= 1
+        major, n, pos = argument(data, pos)
+        if major in (2, 3):
+            need(pos + n <= len(data), "truncated CBOR")
+            pos += n
+        elif major == 6 and n in (2, 3) and pos < len(data) and data[pos] >> 5 == 2 and argument(data, pos)[1] <= 16:
+            todo[-1] += 1  # a bignum: the tag and its byte string are one integer
+        elif major in (4, 5, 6):
+            todo.append({4: n, 5: 2 * n, 6: 1}[major])
+            need(len(todo) - 1 <= MAX_DEPTH, f"nested more than {MAX_DEPTH} levels deep")
 
 
 def canonical(data):
-    """Decode, refusing anything that is not deterministic CBOR (sorted keys included)."""
-    bstr(data, "encoded item")
-    item = cbor2.loads(data, semantic_decoders=Opaque())
+    """Decode, refusing anything that is not deterministic CBOR (sorted keys included) or nests
+    too deep. Everything received is read here, so all of it is held to the bound, as the Rust
+    side holds it: a whole COSE object, each protected header, a payload, an inclusion proof."""
+    nesting(bstr(data, "encoded item"))
+    try:
+        item = cbor2.loads(data, semantic_decoders=Opaque())
+    except cbor2.CBORError as e:
+        raise Refused(f"malformed CBOR: {e}") from None
     need(deterministic(item) == data, "not deterministic CBOR")
     return item
 
@@ -208,7 +251,7 @@ def header(protected, kind, extra_crit=(), extra=()):
     need(same(h.get(3), CONTENT[kind]), f"content type is not {kind}")
     crit = array(h.get(2), "crit", 1, U32)
     need(all(type(c) is int for c in crit), "critical labels are not integers")
-    encoded = [cbor2.dumps(c) for c in crit]
+    encoded = [deterministic(c) for c in crit]
     need(all(a < b for a, b in zip(encoded, encoded[1:])), "critical labels repeated or not in deterministic order")
     need(set(crit) == {FORMAT, *extra_crit}, "unexpected critical labels")
     listed = {2, 3, FORMAT, *extra_crit, *extra, *((1, 4) if kind in SIGN1 else ())}
@@ -216,44 +259,8 @@ def header(protected, kind, extra_crit=(), extra=()):
     return h
 
 
-def argument(data, pos):
-    """A CBOR head at `pos`: (major type, argument, position after it). Lengths are definite,
-    as deterministic CBOR requires; anything else is refused."""
-    need(pos < len(data), "truncated CBOR")
-    major, ai = data[pos] >> 5, data[pos] & 31
-    need(ai < 28, "indefinite length or reserved CBOR head")
-    size = 1 << (ai - 24) if ai >= 24 else 0
-    need(pos + 1 + size <= len(data), "truncated CBOR")
-    n = int.from_bytes(data[pos + 1:pos + 1 + size], "big") if size else ai
-    return major, n, pos + 1 + size
-
-
-def nesting(data):
-    """Spec 1.2: an item nests at most MAX_DEPTH levels, a level being each array, map and tag
-    held one inside another, map keys included; a bignum (tag 2 or 3 over a byte string of at
-    most 16 bytes) is an integer, not a level. Read from the bytes, before cbor2 decodes them:
-    cbor2 turns some tags into other types (a bignum of any size into an int, a date into a
-    datetime), which would hide levels."""
-    todo, pos = [1], 0  # items left to read at each open level, the item itself at the bottom
-    while todo:
-        if not todo[-1]:
-            todo.pop()
-            continue
-        todo[-1] -= 1
-        major, n, pos = argument(data, pos)
-        if major in (2, 3):
-            need(pos + n <= len(data), "truncated CBOR")
-            pos += n
-        elif major == 6 and n in (2, 3) and pos < len(data) and data[pos] >> 5 == 2 and argument(data, pos)[1] <= 16:
-            todo[-1] += 1  # a bignum: the tag and its byte string are one integer
-        elif major in (4, 5, 6):
-            todo.append({4: n, 5: 2 * n, 6: 1}[major])
-            need(len(todo) - 1 <= MAX_DEPTH, f"nested more than {MAX_DEPTH} levels deep")
-
-
 def payload_map(raw, what, required, optional=()):
-    nesting(bstr(raw, what))
-    return fields(canonical(raw), what, required, optional)
+    return fields(canonical(bstr(raw, what)), what, required, optional)
 
 
 ALG_ORDER = {ED25519: 0, SLH_DSA: 1}  # bytewise order of the labels' encodings
@@ -278,7 +285,7 @@ def open_sign(data, kind, keys, role, threshold):
         key = next((k for k in keys if kid(k["ed"], k["slh"]) == h[4]), None)
         if key is None:
             continue
-        tbs = cbor2.dumps(["Signature", protected, sp, b"", payload])
+        tbs = deterministic(["Signature", protected, sp, b"", payload])
         need(verify(h[1], key["ed"], key["slh"], tbs, sig), f"bad {kind} signature")
         if key["roles"] & role == role:
             halves.setdefault(h[4], set()).add(h[1])
@@ -292,7 +299,7 @@ def open_sign1(data, kind, public):
     need(unprotected == {}, "unprotected header not empty")
     h = header(protected, kind)
     need(same(h.get(1), ED25519) and h.get(4) == kid(public), f"{kind}: wrong key")
-    tbs = cbor2.dumps(["Signature1", protected, b"", payload])
+    tbs = deterministic(["Signature1", protected, b"", payload])
     need(verify(ED25519, public, None, tbs, sig), f"bad {kind} signature")
     return payload
 
@@ -797,7 +804,7 @@ def open_checkpoint_sig(protected, sig, root, log_keys):
     uint(h.get(CHECKPOINT_MS), "checkpoint time")
     key = next((k for k in log_keys if kid(k["ed"], k["slh"]) == h.get(4)), None)
     need(key is not None, "not signed by a listed log key")
-    need(verify(h.get(1), key["ed"], key["slh"], cbor2.dumps(["Signature1", protected, b"", root]), sig), "bad checkpoint signature")
+    need(verify(h.get(1), key["ed"], key["slh"], deterministic(["Signature1", protected, b"", root]), sig), "bad checkpoint signature")
     need(key["from"] <= h[CHECKPOINT_MS] and (key["until"] is None or h[CHECKPOINT_MS] <= key["until"]), "log key outside its window")
     return h[4], h[1], (h[TREE_SIZE], h[CHECKPOINT_MS], root)
 
@@ -807,7 +814,7 @@ def receipts_for(statement, entry, log_keys):
     protected, unprotected, payload, sig = untag(statement, 18)
     need(set(labels(unprotected, "statement header")) == {RECEIPTS, REGISTERED_MS}, "statement header incomplete")
     registered = uint(unprotected[REGISTERED_MS], "registration time")
-    signed = cbor2.dumps(cbor2.CBORTag(18, [protected, {}, payload, sig]))
+    signed = deterministic(cbor2.CBORTag(18, [protected, {}, payload, sig]))
     halves, seen = [], set()
     for receipt in array(unprotected[RECEIPTS], "receipts", 2, 2):
         rp, ru, rpayload, rsig = untag(receipt, 18)
@@ -815,7 +822,7 @@ def receipts_for(statement, entry, log_keys):
         need(set(labels(ru, "receipt header")) == {VDP}, "receipt header")
         need(set(labels(ru[VDP], "receipt proofs")) == {-1}, "receipt proofs")
         size, index, path = array(canonical(array(ru[VDP][-1], "inclusion proofs", 1, 1)[0]), "inclusion proof", 3, 3)
-        leaf = hashlib.sha256(b"\x00" + cbor2.dumps(entry(signed, registered))).digest()
+        leaf = hashlib.sha256(b"\x00" + deterministic(entry(signed, registered))).digest()
         root = inclusion_root(leaf, index, size, path)
         k, alg, cp = open_checkpoint_sig(rp, rsig, root, log_keys)
         need(cp[0] == size, "proof size differs from the checkpoint")
