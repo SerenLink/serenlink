@@ -4380,6 +4380,8 @@ The algorithms are RFC 9162 §2.1 (`SEC/D63_RFC-9162-Certificate-Transparency-2.
 
 > **Amended 2026-12-16 (#55, owner's decision of 2026-12-15, from the review of #13).** Two edge cases no real log reaches. `MAX_PROOF_HASHES` (64) bounds inclusion proofs, and its doc comment now says so; a consistency proof may hold one hash more, 65, as RFC 9162 2.1.4.2 allows (old size 2^63 + 1 to new size 2^64 − 1 needs 65), under a private `MAX_CONSISTENCY_HASHES`. With `old_size` 0, `verify_consistency` refuses an `old_root` other than `empty_root()`, equal sizes included (`0 → 0` needs both roots to be `empty_root()`); before, any old root passed with an empty proof. The interfaces are unchanged; the anchor's consistency path stays bounded at 64 hashes by the CDDL (`hashes` in `receipt.rs`). The code below does not include it; `merkle.rs` in the repository is the reference, and the tests are `a_consistency_proof_may_hold_one_hash_more_than_an_inclusion_proof` (a 65-hash proof for 2^63 + 1 → 2^64 − 1, its roots built from the tree's shape), `an_inclusion_proof_holds_at_most_64_hashes` and `the_empty_tree_has_one_root` in `v2_merkle.rs`. Task 15's verifier follows (its amendment of the same date).
 
+> **Amended 2026-12-22 (#144, G18).** `MAX_CONSISTENCY_HASHES` is `pub`: the anchor's consistency path is now bounded by it, 65 hashes (Task 12's amendment of the same date), no longer by 64 as the #55 amendment above says.
+
 - [ ] **Step 1: Write the failing test**
 
 Create `crates/sl-proto/tests/v2_merkle.rs`:
@@ -4748,6 +4750,8 @@ git commit -m "sl-proto: RFC 9162 Merkle tree with inclusion and consistency pro
 > **Amended 2026-12-22 (#146, G17 and G23).** Spec 3.5 states what `receipt.rs` already enforces: a receipt pair and an anchor's two checkpoints carry the Ed25519 half first and the SLH-DSA half second (the other order is `NonCanonical`), and an anchor holds two to four RFC 3161 tokens. Text only; no code changed.
 
 > **Amended 2026-12-22 (#144, G16, owner's decision of 2026-12-18).** Spec 3.5 and 7 now name the caps `receipt.rs` already enforces: `MAX_RECEIPT_BYTES` (16 KiB, for a signed checkpoint too), `MAX_STATEMENT_BYTES` (303,184 bytes) and `MAX_ANCHOR_BYTES` (64 KiB), over which the refusal is `TooLarge`. No code changed. The test is `receipts_statements_and_anchors_are_capped` in `v2_evidence.rs`.
+
+> **Amended 2026-12-22 (#144, G18).** An anchor's consistency path holds up to 65 hashes, as `verify_consistency` allows (Task 11's #55 amendment), not 64: `hashes` takes its bound, `MAX_PROOF_HASHES` for an inclusion path and `MAX_CONSISTENCY_HASHES` here; a 66th is `Malformed`. `MAX_ANCHOR_BYTES` still holds one: both checkpoints and 65 hashes leave room for four time-stamp tokens of 13 KiB. The code below does not include it; the test is `an_anchors_consistency_path_holds_up_to_65_hashes` in `v2_evidence.rs`.
 
 - [ ] **Step 1: Extend the test helpers**
 
@@ -5993,6 +5997,8 @@ Check from Python: `tools/verify_evidence.py sl-proto/vectors $(cat sl-proto/vec
 
 > **Amended 2026-12-22 (#139 and #146).** The CDDL comments state the trust-store refusals CDDL cannot express (a window ending before it starts, a log key without a window being unbounded, a shared half, thresholds outside 1 to the holders, count caps) and #114's rules for `any`. Comments only; the rules and the committed vectors are unchanged.
 
+> **Amended 2026-12-22 (#144, G18).** The `anchor` rule's consistency path is `[0*65 bstr .size 32]`, as Task 12's amendment of the same date. No committed vector changes.
+
 Create `crates/sl-proto/cddl/check.sh`:
 
 ```bash
@@ -6458,6 +6464,8 @@ It is written from the spec, not from the Rust: COSE Sig_structure (RFC 9052 §4
 > **Amended 2026-12-22 (#144, G3).** What cbor2 cannot read (text not UTF-8, `false` in two bytes, a bignum over an integer) is `Refused`: `canonical` and `deterministic`, the only callers of `cbor2.loads` and `cbor2.dumps`, turn cbor2's errors into it, where only `main` did before. `canonical` runs `nesting` itself, so the bound of 16 levels holds for a whole COSE object, each protected header and an inclusion proof too, as Task 2's `cbor::read` holds them, not only for payloads and the anchor. Nothing accepted before is refused: the deepest COSE object the format defines is 5 levels. The tests are `OnlyRefused` and `test_a_whole_cose_object_and_each_header_is_bounded` in `Nesting`; the Rust side's are those of Task 4's and Task 12's #71 amendments.
 
 > **Amended 2026-12-22 (#144, G16, owner's decision of 2026-12-18).** The verifier enforces Task 12's caps before it reads anything: `MAX_RECEIPT` (an anchor's checkpoints included), `MAX_STATEMENT` and `MAX_ANCHOR`; the docstring's known difference on them is gone. The anchor's checks moved from `main` to `open_anchor`. The tests are in `Caps`.
+
+> **Amended 2026-12-22 (#144, G18).** An anchor's consistency path holds up to `MAX_CONSISTENCY_PATH` (65) hashes, not 64 as the #55 amendment above says. The test is `test_an_anchors_consistency_path_holds_up_to_65_hashes` in `Merkle`, the same proof as Task 12's.
 
 - [ ] **Step 1: Write the verifier**
 

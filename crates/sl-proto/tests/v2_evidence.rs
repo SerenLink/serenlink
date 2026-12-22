@@ -10,7 +10,7 @@ use sl_proto::v2::coset::{
 use sl_proto::v2::device_cert::DeviceCert;
 use sl_proto::v2::frame;
 use sl_proto::v2::identity::IdentityCert;
-use sl_proto::v2::merkle::{MemTree, verify_consistency};
+use sl_proto::v2::merkle::{Hash, MemTree, node_hash, verify_consistency};
 use sl_proto::v2::receipt::{
     CHECKPOINT_MS_LABEL, Checkpoint, KeyProtection, LogEntry, MAX_ANCHOR_BYTES, MAX_RECEIPT_BYTES,
     MAX_STATEMENT_BYTES, TREE_SIZE_LABEL, anchor, attach, receipt, verify_evidence,
@@ -642,4 +642,71 @@ fn receipts_statements_and_anchors_are_capped() {
         let a = vec![0; MAX_ANCHOR_BYTES + over];
         assert_eq!(opened(&f, &c, Some(&a)), Some(refusal), "anchor");
     }
+}
+
+#[test]
+fn an_anchors_consistency_path_holds_up_to_65_hashes() {
+    // Evidence at size 2^63 + 1 and an anchor at 2^64 - 1, the sizes RFC 9162 2.1.4 needs 65
+    // hashes for (v2_merkle.rs, the longest proof). The first four leaves are real: genesis, the
+    // certificate, the frame and one more; every other hash stands for a subtree.
+    let w = world();
+    let f = signed_frame(&w, 100, 2);
+    let leaves = [
+        LogEntry::genesis(T0).leaf_hash(),
+        cert_entry(&w).leaf_hash(),
+        frame_entry(&w, &f, registered(0)).leaf_hash(),
+        [0xaa; 32],
+    ];
+    let pairs = [
+        node_hash(&leaves[0], &leaves[1]),
+        node_hash(&leaves[2], &leaves[3]),
+    ];
+    let siblings: Vec<Hash> = (2..63).map(|i| [i; 32]).collect();
+    let left = siblings
+        .iter()
+        .fold(node_hash(&pairs[0], &pairs[1]), |a, b| node_hash(&a, b));
+    // The proof, from the leaf at 2^63 up, then the first 2^63 leaves.
+    let mut proof: Vec<Hash> = (0..64).map(|i| [0x80 + i; 32]).collect();
+    proof.push(left);
+    let right = node_hash(
+        &proof[1..63].iter().fold(proof[0], |a, b| node_hash(&a, b)),
+        &proof[63],
+    );
+    let from = Checkpoint {
+        tree_size: (1 << 63) + 1,
+        checkpoint_ms: T0 + 60_000,
+        root: node_hash(&left, &proof[0]),
+    };
+    let daily = Checkpoint {
+        tree_size: u64::MAX,
+        checkpoint_ms: T0 + 86_400_000,
+        root: node_hash(&left, &right),
+    };
+    let statement = |object: &[u8], ms: u64, index: u64, start: [Hash; 2]| {
+        let mut path = start.to_vec();
+        path.extend(&siblings);
+        path.push(proof[0]);
+        let r: Vec<Vec<u8>> = BOTH
+            .iter()
+            .map(|a| receipt(&from.sign(&w.log, *a), index, &path).unwrap())
+            .collect();
+        attach(object, ms, &r).unwrap()
+    };
+    let c = statement(&w.device_cert, CERT_MS, 1, [leaves[0], pairs[1]]);
+    let f = statement(&f, registered(0), 2, [leaves[3], pairs[0]]);
+    let signed: Vec<Vec<u8>> = BOTH.iter().map(|a| daily.sign(&w.log, *a)).collect();
+    let opened =
+        |a: &[u8]| verify_evidence(&f, &c, &w.identity_cert, Some(a), &w.store).map(|e| e.anchor);
+    assert_eq!(proof.len(), 65);
+    // Within the 64 KiB cap with four time-stamp tokens of 13 KiB: one with its authority's
+    // certificates is a few KiB.
+    let a = anchor(&signed, &proof, &vec![vec![0x30; 13 * 1024]; 4]);
+    assert_eq!(opened(&a).unwrap().unwrap().checkpoint, daily);
+    // A 66th hash is over the parser's cap, not an inconsistent anchor.
+    let mut longer = proof.clone();
+    longer.push([0; 32]);
+    let a = anchor(&signed, &longer, &tokens());
+    assert_eq!(opened(&a), Err(Refusal::Malformed));
+    let a = anchor(&signed, &proof[..64], &tokens());
+    assert_eq!(opened(&a), Err(Refusal::BrokenChain));
 }
