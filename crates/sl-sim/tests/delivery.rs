@@ -1,0 +1,446 @@
+//! Named scenarios with simulated boats, run on the reference server and on the gateway.
+use std::collections::VecDeque;
+
+use prost::Message;
+use sl_proto::block::{Block, block_hash};
+use sl_proto::ids::Class;
+use sl_proto::value::Value;
+use sl_proto::wire::{Body, DeviceState, Envelope};
+use sl_sim::boat::{Boat, HOSTNAME};
+use sl_sim::refserver::Alert;
+use sl_sim::server::{Fault, NewServer, ProtocolServer};
+use sl_sim::world::World;
+
+const ROOMY: u64 = 64 << 20;
+
+/// The server holds exactly the blocks each boat made durable, once each, in order.
+fn assert_server_matches_boats<S: ProtocolServer>(w: &World<S>) {
+    for (i, boat) in w.boats.iter().enumerate() {
+        for class in Class::ALL {
+            assert_eq!(
+                w.server.stored_hashes(&boat.device_id, class),
+                boat.truth[class.index()],
+                "boat {i} {class:?}"
+            );
+        }
+    }
+}
+
+fn everything_recorded_arrives_once<S: NewServer>() {
+    let mut w = World::<S>::new(3, ROOMY);
+    for i in 0..3 {
+        w.connect(i);
+        w.boats[i].run(120);
+        w.pump(i);
+    }
+    w.settle();
+    assert!(w.boats.iter().all(|b| b.truth[0].len() >= 50));
+    assert_server_matches_boats(&w);
+    assert!(w.server.alerts().is_empty());
+}
+
+fn after_an_outage_the_track_uploads_before_everything_else<S: NewServer>() {
+    let mut w = World::<S>::new(1, ROOMY);
+    w.boats[0].run(600);
+    w.connect(0);
+    w.pump(0);
+
+    let classes: Vec<Class> = w
+        .server
+        .arrivals()
+        .iter()
+        .map(|(_, class)| *class)
+        .collect();
+    let last_p0 = classes.iter().rposition(|c| *c == Class::P0).unwrap();
+    let first_other = classes.iter().position(|c| *c != Class::P0).unwrap();
+    assert!(
+        last_p0 < first_other,
+        "a lower class arrived before the track finished"
+    );
+    w.settle();
+    assert_server_matches_boats(&w);
+}
+
+fn power_cuts_lose_only_what_was_not_yet_sealed<S: NewServer>() {
+    let mut w = World::<S>::new(1, ROOMY);
+    w.connect(0);
+    for round in 0..40u64 {
+        w.boats[0].run(7);
+        w.boats[0].cut_power_after(round * 13 % 200);
+        w.boats[0].run(3);
+        w.connect(0);
+        w.pump(0);
+    }
+    assert!(
+        w.boats[0].boot_id > 20,
+        "power cuts should have forced reboots"
+    );
+    w.settle();
+    assert_server_matches_boats(&w);
+}
+
+fn a_device_keeps_data_until_it_is_backed_up<S: NewServer>() {
+    let mut w = World::<S>::new(1, ROOMY);
+    w.boats[0].run(60);
+    w.boats[0].flush();
+    w.connect(0);
+    w.pump(0);
+    assert_eq!(
+        w.server.committed_next(&w.boats[0].device_id, Class::P0),
+        w.boats[0].log().next_seq(Class::P0)
+    );
+    assert_eq!(
+        w.boats[0].log().first_retained_seq(Class::P0).unwrap(),
+        0,
+        "committed is not enough to trim"
+    );
+
+    w.backup();
+    assert_eq!(w.boats[0].log().storage().used(), 0);
+}
+
+fn a_server_restore_loses_nothing<S: NewServer>() {
+    let mut w = World::<S>::new(2, ROOMY);
+    for i in 0..2 {
+        w.boats[i].run(60);
+        w.connect(i);
+        w.pump(i);
+    }
+    w.backup();
+    for i in 0..2 {
+        w.boats[i].run(60);
+        w.pump(i);
+    }
+    let before = w
+        .server
+        .stored_hashes(&w.boats[0].device_id, Class::P0)
+        .len();
+
+    w.restore();
+    assert!(
+        w.server
+            .stored_hashes(&w.boats[0].device_id, Class::P0)
+            .len()
+            < before
+    );
+
+    for i in 0..2 {
+        w.boats[i].run(30);
+    }
+    w.settle();
+    assert_server_matches_boats(&w);
+}
+
+fn on_hold_only_the_first_class_is_accepted_and_the_rest_waits_on_the_boat<S: NewServer>() {
+    let mut w = World::<S>::new(1, ROOMY);
+    let id = w.boats[0].device_id;
+    w.server.set_state(&id, DeviceState::Hold);
+    w.boats[0].run(90);
+    w.settle();
+
+    assert_eq!(w.server.stored_hashes(&id, Class::P0), w.boats[0].truth[0]);
+    assert!(w.server.stored_hashes(&id, Class::P1).is_empty());
+    assert!(w.boats[0].log().read_all(Class::P1).unwrap().len() > 10);
+
+    w.server.set_state(&id, DeviceState::Active);
+    w.settle();
+    assert_server_matches_boats(&w);
+}
+
+fn a_block_the_server_cannot_decode_does_not_wedge_the_cursor<S: NewServer>() {
+    let mut w = World::<S>::new(1, ROOMY);
+    let id = w.boats[0].device_id;
+    w.boats[0].run(20);
+    w.boats[0].flush();
+    // Sealed with its true hash, as a device does: these are the bytes it means to send.
+    w.boats[0]
+        .log_mut()
+        .append(Class::P1, 0, block_hash(b"not a block"), 1, b"not a block")
+        .unwrap();
+    w.boats[0].run(20);
+    w.settle();
+
+    assert_eq!(w.server.quarantined(&id, Class::P1), 1);
+    assert!(
+        w.server
+            .alerts()
+            .iter()
+            .any(|a| matches!(a, Alert::Quarantined(..)))
+    );
+    assert_server_matches_boats(&w);
+    assert_eq!(w.boats[0].log().storage().used(), 0);
+}
+
+fn a_block_that_does_not_match_its_hash_is_never_acknowledged<S: NewServer>() {
+    // A frame whose bytes are not the ones its hash was taken over. To the server this is
+    // damage on the way, and the device is taken to hold a good copy, so the batch is
+    // neither kept nor acknowledged and the device keeps it, however often it is sent. The
+    // price is that a device which really did seal a wrong hash stops at that frame, in
+    // that class and the ones below it.
+    let mut w = World::<S>::new(1, ROOMY);
+    let id = w.boats[0].device_id;
+    w.boats[0].run(20);
+    w.boats[0].flush();
+    let good = w.boats[0].log().read_all(Class::P1).unwrap().len();
+    w.boats[0]
+        .log_mut()
+        .append(Class::P1, 0, [9; 16], 1, b"not a block")
+        .unwrap();
+    w.boats[0].run(20);
+    w.settle();
+
+    assert_eq!(w.server.quarantined(&id, Class::P1), 0);
+    assert!(
+        w.server
+            .alerts()
+            .iter()
+            .all(|a| matches!(a, Alert::Damaged(..)))
+    );
+    assert!(!w.server.alerts().is_empty());
+    assert_eq!(
+        w.server.stored(&id, Class::P1).len(),
+        good,
+        "P1 stops at the frame"
+    );
+    assert_eq!(w.server.stored_hashes(&id, Class::P0), w.boats[0].truth[0]);
+    let held = w.boats[0].log().read_all(Class::P1).unwrap();
+    assert_eq!(
+        held[0].header.hash, [9; 16],
+        "and the device still holds it"
+    );
+    assert!(held.len() > 1);
+}
+
+fn a_cloned_device_raises_an_alert_and_neither_copy_loses_data<S: NewServer>() {
+    let mut w = World::<S>::new(1, ROOMY);
+    let id = w.boats[0].device_id;
+    w.boats[0].run(60);
+    w.connect(0);
+    w.pump(0);
+
+    let twin = w.boats[0].clone_device();
+    let twin = w.add_unregistered(twin);
+    w.boats[0].run(60);
+    w.boats[twin].run(60);
+    w.settle();
+
+    assert!(
+        w.server
+            .alerts()
+            .iter()
+            .any(|a| matches!(a, Alert::CursorBelowMark(_) | Alert::StaleEpoch(_)))
+    );
+    for class in Class::ALL {
+        let stored = w.server.stored_hashes(&id, class);
+        for boat in [&w.boats[0], &w.boats[twin]] {
+            for hash in &boat.truth[class.index()] {
+                assert_eq!(
+                    stored.iter().filter(|h| *h == hash).count(),
+                    1,
+                    "{class:?} block missing or doubled"
+                );
+            }
+        }
+    }
+}
+
+fn a_full_buffer_gives_up_raw_capture_first_and_says_so<S: NewServer>() {
+    let mut w = World::<S>::new(1, 40_000);
+    let id = w.boats[0].device_id;
+    w.boats[0].run(3_000);
+    assert!(
+        w.boats[0].log().first_retained_seq(Class::P2).unwrap() > 0,
+        "raw capture should be evicted first"
+    );
+    w.settle();
+
+    let lost: u64 = w
+        .server
+        .stored(&id, Class::P0)
+        .iter()
+        .flat_map(|stored| stored.block.gaps.iter())
+        .filter(|gap| gap.lost_class == Class::P2 as u8)
+        .map(|gap| gap.lost_records)
+        .sum();
+    assert!(lost > 0, "evictions must be reported as gaps");
+}
+
+/// Append one valid one-record block whose content depends on `tag`; returns its hash.
+fn append_distinct(boat: &mut Boat, tag: i64) -> [u8; 16] {
+    let mut block = Block::new(99, 1);
+    block.push_sample(77, 1, Value::I64(tag));
+    let mut encoded = Vec::new();
+    block.encode(&mut encoded);
+    let hash = block_hash(&encoded);
+    boat.log_mut()
+        .append(Class::P1, 0, hash, 1, &encoded)
+        .unwrap();
+    hash
+}
+
+fn clones_whose_counters_match_but_whose_content_differs_both_arrive<S: NewServer>() {
+    let mut w = World::<S>::new(1, ROOMY);
+    let id = w.boats[0].device_id;
+    w.boats[0].run(20);
+    w.boats[0].flush();
+    w.connect(0);
+    w.pump(0);
+    // The Welcome left a Server anchor in the open P0 block: seal and upload it too, so the
+    // clone starts from a log the server holds all of, as the scenario intends.
+    w.boats[0].flush();
+    w.pump(0);
+
+    // Two devices, one identity, the same sequence numbers, different data. Counters alone
+    // cannot tell them apart; only the chain can.
+    let twin = w.boats[0].clone_device();
+    let twin = w.add_unregistered(twin);
+    let original = append_distinct(&mut w.boats[0], 1);
+    let copy = append_distinct(&mut w.boats[twin], 2);
+    for class in [Class::P0, Class::P1] {
+        assert_eq!(
+            w.boats[0].log().next_seq(class),
+            w.boats[twin].log().next_seq(class),
+            "{class:?}"
+        );
+    }
+    w.settle();
+
+    let stored = w.server.stored_hashes(&id, Class::P1);
+    assert!(
+        stored.contains(&original),
+        "the original's block is missing"
+    );
+    assert!(stored.contains(&copy), "the clone's block is missing");
+    assert!(
+        w.server
+            .alerts()
+            .iter()
+            .any(|a| matches!(a, Alert::Diverged(_)))
+    );
+}
+
+fn a_hold_applied_while_connected_loses_nothing<S: NewServer>() {
+    // The boat still has credit for every class when the hold lands. What it sends under
+    // that credit must not vanish: it comes back once the hold is lifted.
+    let mut w = World::<S>::new(1, ROOMY);
+    let id = w.boats[0].device_id;
+    w.connect(0);
+    w.boats[0].run(10);
+    w.pump(0);
+
+    w.server.set_state(&id, DeviceState::Hold);
+    w.boats[0].run(10);
+    w.pump(0);
+
+    w.server.set_state(&id, DeviceState::Active);
+    w.boats[0].run(10);
+    w.pump(0);
+    w.backup();
+    w.settle();
+    assert_server_matches_boats(&w);
+}
+
+fn a_rotted_newest_frame_after_upload_costs_nothing<S: NewServer>() {
+    let mut w = World::<S>::new(1, ROOMY);
+    let id = w.boats[0].device_id;
+    w.connect(0);
+    w.boats[0].run(20);
+    w.pump(0);
+
+    // The newest frame is on the server, then rots on the boat. The reboot keeps the rotted
+    // frame and declares it lost, so its sequence numbers are never handed out again. The
+    // server holds the data and a gap over it (over-reporting), sees nothing go backwards,
+    // and raises no alert: everything arrives once.
+    let last = w.boats[0].log().read_all(Class::P0).unwrap().pop().unwrap();
+    assert_eq!(w.server.committed_next(&id, Class::P0), last.end_seq());
+    w.boats[0]
+        .log_mut()
+        .storage_mut()
+        .corrupt(Class::P0, last.next_offset - 1);
+    w.boats[0].reboot();
+    w.connect(0);
+    w.boats[0].run(5);
+    w.pump(0);
+    w.settle();
+
+    assert!(w.server.alerts().is_empty(), "{:?}", w.server.alerts());
+    assert_server_matches_boats(&w);
+}
+
+/// Credits still on the wire while the boat's allowance is nearly spent. Only the
+/// gateway-based servers keep a credit balance, so only they can close a session for
+/// overspending it: the boat and the server must charge each frame alike, or the server runs
+/// dry first and closes a session that kept to its credit. Where commits can be held they
+/// also land in bursts. `RefServer` keeps no balance and declines the injects; the only
+/// queued Credits there come from the boat reading one message per turn, and the test checks
+/// the boat side: the upload completes, and what is stored matches what was recorded, once
+/// and in order.
+fn a_boat_within_its_credit_is_never_closed_while_credit_is_on_the_wire<S: NewServer>() {
+    fn wire(m: Envelope) -> Envelope {
+        Envelope::decode(m.encode_to_vec().as_slice()).expect("decodes")
+    }
+    let mut gw = S::with_grant(HOSTNAME, [1_024; 3]);
+    let mut boat = Boat::new(4, 16 << 20);
+    gw.register(boat.device_id, boat.public_key(), DeviceState::Active);
+    boat.run(600);
+    boat.flush();
+    let sid = gw.connect(sl_sim::TEST_BINDING);
+    let mut out: Vec<Envelope> = boat.connect(sl_sim::TEST_BINDING).into_iter().collect();
+    // What the server sent and the boat has not read yet: a socket buffer.
+    let mut wire_down: VecDeque<Envelope> = VecDeque::new();
+    let mut turn = 0u64;
+    loop {
+        turn += 1;
+        // The upload takes under a thousand turns; one that goes on and on is a livelock.
+        assert!(turn < 20_000, "the upload never finished");
+        out.extend(boat.poll());
+        for msg in out.drain(..) {
+            if matches!(msg.body, Some(Body::Batch(_))) {
+                // Commits land in bursts, as from a database under load. Declined (false) by
+                // a server that commits at once.
+                gw.inject(Fault::CommitDelay { ops: u32::MAX });
+            }
+            let reply = gw.on_message(sid, wire(msg));
+            assert!(
+                !reply.close,
+                "the server closed a session that kept to its credit"
+            );
+            wire_down.extend(reply.out);
+        }
+        if turn.is_multiple_of(256) || wire_down.is_empty() {
+            gw.inject(Fault::CommitRelease);
+            for d in gw.take_deferred() {
+                assert!(!d.close);
+                wire_down.extend(d.out);
+            }
+        }
+        let Some(m) = wire_down.pop_front() else {
+            break;
+        };
+        out.extend(boat.receive(wire(m)));
+    }
+    for class in Class::ALL {
+        assert_eq!(
+            gw.stored_hashes(&boat.device_id, class),
+            boat.truth[class.index()],
+            "{class:?}"
+        );
+    }
+}
+
+sl_sim::every_server! {
+    everything_recorded_arrives_once,
+    after_an_outage_the_track_uploads_before_everything_else,
+    power_cuts_lose_only_what_was_not_yet_sealed,
+    a_device_keeps_data_until_it_is_backed_up,
+    a_server_restore_loses_nothing,
+    on_hold_only_the_first_class_is_accepted_and_the_rest_waits_on_the_boat,
+    a_block_the_server_cannot_decode_does_not_wedge_the_cursor,
+    a_block_that_does_not_match_its_hash_is_never_acknowledged,
+    a_cloned_device_raises_an_alert_and_neither_copy_loses_data,
+    a_full_buffer_gives_up_raw_capture_first_and_says_so,
+    clones_whose_counters_match_but_whose_content_differs_both_arrive,
+    a_hold_applied_while_connected_loses_nothing,
+    a_rotted_newest_frame_after_upload_costs_nothing,
+    a_boat_within_its_credit_is_never_closed_while_credit_is_on_the_wire,
+}
