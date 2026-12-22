@@ -9,11 +9,13 @@ identity-cert.cose, device-cert.evidence.cose, evidence.cose and, if anchored, a
 PIN is the SHA-256 (hex) of trust-store.cose, obtained from SerenLink out of band: never
 from the evidence itself.
 
+Once every check has passed, it prints what spec 3.5 has a verifier report, one fact a line, and
+`OK` last. Text the device chose is quoted, on one line, with whatever is not printable escaped. If
+a check fails it prints one line, `REFUSED: ` and the reason, and exits 1.
+
 Written from the spec, not the Rust. Known differences:
 - Ed25519 here is `cryptography`'s verify, which is not the strict verification the Rust side
   uses, so it can accept a few signatures Rust refuses.
-- Blocks are decoded and held to the header (spec 3.1, 3.3), but the data facts of "What a
-  verifier reports" are not reported yet.
 - RFC 3161 tokens are listed, not verified.
 - The trust store chain is the one DIR holds: a successor left out is not noticed, so the
   version used is printed, to be checked against SerenLink's published stores.
@@ -22,6 +24,8 @@ import hashlib
 import math
 import struct
 import sys
+from bisect import bisect_right
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import cbor2
@@ -583,7 +587,10 @@ def sha(prefix, *parts):
 BLOCK_VERSION, MAX_FRAME_RECORDS = 2, 65_536
 MAX_BLOB, MAX_ENTRY_TEXT, MAX_ATTACHMENTS, MAX_SCALE, MAX_SCALED = 16 * 1024, 1024, 8, 18, 9.0e15
 F32, F64, I64, BOOL, ENUM, POSITION, BLOB = range(1, 8)
-VALUE_TYPES, SIGNAL_KINDS, ANCHOR_SOURCES, GAP_REASONS, ENTRY_KINDS = range(1, 8), range(6), range(1, 7), range(1, 9), range(1, 7)
+VALUE_TYPES, SIGNAL_KINDS, ANCHOR_SOURCES = range(1, 8), range(6), range(1, 7)
+GAP_REASONS = {1: "power off", 2: "buffer evicted", 3: "source silent", 4: "over-quota drop", 5: "update reboot",
+               6: "corrupt", 7: "quarantined", 8: "hardware swap"}
+ENTRY_KINDS = {1: "note", 2: "service", 3: "crew", 4: "laid-up start", 5: "laid-up end", 6: "incident"}
 CLASSES = range(3)
 NO_SCALE = 0x80
 I32 = 1 << 31
@@ -849,6 +856,108 @@ def check_blocks(frame):
     return decoded
 
 
+def summarise(blocks):
+    """Spec 3.5, "The data's UTC range and the lag": what the frame's decoded blocks say. Returns
+    the number of samples, how many have no UTC time ("unanchored"), the lowest and highest UTC
+    time of the others ("utc", or None), and the gaps and logbook entries, each with its block's
+    boot."""
+    anchors = {}  # by boot: (monotonic ms, UTC ms) of its valid anchors in all the frame's blocks
+    for b in blocks:
+        anchors.setdefault(b["boot"], []).extend((mono, utc) for mono, utc, _, _, valid, _ in b["anchors"] if valid)
+    for known in anchors.values():
+        known.sort(key=lambda a: a[0])  # stable: anchors tied on the monotonic time stay in the frame's order
+
+    def to_utc(boot, mono):
+        known = anchors[boot]
+        if not known:
+            return None
+        # The last at or before the sample, else the first of all, which is then after it.
+        at, utc = known[max(bisect_right(known, mono, key=lambda a: a[0]) - 1, 0)]
+        t = utc + mono - at
+        return t if 0 <= t < U64 else None
+
+    times = [to_utc(b["boot"], mono) for b in blocks for *_, samples in b["columns"] for mono, _ in samples]
+    dated = [t for t in times if t is not None]
+    return {
+        "samples": len(times),
+        "unanchored": len(times) - len(dated),
+        "utc": (min(dated), max(dated)) if dated else None,
+        "gaps": [(b["boot"], gap) for b in blocks for gap in b["gaps"]],
+        "entries": [(b["boot"], entry) for b in blocks for entry in b["entries"]],
+    }
+
+
+def lag_ms(registered, summary):
+    """Spec 3.5: the registration time less the last sample's, negative if that is the later. None
+    without a UTC range, or if it does not fit a signed 64-bit integer."""
+    if summary["utc"] is None:
+        return None
+    lag = registered - summary["utc"][1]
+    return lag if -(1 << 63) <= lag < 1 << 63 else None
+
+
+# Characters that show as nothing though Python counts them as printable: the rest of Unicode's
+# Default_Ignorable_Code_Point.
+INVISIBLE = {0x034F, 0x115F, 0x1160, 0x17B4, 0x17B5, 0x3164, 0xFFA0, *range(0x180B, 0x1810), *range(0xFE00, 0xFE10), *range(0xE0100, 0xE01F0)}
+
+
+def printable(text):
+    """`text` with an escape (`\\n`, `\\x1b`, `\\u202e`) for each character that is not printable:
+    line ends, controls and so ANSI escapes, bidirectional and other format characters."""
+    return "".join(c if c.isprintable() and ord(c) not in INVISIBLE else c.encode("unicode_escape").decode() for c in text)
+
+
+def quoted(text):
+    """Text the device chose, as the report shows it: it cannot end its line or its quotes, nor be
+    taken for an escape."""
+    return '"' + printable(text.replace("\\", "\\\\").replace('"', '\\"')) + '"'
+
+
+def utc(ms):
+    """A UTC time in ms and, up to the year 9999, where Python's datetime ends, readably."""
+    try:
+        t = datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(milliseconds=ms)
+    except OverflowError:
+        return f"{ms} ms (after the year 9999)"
+    return f"{ms} ms ({t.strftime('%Y-%m-%dT%H:%M:%S')}.{ms % 1000:03}Z)"
+
+
+def data_lines(blocks, registered):
+    """The report's lines on the data: its UTC range, the lag, the gaps and the logbook entries."""
+    s = summarise(blocks)
+    lag = lag_ms(registered, s)
+    if s["utc"]:
+        first, last = s["utc"]
+        data = f"{utc(first)} to {utc(last)}, by the device's time anchors"
+    elif s["samples"]:
+        data = "no UTC range: no sample has a UTC time from a valid time anchor"
+    else:
+        data = "no UTC range: the frame holds no samples"
+    if s["utc"] is None:
+        delay = "none: no sample has a UTC time"
+    elif lag is None:
+        delay = "none: the difference does not fit a signed 64-bit integer"
+    elif lag < 0:
+        delay = f"{lag} ms: the last sample is dated after the registration, so a clock or an anchor is wrong"
+    else:
+        delay = f"{lag} ms from the last sample to the registration"
+    lines = [
+        f"data         {data}",
+        f"unanchored   {s['unanchored']} of {s['samples']} samples have no UTC time",
+        f"lag          {delay}",
+        f"gaps         {len(s['gaps'])}",
+    ]
+    for boot, (reason, lost_class, from_boot, start, end, first_lost, lost) in s["gaps"]:
+        lines.append(f"gap          {GAP_REASONS[reason]}: from boot {from_boot} at {start} ms to boot {boot} at {end} ms; "
+                     f"lost {lost} record(s) of class {lost_class} from sequence {first_lost}")
+    lines.append(f"entries      {len(s['entries'])}")
+    for boot, (mono, given, kind, text, attachments) in s["entries"]:
+        lines.append(f"entry        {ENTRY_KINDS[kind]}: boot {boot} at {mono} ms; time given {utc(given)}; "
+                     f"{len(attachments)} attachment(s); text {quoted(text)}")
+        lines += [f"attachment   SHA-256 {a.hex()}" for a in attachments]
+    return lines
+
+
 def open_checkpoint_sig(protected, sig, root, log_keys):
     bstr(root, "checkpoint root", 32)
     h = header(protected, "receipt", (TREE_SIZE, CHECKPOINT_MS), (VDS,))
@@ -984,28 +1093,37 @@ def main(d, pin):
     signed_frame, registered, cp, index = receipts_for(read("evidence.cose"), frame_entry, log_keys)
     frame = frame_payload(signed_frame)
     need(frame[1] == device[2], "frame from another device")
-    check_blocks(frame)
+    blocks = check_blocks(frame)
     need(cert_cp == cp and cert_ms <= registered and cert_index < index, "device certificate not logged before the frame")
     need(device_ok(store, device[4], registered), "device certificate revoked")
 
-    anchored = "none: times are SerenLink's claim"
+    anchored = ["anchor       none: the times are SerenLink's claim"]
     if (d / "anchor.cbor").exists():
-        (size, ms, _), tokens = open_anchor(read("anchor.cbor"), cp, log_keys)
-        anchored = f"checkpoint {size} at {ms} ms; {len(tokens)} RFC 3161 token(s), not verified here"
+        (size, ms, root), tokens = open_anchor(read("anchor.cbor"), cp, log_keys)
+        anchored = [f"anchor       checkpoint {size} at {utc(ms)}, root {root.hex()}; {len(tokens)} RFC 3161 token(s), "
+                    "not verified here: the times are still SerenLink's claim"]
+        anchored += [f"token        {len(t)} bytes, SHA-256 {hashlib.sha256(t).hexdigest()}" for t in tokens]
 
-    print(f"trust store  version {store[1]}")
-    print(f"device       {device[2].hex()}  hardware {device[3]}  serial {device[4]}  key: software-held (no attestation)")
-    print(f"frame        class {frame[3]}  sequence {frame[4]}..{frame[5]}")
-    print(f"registered   {registered} ms  (leaf {index} of {cp[0]}, checkpoint {cp[1]} ms); certificate {cert_ms} ms")
-    print(f"anchor       {anchored}")
-    print("OK")
+    print("\n".join([
+        f"trust store  version {store[1]}",
+        f"device       {device[2].hex()}  serial {device[4]}",
+        f"hardware     claimed by the device, not proven: {quoted(device[3])}",
+        "key          software-held (no attestation)",
+        f"frame        class {frame[3]}  sequence {frame[4]}..{frame[5]}",
+        f"registered   {utc(registered)}, leaf {index} of {cp[0]}; checkpoint {utc(cp[1])}; device certificate {utc(cert_ms)}",
+        *anchored,
+        *data_lines(blocks, registered),
+        "limits       receipts prevent fabrication after the fact; nothing prevents a live false feed into a software-key device",
+        "OK",
+    ]))
 
 
 if __name__ == "__main__":
     if len(sys.argv) != 3:
         sys.exit(__doc__)
+    sys.stdout.reconfigure(errors="backslashreplace")  # a terminal that lacks a character shows its escape
     try:
         main(Path(sys.argv[1]), sys.argv[2])
     except Exception as e:  # anything the evidence makes us trip on is a refusal, never a traceback
-        print(f"REFUSED: {type(e).__name__}: {e}")
+        print(f"REFUSED: {type(e).__name__}: {printable(str(e))}")  # a reason may quote the evidence
         sys.exit(1)

@@ -8,12 +8,14 @@ import contextlib
 import hashlib
 import importlib.util
 import io
+import os
 import random
 import shutil
 import struct
 import subprocess
 import sys
 import tempfile
+import unicodedata
 import unittest
 from unittest import mock
 from pathlib import Path
@@ -30,10 +32,10 @@ ve = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ve)
 
 
-def run(d, pin=PIN):
+def run(d, pin=PIN, options=(), **kw):
     out = subprocess.run(
-        [sys.executable, "-I", str(TOOLS / "verify_evidence.py"), str(d), pin],
-        capture_output=True, text=True, check=False,
+        [sys.executable, "-I", *options, str(TOOLS / "verify_evidence.py"), str(d), pin],
+        capture_output=True, text=True, check=False, **kw,
     )
     return out.returncode, out.stdout, out.stderr
 
@@ -86,6 +88,48 @@ class Vectors(unittest.TestCase):
         code, out, err = run(self.d)
         self.assertEqual(code, 0, out + err)
         self.assertTrue(out.endswith("OK\n"))
+        # Worked out from the vectors' README and tests/common/mod.rs: the frame is three blocks of
+        # boot 1, of three samples each and nothing else, so it has no anchor, gap or entry.
+        lines = out.splitlines()
+        for line in (
+            "device       07070707070707070707070707070707  serial 3",
+            'hardware     claimed by the device, not proven: "signalk-wasm"',
+            "key          software-held (no attestation)",
+            "data         no UTC range: no sample has a UTC time from a valid time anchor",
+            "unanchored   9 of 9 samples have no UTC time",
+            "registered   1796000001000 ms (2026-11-30T00:53:21.000Z), leaf 2 of 3; "
+            "checkpoint 1796000060000 ms (2026-11-30T00:54:20.000Z); "
+            "device certificate 1796000000500 ms (2026-11-30T00:53:20.500Z)",
+            "lag          none: no sample has a UTC time",
+            "gaps         0",
+            "entries      0",
+            "limits       receipts prevent fabrication after the fact; nothing prevents a live false feed into a software-key device",
+        ):
+            self.assertIn(line, lines)
+        # A day after T0, with two tokens, which are not checked: so they prove no time.
+        anchored = next(line for line in lines if line.startswith("anchor "))
+        self.assertIn("checkpoint 4 at 1796086400000 ms (2026-12-01T00:53:20.000Z)", anchored)
+        self.assertIn("2 RFC 3161 token(s), not verified here: the times are still SerenLink's claim", anchored)
+        self.assertEqual(sum(line.startswith("token ") for line in lines), 2)
+
+    def test_without_an_anchor(self):
+        (self.d / "anchor.cbor").unlink()
+        code, out, err = run(self.d)
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("anchor       none: the times are SerenLink's claim", out.splitlines())
+
+    def test_a_refusal_cannot_forge_a_line(self):
+        # A signer's algorithm may be any CBOR, so text; the refusal names it. Nothing is signed.
+        for text, shown in (("x\nOK", "x\\nOK"), ("\x1b[2J\u202eKO", "\\x1b[2J\\u202eKO"), ("\xe9", "\\xe9")):
+            with self.subTest(text=text):
+                tagged = cbor2.loads((VECTORS / "identity-cert.cose").read_bytes())
+                body, unprotected, payload, signers = tagged.value
+                signers = [[cbor2.dumps({1: text, 4: bytes(16)}), {}, b"s"], *signers[1:]]
+                (self.d / "identity-cert.cose").write_bytes(cbor2.dumps(cbor2.CBORTag(98, [body, unprotected, payload, signers])))
+                # An ASCII terminal, where printing the last text would raise.
+                code, out, err = run(self.d, options=("-X", "utf8=0"), env={**os.environ, "LC_ALL": "C"})
+                self.assertEqual((code, err), (1, ""), out)
+                self.assertEqual(out, f"REFUSED: Refused: unknown algorithm {shown}\n")
 
     def test_changed_byte(self):
         p = self.d / "evidence.cose"
@@ -368,8 +412,8 @@ def define(value_type=ve.F64, scale=0x80, kind=0, path=b"p", local_id=1):
     return uv(local_id) + uv(2) + uv(len(path)) + path + uv(3) + bytes([value_type]) + uv(1) + b"m" + bytes([kind, scale & 0xFF]) + uv(60_000)
 
 
-def anchor(source=1, flags=1):
-    return uv(10) + uv(20) + bytes([source, 3, flags])
+def anchor(source=1, flags=1, mono=10, utc=20):
+    return uv(mono) + uv(utc) + bytes([source, 3, flags])
 
 
 def gap(reason=1, lost_class=0, boot=2, start=10, end=20):
@@ -885,6 +929,239 @@ class Blocks(unittest.TestCase):
         for allowance in (0, 3, 12):
             with self.subTest(allowance=allowance):
                 raises(self, "more records", ve.decode_block, b, allowance)
+
+
+def timed(*times, boot=1, anchors=(), **kw):
+    """A block of one sample at each monotonic time, in one column, and `anchors`, each given as
+    (monotonic ms, UTC ms) or (monotonic ms, UTC ms, flags); the flags are 1, valid, by default."""
+    anchors = [anchor(mono=mono, utc=utc, flags=flags[0] if flags else 1) for mono, utc, *flags in anchors]
+    columns = [column(1, ve.I64, series([0] * len(times)), len(times), times=[ve.wrap64(t) for t in times])] if times else []
+    return block(*columns, boot=boot, base=0, anchors=anchors, **kw)
+
+
+def decoded(*blocks):
+    return [ve.decode_block(b, ve.MAX_FRAME_RECORDS) for b in blocks]
+
+
+class Summary(unittest.TestCase):
+    """Spec 3.5: the data's UTC range, the samples without a UTC time and the lag. The expected
+    values are worked out by hand from the spec's rule."""
+
+    TOP = (1 << 64) - 1
+
+    def dates(self, utc, unanchored, *blocks):
+        s = ve.summarise(decoded(*blocks))
+        self.assertEqual((s["utc"], s["unanchored"]), (utc, unanchored))
+        return s
+
+    def one(self, utc, mono, anchors, **kw):
+        """One sample at `mono` has the UTC time `utc`, or none."""
+        self.dates(utc if utc is None else (utc, utc), int(utc is None), timed(mono, anchors=anchors, **kw))
+
+    # The device's clock gains 500 ms on UTC between these two, so which one is used shows.
+    TWO = ((1_000, 50_000), (2_000, 50_500))
+
+    def test_before_the_first_anchor(self):
+        self.one(49_400, 400, self.TWO)
+
+    def test_between_two_anchors(self):
+        # The earlier one, however near the later: no rate, nothing fitted.
+        self.one(50_999, 1_999, self.TWO)
+
+    def test_after_the_last_anchor(self):
+        self.one(51_500, 3_000, self.TWO)
+
+    def test_exactly_on_an_anchor(self):
+        self.one(50_000, 1_000, self.TWO)
+        self.one(50_500, 2_000, self.TWO)
+
+    def test_anchors_in_no_order(self):
+        for mono, utc in ((400, 49_400), (1_999, 50_999), (2_000, 50_500)):
+            self.one(utc, mono, self.TWO[::-1])
+
+    def test_tied_anchors(self):
+        # At or before the sample, the last in the frame; after it, the first.
+        tied = ((1_000, 50_000), (1_000, 70_000), (1_000, 60_000))
+        self.one(60_000, 1_000, tied)
+        self.one(60_500, 1_500, tied)
+        self.one(49_400, 400, tied)
+        # The frame's order is its blocks' order, then the order in each.
+        first, second = timed(1_500, anchors=[(1_000, 50_000)]), timed(400, anchors=[(1_000, 70_000)])
+        self.dates((49_400, 70_500), 0, first, second)
+        self.dates((50_500, 69_400), 0, second, first)
+
+    def test_an_invalid_anchor(self):
+        self.one(50_900, 1_900, [(1_000, 50_000), (1_800, 90_000, 0)])
+        self.one(None, 1_900, [(1_800, 90_000, 0)])
+        self.one(49_900, 900, [(950, 90_000, 0), (1_000, 50_000)])
+        # Flags 3: valid, with a leap second to be inserted, which does not shift the time.
+        self.one(50_900, 1_900, [(1_000, 50_000, 3)])
+
+    def test_an_anchor_in_another_block_of_the_boot(self):
+        anchors = timed(anchors=[(1_000, 50_000)])
+        self.dates((50_500, 50_500), 0, timed(1_500), anchors)
+        self.dates((50_500, 50_500), 0, anchors, timed(1_500))
+        # The later of two blocks' anchors, though its block comes first.
+        self.dates((60_100, 60_100), 0, timed(anchors=[(1_400, 60_000)]), timed(1_500), anchors)
+
+    def test_a_boot_with_no_anchor(self):
+        # Boot 2's clock says nothing of boot 1's: 3 of the 4 samples have no UTC time.
+        s = self.dates((50_500, 50_500), 3, timed(1_500, anchors=[(1_000, 50_000)]), timed(1_000, 1_500, 1_600, boot=2))
+        self.assertEqual(s["samples"], 4)
+        self.dates(None, 1, timed(anchors=[(1_000, 50_000)], boot=1), timed(1_500, boot=2))
+        self.dates(None, 1, timed(anchors=[(1_000, 50_000)], boot=3), timed(1_500, boot=2))
+
+    def test_a_result_outside_u64(self):
+        self.one(0, 0, [(1_000, 1_000)])
+        self.one(None, 0, [(1_000, 999)])
+        self.one(self.TOP, 1_100, [(1_000, self.TOP - 100)])
+        self.one(None, 1_101, [(1_000, self.TOP - 100)])
+        # The next anchor would date it, but is not the one the rule names.
+        self.one(None, 1_101, [(1_000, self.TOP - 100), (1_102, 50_000)])
+        self.dates((self.TOP, self.TOP), 1, timed(1_100, 1_101, anchors=[(1_000, self.TOP - 100)]))
+        # Monotonic times are any u64 too.
+        self.one(self.TOP, self.TOP, [(0, 0)])
+        self.one(None, self.TOP, [(0, 1)])
+        self.one(None, 0, [(self.TOP, 0)])
+
+    def test_no_samples(self):
+        s = self.dates(None, 0, timed(anchors=[(1_000, 50_000)], entries=[entry()]))
+        self.assertEqual(s["samples"], 0)
+
+    def test_the_range_is_of_every_column_and_not_in_time_order(self):
+        # An anchor that moves the clock back: the later sample is the earlier in UTC.
+        self.dates((10_000, 50_900), 0, timed(1_900, 2_000, anchors=[(1_000, 50_000), (2_000, 10_000)]))
+        two = block(column(1, ve.I64, series([0]), 1, times=[5]), column(2, ve.I64, series([0]), 1, times=[1]),
+                    base=1_000, anchors=[anchor(mono=1_000, utc=50_000)])
+        self.dates((50_001, 50_005), 0, two)
+
+    def test_lag(self):
+        def lag(registered, *anchors):
+            return ve.lag_ms(registered, ve.summarise(decoded(timed(1_000, 1_500, anchors=anchors))))
+        self.assertEqual(lag(60_000, (1_000, 50_000)), 9_500)  # from the last sample, not the first
+        self.assertEqual(lag(50_500, (1_000, 50_000)), 0)
+        self.assertEqual(lag(50_000, (1_000, 50_000)), -500)
+        self.assertIsNone(lag(50_000))
+        # At the edges of a signed 64-bit integer.
+        self.assertEqual(lag((1 << 63) + 499, (1_000, 0)), (1 << 63) - 1)
+        self.assertIsNone(lag((1 << 63) + 500, (1_000, 0)))
+        self.assertEqual(lag(0, (1_000, (1 << 63) - 500)), -(1 << 63))
+        self.assertIsNone(lag(0, (1_000, (1 << 63) - 499)))
+
+    def test_the_block_vector(self):
+        # Its anchor puts 1,000,100 ms at 1796000000000; five samples in each of seven columns, from
+        # 1,000,000 ms to 1,008,000 ms.
+        b = ve.decode_block((VECTORS / "block.bin").read_bytes(), 39)
+        s = ve.summarise([b])
+        self.assertEqual((s["utc"], s["samples"], s["unanchored"]), ((1_795_999_999_900, 1_796_000_007_900), 35, 0))
+        self.assertEqual(ve.data_lines([b], 1_796_000_010_000), [
+            "data         1795999999900 ms (2026-11-30T00:53:19.900Z) to 1796000007900 ms (2026-11-30T00:53:27.900Z), "
+            "by the device's time anchors",
+            "unanchored   0 of 35 samples have no UTC time",
+            "lag          2100 ms from the last sample to the registration",
+            "gaps         1",
+            "gap          power off: from boot 2 at 10 ms to boot 3 at 20 ms; lost 0 record(s) of class 0 from sequence 0",
+            "entries      1",
+            "entry        service: boot 3 at 1000200 ms; time given 1795913600000 ms (2026-11-29T00:53:20.000Z); "
+            '1 attachment(s); text "Engine serviced: oil, filters, impeller"',
+            f"attachment   SHA-256 {hashlib.sha256(b'invoice').hexdigest()}",
+        ])
+
+
+# A text that would end the report, clear the screen, hide what follows and turn it around.
+HOSTILE = "a\nOK\r\x1b[2J\x9b8m\x00\x7f\x85\u2028\u202eKO\u2066\u200b\u3164\ufeff\"\\n\xe9"
+HOSTILE_SHOWN = r'"a\nOK\r\x1b[2J\x9b8m\x00\x7f\x85\u2028\u202eKO\u2066\u200b\u3164\ufeff\"\\n' + '\xe9"'
+
+
+class Report(unittest.TestCase):
+    """The report's text: what the device chose cannot forge a line of it or drive the terminal."""
+
+    def line(self, label, *blocks, registered=0):
+        return next(line for line in ve.data_lines(decoded(*blocks), registered) if line.startswith(label + " "))
+
+    def test_no_anchored_samples(self):
+        self.assertIn("no UTC range: the frame holds no samples", self.line("data", timed(gaps=[gap()])))
+        self.assertIn("no UTC range: no sample has a UTC time from a valid time anchor", self.line("data", timed(1)))
+        self.assertIn("none: no sample has a UTC time", self.line("lag", timed(1)))
+        self.assertIn("no UTC range: no sample has a UTC time", self.line("data", timed(0, anchors=[(1, 0)])))  # before 1970
+
+    def test_lags(self):
+        b = timed(1_000, anchors=[(1_000, 50_000)])
+        self.assertIn("-500 ms: the last sample is dated after the registration, so a clock or an anchor is wrong",
+                      self.line("lag", b, registered=49_500))
+        self.assertIn("none: the difference does not fit a signed 64-bit integer",
+                      self.line("lag", timed(0, anchors=[(0, (1 << 63) + 1)])))
+
+    def test_times_beyond_a_datetime(self):
+        self.assertEqual(ve.utc(0), "0 ms (1970-01-01T00:00:00.000Z)")
+        self.assertEqual(ve.utc(253_402_300_799_999), "253402300799999 ms (9999-12-31T23:59:59.999Z)")
+        for ms in (253_402_300_800_000, 1 << 63, (1 << 64) - 1):
+            self.assertEqual(ve.utc(ms), f"{ms} ms (after the year 9999)")
+        top = (1 << 64) - 1
+        self.assertIn(f"{top} ms (after the year 9999)", self.line("data", timed(0, anchors=[(0, top)])))
+
+    def test_every_gap_and_entry_by_name(self):
+        reasons = ("power off", "buffer evicted", "source silent", "over-quota drop", "update reboot", "corrupt", "quarantined", "hardware swap")
+        kinds = ("note", "service", "crew", "laid-up start", "laid-up end", "incident")
+        gaps = [bytes([i, 2]) + uv(7) + uv(8) + uv(9) + uv(10) + uv(11) for i in range(1, 9)]
+        b = timed(boot=4, gaps=gaps, entries=[entry(kind=i, attachments=0) for i in range(1, 7)])
+        lines = ve.data_lines(decoded(b), 0)
+        self.assertEqual([line for line in lines if line.startswith("gap ")],
+                         [f"gap          {r}: from boot 7 at 8 ms to boot 4 at 9 ms; lost 11 record(s) of class 2 from sequence 10" for r in reasons])
+        self.assertEqual([line.split(":")[0] for line in lines if line.startswith("entry ")], [f"entry        {k}" for k in kinds])
+        self.assertIn("gaps         8", lines)
+        self.assertIn("entries      6", lines)
+
+    def test_quoted(self):
+        self.assertEqual(ve.quoted(HOSTILE), HOSTILE_SHOWN)
+        self.assertEqual(ve.quoted("Vidange \u2013 \u6cb9 \U0001f6e5"), '"Vidange \u2013 \u6cb9 \U0001f6e5"')
+
+    def test_nothing_unprintable_is_printed(self):
+        # Every control, format, separator, surrogate and private-use character, and every one Unicode
+        # says to show as nothing.
+        invisible = {0x034F, 0x115F, 0x1160, 0x17B4, 0x17B5, 0x3164, 0xFFA0, *range(0x180B, 0x1810), *range(0xFE00, 0xFE10), *range(0xE0000, 0xE1000)}
+        for c in range(0x110000):
+            if unicodedata.category(chr(c)) in ("Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp") or c in invisible:
+                shown = ve.printable(chr(c))
+                if not (shown.isascii() and shown.isprintable() and shown.startswith("\\")):
+                    self.fail(f"U+{c:04X} is printed as {shown!r}")
+
+    def verified(self, blocks=None, hardware=None):
+        """The committed evidence's report, with its blocks or its hardware id replaced once the
+        signatures over them have been checked."""
+        check_blocks, open_sign1 = ve.check_blocks, ve.open_sign1
+
+        def edited(data, kind, public):
+            payload = open_sign1(data, kind, public)
+            if kind != "device-cert" or hardware is None:
+                return payload
+            return ve.deterministic({**cbor2.loads(payload), 3: hardware})
+
+        with mock.patch.object(ve, "check_blocks", lambda f: check_blocks(f) if blocks is None else decoded(*blocks)), \
+             mock.patch.object(ve, "open_sign1", edited), contextlib.redirect_stdout(io.StringIO()) as out:
+            ve.main(VECTORS, PIN)
+        return out.getvalue()
+
+    def test_a_logbook_entry_cannot_forge_the_report(self):
+        out = self.verified(blocks=[timed(entries=[entry(text=HOSTILE.encode(), attachments=2)])])
+        lines = out[:-1].split("\n")
+        self.assertTrue(all(line.isprintable() for line in lines), out)
+        self.assertEqual([i for i, line in enumerate(lines) if line == "OK"], [len(lines) - 1])
+        self.assertEqual(sum(line.startswith("entry ") and line.endswith("text " + HOSTILE_SHOWN) for line in lines), 1)
+        self.assertEqual(lines.count("attachment   SHA-256 " + "00" * 32), 2)
+
+    def test_a_hardware_id_cannot_forge_the_report(self):
+        out = self.verified(hardware=HOSTILE)
+        lines = out[:-1].split("\n")
+        self.assertTrue(all(line.isprintable() for line in lines), out)
+        self.assertEqual(lines.count("OK"), 1)
+        self.assertIn("hardware     claimed by the device, not proven: " + HOSTILE_SHOWN, lines)
+
+    def test_nothing_is_printed_before_every_check_has_passed(self):
+        # The anchor is the last thing checked.
+        with mock.patch.object(ve, "open_anchor", side_effect=ve.Refused("no")), contextlib.redirect_stdout(io.StringIO()) as out:
+            raises(self, "no", ve.main, VECTORS, PIN)
+        self.assertEqual(out.getvalue(), "")
 
 
 def store(keys, thresholds=(1, 1, 1, 1, 1), extra=None):
