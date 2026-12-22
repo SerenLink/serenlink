@@ -17,7 +17,9 @@
 //! its `crit` list is in deterministic order with no label twice.
 //!
 //! Every object is parsed through [`from_tagged`], which bounds its nesting, and each protected
-//! header's, at [`cbor::MAX_DEPTH`] before coset decodes anything with its default of 256.
+//! header's, at [`cbor::MAX_DEPTH`] before coset decodes anything with its default of 256, and
+//! refuses another `format` before anything else in the body's header (spec 1.2).
+use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -68,8 +70,8 @@ pub(crate) fn body_header(kind: Kind) -> HeaderBuilder {
         .value(FORMAT_LABEL, Value::Integer(FORMAT.into()))
 }
 
-/// Check the body's protected header: the content type, `crit`, `format`, and nothing the
-/// kind does not list (spec 1.2). `crit` is `format` and `extra_crit`, the further private
+/// Check the body's protected header: the content type, `crit`, and nothing the kind does not
+/// list (spec 1.2). [`from_tagged`] has checked `format` first. `crit` is `format` and `extra_crit`, the further private
 /// labels this kind marks critical (receipts: tree size and time), each once and in
 /// deterministic order. `extra` are the kind's further non-critical labels (receipts: `vds`).
 /// A COSE_Sign1 body also holds its one signer's `alg` and `kid`; a COSE_Sign body does not.
@@ -123,17 +125,6 @@ pub(crate) fn check_body(
         rest: h.rest.iter().filter(|(l, _)| listed(l)).cloned().collect(),
         ..Header::default()
     };
-    // `format` before the other labels: another format may list labels this one does not.
-    match h
-        .rest
-        .iter()
-        .find(|(l, _)| *l == Label::Int(FORMAT_LABEL))
-        .map(|(_, v)| v)
-    {
-        Some(Value::Integer(i)) if u64::try_from(*i).ok() == Some(FORMAT) => {}
-        Some(Value::Integer(_)) => return Err(Refusal::UnsupportedFormat),
-        _ => return Err(Refusal::Malformed),
-    }
     if *h != only {
         return Err(Refusal::Malformed);
     }
@@ -149,7 +140,8 @@ const COUNTER_SIGNATURE: i64 = coset::iana::HeaderParameter::CounterSignature as
 /// and a counter signature's in turn: one fresh decode per level, with nothing bounding how
 /// many headers nest inside one another's bytes. So the object is read here first with the
 /// bound, and each protected header in it too, and a counter signature, which no object of this
-/// format carries (spec 1.2), is refused before coset reaches it.
+/// format carries (spec 1.2), is refused before coset reaches it. The body's `format` is
+/// checked here too, before coset refuses what it does not know in a later format's header.
 pub(crate) fn from_tagged<T: TaggedCborSerializable>(bytes: &[u8]) -> Result<T, Refusal> {
     let mut rest = bytes;
     let value = cbor::read(&mut rest)?;
@@ -162,20 +154,55 @@ pub(crate) fn from_tagged<T: TaggedCborSerializable>(bytes: &[u8]) -> Result<T, 
     if tag != T::TAG {
         return Err(Refusal::Malformed);
     }
-    if let Value::Array(items) = inner.as_ref() {
-        headers(items)?;
-        // A COSE_Sign's signatures, each `[protected, unprotected, signature]`.
-        if T::TAG == CoseSign::TAG
-            && let Some(Value::Array(signatures)) = items.get(3)
-        {
-            for sig in signatures {
-                if let Value::Array(sig) = sig {
-                    headers(sig)?;
-                }
+    // Both structures are arrays of four, the body's protected header first (RFC 9052 §4).
+    let Value::Array(items) = *inner else {
+        return Err(Refusal::Malformed);
+    };
+    let [Value::Bytes(protected), _, _, signatures] = items.as_slice() else {
+        return Err(Refusal::Malformed);
+    };
+    if let Err(refusal) = format(protected) {
+        // The object's own encoding comes first, as for an object of this format.
+        let object = Value::Tag(tag, Box::new(Value::Array(items)));
+        if cbor::encode(&object) != bytes {
+            return Err(Refusal::NonCanonical);
+        }
+        cbor::deterministic(&object)?;
+        return Err(refusal);
+    }
+    headers(&items)?;
+    // A COSE_Sign's signatures, each `[protected, unprotected, signature]`.
+    if T::TAG == CoseSign::TAG
+        && let Value::Array(signatures) = signatures
+    {
+        for sig in signatures {
+            if let Value::Array(sig) = sig {
+                headers(sig)?;
             }
         }
     }
-    T::from_cbor_value(*inner).map_err(|_| Refusal::Malformed)
+    T::from_cbor_value(Value::Array(items)).map_err(|_| Refusal::Malformed)
+}
+
+/// Spec 1.2: a verifier checks a body header's `format` before its other labels, so an object
+/// of another format is refused for that, whatever else that format puts there. A header that
+/// fails is held to its one encoding first; one that passes, `canonical_protected` checks.
+fn format(protected: &[u8]) -> Result<(), Refusal> {
+    let header = cbor::read(&mut &protected[..])?;
+    let Value::Map(entries) = &header else {
+        return Err(Refusal::Malformed);
+    };
+    let label = Value::Integer(FORMAT_LABEL.into());
+    let refusal = match entries.iter().find(|(l, _)| *l == label) {
+        Some((_, Value::Integer(i))) if *i == FORMAT.into() => return Ok(()),
+        Some((_, Value::Integer(_))) => Refusal::UnsupportedFormat,
+        _ => Refusal::Malformed,
+    };
+    if cbor::encode(&header) != protected {
+        return Err(Refusal::NonCanonical);
+    }
+    cbor::deterministic(&header)?;
+    Err(refusal)
 }
 
 /// The headers that `[protected, unprotected, …]` starts with: the protected one read with the
