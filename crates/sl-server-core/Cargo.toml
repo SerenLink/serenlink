@@ -1,0 +1,12 @@
+[package]
+name = "sl-server-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "SerenLink server: the protocol as a synchronous state machine, the store contract, an in-memory store"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+sl-proto = { workspace = true, features = ["std", "zstd"] }
+sha2 = "0.10"

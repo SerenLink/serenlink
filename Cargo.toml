@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/sl-proto", "crates/sl-core"]
+members = ["crates/sl-proto", "crates/sl-core", "crates/sl-server-core"]
 exclude = ["crates/sl-proto/fuzz"]
 
 [workspace.package]
@@ -12,6 +12,7 @@ repository = "https://github.com/serenlink/serenlink"
 
 [workspace.dependencies]
 sl-proto = { path = "crates/sl-proto", default-features = false }
+sl-server-core = { path = "crates/sl-server-core" }
 
 [profile.release]
 panic = "abort"
