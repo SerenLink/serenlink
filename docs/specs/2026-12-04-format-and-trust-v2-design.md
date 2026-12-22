@@ -296,7 +296,7 @@ Encoding:
 | Value type | Encoding |
 |---|---|
 | Timestamps | offset from the block base, as a series |
-| F64, F32 | if the signal's define has a decimal `scale`: scaled to an integer, as a series; otherwise raw (XOR with the previous value) |
+| F64, F32 | as the column's own scale flag says: scaled to integers at the column's scale, as a series, or raw (XOR with the previous value) |
 | I64, counters | a series |
 | Bool | bitmap: a bit-packed run of 0 (false) and 1 (true) |
 | Enum | a bit-packed run |
@@ -400,6 +400,13 @@ they are read, may not pass the count the frame gives the block (section 3.3; ma
   Blob is its length as a u64, then its bytes. In a column of no samples only Bool and Enum write
   anything: an empty run.
 
+**A column's scale and its signal's.** Each float column carries its own scale flag and scale byte,
+which say how that column is written. The define holds the signal's scale, its resolution. A column
+of a signal with a scale is written at it, unless a value is not finite or does not fit (below):
+then the whole column is raw, its values exact, and decodes with no scale, while the signal's scale
+stays in its define. The decoder does not compare a column's scale with its define's, which may
+differ or be in an earlier block.
+
 **Scaling.** At scale `s`, with `p` = 10^|s|, a value `x` is `q` = `x · p` units when `s` ≤ 0 and
 `x / p` when `s` > 0, rounded to an integer, halves away from zero. Units `u` stand for `u / p`
 when `s` ≤ 0 and `u · p` when `s` > 0. Each is one IEEE 754 binary64 operation, rounded to nearest,
@@ -423,16 +430,17 @@ The codec study (`8-codec-study.md`) measured decimal scaling at −12 % on P1; 
 not worth it and is not used.
 
 Define gains:
-- `scale`: decimal exponent of the signal's resolution, or none. Only an F32 or F64 signal has
-  one, and it lies within ±18 (10^18 is the largest power of ten an i64 holds); a define with a
-  scale on any other signal, or beyond ±18, is refused, by the encoder and the decoder;
+- `scale`: decimal exponent of the signal's resolution, or none; how a column is written is the
+  column's own, above. Only an F32 or F64 signal has one, and it lies within ±18 (10^18 is the
+  largest power of ten an i64 holds); a define with a scale on any other signal, or beyond ±18, is
+  refused, by the encoder and the decoder;
 - `heartbeat_ms`: section 3.2, default 60,000.
 
 Time anchors gain a validity flag, a leap-second indicator, and the source's quality as today.
 The server fits each boot's offset **and rate** from the anchors (A10). GNSS time from SignalK
 (`navigation.datetime`) is an anchor source on the agent and the plugin.
 
-Gap records are unchanged, and the `power_off` gap the specs promise is emitted (synthesis C22).
+Gap records hold the same fields as today, and the `power_off` gap the specs promise is emitted (synthesis C22).
 
 **Logbook entries** (ADR 0015) are a block section of their own: kind (note, service, crew,
 laid-up start, laid-up end, incident), the monotonic time of entry and the UTC time the user gave,
