@@ -328,7 +328,8 @@ fn hashes(v: &Value, most: usize) -> Result<Vec<Hash>, Refusal> {
         .collect()
 }
 
-/// Open a receipt for `entry`, a frame's or a device certificate's: the checkpoint, the leaf index, the key id and the half used.
+/// Open a receipt for `entry`, a frame's or a device certificate's: the checkpoint, the leaf
+/// index, the key id and the half used.
 fn open_receipt(
     bytes_: &[u8],
     entry: &LogEntry,

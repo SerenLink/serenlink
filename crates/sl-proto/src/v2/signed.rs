@@ -71,10 +71,10 @@ pub(crate) fn body_header(kind: Kind) -> HeaderBuilder {
 }
 
 /// Check the body's protected header: the content type, `crit`, and nothing the kind does not
-/// list (spec 1.2). [`from_tagged`] has checked `format` first. `crit` is `format` and `extra_crit`, the further private
-/// labels this kind marks critical (receipts: tree size and time), each once and in
-/// deterministic order. `extra` are the kind's further non-critical labels (receipts: `vds`).
-/// A COSE_Sign1 body also holds its one signer's `alg` and `kid`; a COSE_Sign body does not.
+/// list (spec 1.2). [`from_tagged`] has checked `format` first. `crit` is `format` and
+/// `extra_crit`, the further private labels this kind marks critical (receipts: tree size and
+/// time), each once and in deterministic order. `extra` are the kind's further non-critical
+/// labels (receipts: `vds`). A COSE_Sign1 body also holds its one signer's `alg` and `kid`; a COSE_Sign body does not.
 pub(crate) fn check_body(
     h: &Header,
     kind: Kind,
