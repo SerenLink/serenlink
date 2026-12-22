@@ -1,11 +1,15 @@
+use std::collections::BTreeMap;
+
 use proptest::prelude::*;
 use sl_proto::error::DecodeError;
 use sl_proto::record::{AnchorSource, Gap, GapReason, Kind};
+use sl_proto::v2::bitpack::{pack, zigzag};
 use sl_proto::v2::block::{
     Block, Column, Define, Entry, EntryKind, Leap, MAX_ATTACHMENTS, MAX_BLOB, MAX_ENTRY_TEXT,
     MAX_SCALE, TimeAnchor,
 };
 use sl_proto::value::{Value, ValueType};
+use sl_proto::varint::put_u64;
 
 fn encoded(b: &Block) -> Vec<u8> {
     let mut out = Vec::new();
@@ -983,7 +987,8 @@ fn a_sample_of_another_type_is_refused_where_the_decoder_reads_the_samples() {
         refused(&block_of(vec![c.clone()])),
         DecodeError::BadTag(blob)
     );
-    c.samples.swap(1, 2);
+    // The same two samples the other way round in time, which is the order they are written in.
+    (c.samples[1].0, c.samples[2].0) = (2, 1);
     assert_eq!(refused(&block_of(vec![c])), DecodeError::BadLength);
 }
 
@@ -1007,6 +1012,312 @@ fn a_sample_of_another_type_is_refused_in_columns_the_encoder_merges() {
     let merged = round_trip(&block_of(vec![good.clone(), good]));
     assert_eq!(merged.columns.len(), 1);
     assert_eq!(merged.columns[0].samples.len(), 4);
+}
+
+/// Where `a` and `b`, of one length, differ: one byte.
+fn differs_at(a: &[u8], b: &[u8]) -> usize {
+    assert_eq!(a.len(), b.len());
+    let at: Vec<usize> = (0..a.len()).filter(|i| a[*i] != b[*i]).collect();
+    assert_eq!(at.len(), 1);
+    at[0]
+}
+
+fn define_of(local_id: u32, value_type: ValueType) -> Define {
+    Define {
+        local_id,
+        ..define(value_type, None)
+    }
+}
+
+fn with_defines(defines: Vec<Define>) -> Block {
+    let mut b = Block::new(1, 1, 0);
+    b.defines = defines;
+    b
+}
+
+#[test]
+fn two_defines_of_one_local_id_are_refused_by_the_encoder_and_the_decoder() {
+    let int = |id| define_of(id, ValueType::I64);
+    let two = with_defines(vec![int(1), int(2)]);
+    assert_eq!(round_trip(&two), two);
+    // Defines may come in any order of local id.
+    let falling = with_defines(vec![int(2), int(1)]);
+    assert_eq!(round_trip(&falling), falling);
+    // Identical or not, adjacent or not.
+    for defines in [
+        vec![int(1), int(1)],
+        vec![int(1), define_of(1, ValueType::Bool)],
+        vec![int(1), int(2), int(1)],
+    ] {
+        assert_eq!(refused(&with_defines(defines)), DecodeError::Inconsistent);
+    }
+    // The second define's local id, rewritten as the first's, is refused before the rest of the
+    // define is read: here its stable key, not in its shortest form.
+    let mut buf = encoded(&two);
+    let at = differs_at(&buf, &encoded(&with_defines(vec![int(1), int(3)])));
+    buf[at] = 1;
+    assert_eq!(
+        Block::decode_bounded(&buf, u32::MAX),
+        Err(DecodeError::Inconsistent)
+    );
+    buf.splice(at + 1..at + 2, [0x82, 0]);
+    assert_eq!(
+        Block::decode_bounded(&buf, u32::MAX),
+        Err(DecodeError::Inconsistent)
+    );
+    buf[at] = 2;
+    assert_eq!(
+        Block::decode_bounded(&buf, u32::MAX),
+        Err(DecodeError::NonCanonical)
+    );
+    // And before the scale of the define it repeats is looked at by the encoder.
+    let mut again = int(1);
+    again.scale = Some(3);
+    assert_eq!(
+        refused(&with_defines(vec![int(1), again])),
+        DecodeError::Inconsistent
+    );
+}
+
+/// A block of boot 1 with one gap, from `from` of boot `from_boot` to `to`.
+fn with_gap(lost_class: u8, from_boot: u32, from: u64, to: u64) -> Block {
+    let mut b = Block::new(1, 1, 0);
+    b.gaps.push(Gap {
+        reason: GapReason::PowerOff,
+        lost_class,
+        from_boot,
+        from_mono_ms: from,
+        to_mono_ms: to,
+        lost_first_seq: 0,
+        lost_records: 0,
+    });
+    b
+}
+
+#[test]
+fn a_gaps_lost_class_is_a_class_id_for_the_encoder_and_the_decoder() {
+    let at = differs_at(
+        &encoded(&with_gap(0, 1, 5, 6)),
+        &encoded(&with_gap(1, 1, 5, 6)),
+    );
+    for class in 0..=u8::MAX {
+        let b = with_gap(class, 1, 5, 6);
+        let mut buf = encoded(&with_gap(0, 1, 5, 6));
+        buf[at] = class;
+        if class < 3 {
+            assert_eq!(encoded(&b), buf);
+            assert_eq!(round_trip(&b), b);
+        } else {
+            assert_eq!(refused(&b), DecodeError::BadTag(class));
+            assert_eq!(
+                Block::decode_bounded(&buf, u32::MAX),
+                Err(DecodeError::BadTag(class))
+            );
+        }
+    }
+    // Read, and refused, before the gap's range.
+    assert_eq!(refused(&with_gap(3, 1, 6, 5)), DecodeError::BadTag(3));
+}
+
+#[test]
+fn a_gap_within_the_blocks_boot_that_ends_before_it_starts_is_refused() {
+    // Another boot's clock is not comparable: a gap from it may have either order.
+    for (from_boot, from, to) in [(1, 5, 5), (1, 5, 6), (0, 6, 5), (2, u64::MAX, 0)] {
+        let b = with_gap(0, from_boot, from, to);
+        assert_eq!(round_trip(&b), b);
+    }
+    assert_eq!(refused(&with_gap(0, 1, 6, 5)), DecodeError::Inconsistent);
+    assert_eq!(
+        refused(&with_gap(0, 1, u64::MAX, 0)),
+        DecodeError::Inconsistent
+    );
+    let mut buf = encoded(&with_gap(0, 1, 6, 7));
+    let at = differs_at(&buf, &encoded(&with_gap(0, 1, 6, 8)));
+    buf[at] = 5;
+    assert_eq!(
+        Block::decode_bounded(&buf, u32::MAX),
+        Err(DecodeError::Inconsistent)
+    );
+    // Refused once its end is read, before the fields after it: here one cut off.
+    assert_eq!(
+        Block::decode_bounded(&buf[..=at], u32::MAX),
+        Err(DecodeError::Inconsistent)
+    );
+}
+
+#[test]
+fn a_column_of_another_type_than_its_define_is_refused_by_the_encoder_and_the_decoder() {
+    for defined in VALUE_TYPES {
+        for value_type in VALUE_TYPES {
+            let mut b = block_of(vec![column(1, None, vec![(0, a_value(value_type))])]);
+            let written = encoded(&b);
+            b.defines.push(define_of(1, defined));
+            // The same column, written after the define: a block's sections are only counts and
+            // records, so the define goes in the empty define section.
+            let empty = encoded(&block_of(Vec::new()));
+            let define = &encoded(&with_defines(b.defines.clone()))[4..];
+            let define = &define[..define.len() - 4];
+            assert_eq!(empty[4..], [0; 5]);
+            let buf = [&written[..4], define, &written[5..]].concat();
+            if defined == value_type {
+                assert_eq!(encoded(&b), buf);
+                assert_eq!(round_trip(&b), b);
+            } else {
+                assert_eq!(refused(&b), DecodeError::Inconsistent);
+                assert_eq!(
+                    Block::decode_bounded(&buf, u32::MAX),
+                    Err(DecodeError::Inconsistent),
+                    "{value_type:?} against {defined:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_column_is_held_to_its_own_signals_define_in_the_same_block() {
+    // Signal 2 has no define here, so it may have been defined in an earlier block.
+    let mut b = block_of(vec![
+        column(1, None, vec![(0, Value::I64(1))]),
+        column(2, None, vec![(0, Value::Bool(true))]),
+        column(3, None, vec![(0, Value::Enum(1))]),
+    ]);
+    b.defines = vec![define_of(3, ValueType::Enum), define_of(1, ValueType::I64)];
+    assert_eq!(round_trip(&b), b);
+    // A scale is not compared (#48): raw against a scaled define, or at another scale.
+    let mut b = block_of(vec![
+        column(1, None, vec![(0, Value::F64(1.5))]),
+        column(1, Some(-3), vec![(1, Value::F64(1.5))]),
+    ]);
+    b.defines = vec![define(ValueType::F64, Some(-2))];
+    assert_eq!(round_trip(&b), b);
+    // Each of a signal's columns is held to it, one with no samples too, and before its record
+    // count is.
+    let empty = Column {
+        local_id: 1,
+        value_type: ValueType::I64,
+        scale: None,
+        samples: vec![],
+    };
+    b.columns.push(empty);
+    assert_eq!(refused(&b), DecodeError::Inconsistent);
+}
+
+/// A block at `base` of one raw Bool column whose samples, all false, are at `times`.
+fn bools_at(base: u64, times: &[u64]) -> Vec<u8> {
+    let mut buf = vec![2, 1, 1];
+    put_u64(&mut buf, base);
+    buf.extend_from_slice(&[0, 0, 0, 0, 1, 1, ValueType::Bool as u8]);
+    put_u64(&mut buf, times.len() as u64);
+    buf.push(0);
+    let offsets: Vec<i64> = times.iter().map(|t| t.wrapping_sub(base) as i64).collect();
+    if let Some(first) = offsets.first() {
+        put_u64(&mut buf, zigzag(*first));
+        let deltas: Vec<u64> = offsets
+            .windows(2)
+            .map(|w| zigzag(w[1].wrapping_sub(w[0])))
+            .collect();
+        pack(&mut buf, &deltas);
+    }
+    pack(&mut buf, &vec![0; times.len()]);
+    buf
+}
+
+#[test]
+fn the_decoder_refuses_a_column_out_of_time_order() {
+    let decode = |buf: &[u8]| Block::decode_bounded(buf, u32::MAX).map(|_| ());
+    // Absolute times are compared, as u64: `MAX` is after 0, whatever their offsets from the
+    // base, which wrap.
+    for (base, times) in [
+        (0, vec![0, 0, 1, 5, 5]),
+        (1_000, vec![0, 999, 1_000, u64::MAX]),
+        (u64::MAX, vec![0, u64::MAX]),
+        (1 << 63, vec![0, 1 << 63, u64::MAX]),
+    ] {
+        assert_eq!(decode(&bools_at(base, &times)), Ok(()), "{times:?}");
+        let falling: Vec<u64> = times.iter().rev().copied().collect();
+        assert_eq!(
+            decode(&bools_at(base, &falling)),
+            Err(DecodeError::NonCanonical),
+            "{falling:?}"
+        );
+    }
+    // Refused once the times are read, before the values: here none are there.
+    let mut cut = bools_at(0, &[1, 0]);
+    cut.pop();
+    assert_eq!(decode(&cut), Err(DecodeError::NonCanonical));
+}
+
+#[test]
+fn encode_writes_a_columns_samples_in_time_order() {
+    let int = |t, v| (t, Value::I64(v));
+    // Samples at one time keep the order given.
+    let given = block_of(vec![column(
+        1,
+        None,
+        vec![int(5, 1), int(3, 2), int(5, 3), int(3, 4), int(4, 5)],
+    )]);
+    let sorted = block_of(vec![column(
+        1,
+        None,
+        vec![int(3, 2), int(3, 4), int(4, 5), int(5, 1), int(5, 3)],
+    )]);
+    assert_eq!(encoded(&given), encoded(&sorted));
+    assert_eq!(round_trip(&given), sorted);
+    // Scaled units move with their times.
+    let given = block_of(vec![column(
+        1,
+        Some(-2),
+        vec![(2, Value::F64(1.25)), (1, Value::F64(2.5))],
+    )]);
+    let sorted = block_of(vec![column(
+        1,
+        Some(-2),
+        vec![(1, Value::F64(2.5)), (2, Value::F64(1.25))],
+    )]);
+    assert_eq!(round_trip(&given), sorted);
+}
+
+#[test]
+fn encode_sorts_samples_after_merging_columns_and_never_across_columns() {
+    let int = |t, v| (t, Value::I64(v));
+    // Written alike, so one column: its samples are sorted together.
+    let given = block_of(vec![
+        column(1, None, vec![int(4, 1), int(9, 2)]),
+        column(1, None, vec![int(4, 3), int(2, 4)]),
+    ]);
+    let merged = block_of(vec![column(
+        1,
+        None,
+        vec![int(2, 4), int(4, 1), int(4, 3), int(9, 2)],
+    )]);
+    assert_eq!(round_trip(&given), merged);
+    // A signal's columns that stay apart are each in order, not one after the other.
+    let apart = block_of(vec![
+        column(1, None, vec![int(9, 1)]),
+        column(1, None, vec![(0, Value::Bool(true))]),
+        column(1, None, vec![int(4, 2)]),
+    ]);
+    assert_eq!(round_trip(&apart), apart);
+}
+
+#[test]
+fn a_refused_sample_is_the_first_in_time_order() {
+    // As given, the blob over its cap comes first; as written, the int.
+    let over_cap = Value::Blob(vec![0xab; MAX_BLOB + 1]);
+    let blobs = |samples| Column {
+        local_id: 1,
+        value_type: ValueType::Blob,
+        scale: None,
+        samples,
+    };
+    let int_first = blobs(vec![(7, over_cap.clone()), (3, Value::I64(1))]);
+    assert_eq!(
+        refused(&block_of(vec![int_first])),
+        DecodeError::BadTag(ValueType::Blob as u8)
+    );
+    let blob_first = blobs(vec![(7, Value::I64(1)), (3, over_cap)]);
+    assert_eq!(refused(&block_of(vec![blob_first])), DecodeError::BadLength);
 }
 
 /// How many signals a generated block's columns belong to.
@@ -1066,18 +1377,41 @@ fn sample_value(column_type: ValueType) -> BoxedStrategy<Value> {
     .boxed()
 }
 
+/// Any time, or one of a few, so that samples share times.
+fn time() -> impl Strategy<Value = u64> {
+    prop_oneof![any::<u64>(), 0..4u64]
+}
+
 /// A column of one of `SIGNALS` signals.
 fn any_column() -> impl Strategy<Value = Column> {
-    (0..SIGNALS, value_type(), scale()).prop_flat_map(|(local_id, value_type, scale)| {
-        prop::collection::vec((any::<u64>(), sample_value(value_type)), 0..5).prop_map(
-            move |samples| Column {
-                local_id,
-                value_type,
-                scale,
-                samples,
-            },
-        )
-    })
+    (0..SIGNALS, value_type()).prop_flat_map(|(id, value_type)| column_of(id, value_type))
+}
+
+/// A column of signal `local_id`, its samples in any time order.
+fn column_of(local_id: u32, value_type: ValueType) -> impl Strategy<Value = Column> {
+    (
+        scale(),
+        prop::collection::vec((time(), sample_value(value_type)), 0..5),
+    )
+        .prop_map(move |(scale, samples)| Column {
+            local_id,
+            value_type,
+            scale,
+            samples,
+        })
+}
+
+/// Each signal's value type, and one more no column has.
+type Types = [ValueType; SIGNALS as usize + 1];
+
+/// A signal of `types` and, mostly, its value type there; sometimes any (spec 3.1: a column's
+/// value type is its define's, if the block has it).
+fn signal(types: Types, signals: u32) -> impl Strategy<Value = (u32, ValueType)> {
+    (
+        0..signals,
+        prop_oneof![7 => Just(None), 1 => value_type().prop_map(Some)],
+    )
+        .prop_map(move |(id, other)| (id, other.unwrap_or(types[id as usize])))
 }
 
 /// A column `encode` writes, alone or with others: one whose samples are all of its type and
@@ -1088,11 +1422,17 @@ fn encodable_column() -> impl Strategy<Value = Column> {
     })
 }
 
-fn any_define() -> impl Strategy<Value = Define> {
+/// A define of one of `types`' signals, so that a block's repeat one and have columns.
+/// Mostly with a scale it may have, so that most are written.
+fn any_define(types: Types) -> impl Strategy<Value = Define> {
     (
-        (any::<u32>(), any::<u64>(), "\\PC{0,6}", any::<u64>()),
         (
-            value_type(),
+            signal(types, SIGNALS + 1),
+            any::<u64>(),
+            "\\PC{0,6}",
+            any::<u64>(),
+        ),
+        (
             "\\PC{0,3}",
             prop::sample::select(vec![
                 Kind::Linear,
@@ -1103,14 +1443,17 @@ fn any_define() -> impl Strategy<Value = Define> {
                 Kind::Counter,
             ]),
         ),
-        (scale(), any::<u32>()),
+        (scale(), prop::bool::weighted(0.8), any::<u32>()),
     )
         .prop_map(
             |(
-                (local_id, stable_key, path, source),
-                (value_type, unit, kind),
-                (scale, heartbeat_ms),
+                ((local_id, value_type), stable_key, path, source),
+                (unit, kind),
+                (scale, may_have, heartbeat_ms),
             )| {
+                let float = matches!(value_type, ValueType::F32 | ValueType::F64);
+                let scale =
+                    scale.filter(|s| !may_have || float && (-MAX_SCALE..=MAX_SCALE).contains(s));
                 Define {
                     local_id,
                     stable_key,
@@ -1154,7 +1497,8 @@ fn anchor() -> impl Strategy<Value = TimeAnchor> {
         )
 }
 
-fn gap() -> impl Strategy<Value = Gap> {
+/// A gap in a block of boot `boot_id`, from that boot or another; mostly a class id 0 to 2.
+fn gap(boot_id: u32) -> impl Strategy<Value = Gap> {
     (
         prop::sample::select(vec![
             GapReason::PowerOff,
@@ -1166,19 +1510,22 @@ fn gap() -> impl Strategy<Value = Gap> {
             GapReason::Quarantined,
             GapReason::HardwareSwap,
         ]),
-        any::<u8>(),
-        any::<u32>(),
-        any::<[u64; 4]>(),
+        prop_oneof![6 => 0..3u8, 1 => any::<u8>()],
+        prop_oneof![Just(boot_id), any::<u32>()],
+        (time(), time()),
+        any::<[u64; 2]>(),
     )
-        .prop_map(|(reason, lost_class, from_boot, [a, b, c, d])| Gap {
-            reason,
-            lost_class,
-            from_boot,
-            from_mono_ms: a,
-            to_mono_ms: b,
-            lost_first_seq: c,
-            lost_records: d,
-        })
+        .prop_map(
+            |(reason, lost_class, from_boot, (from_mono_ms, to_mono_ms), [c, d])| Gap {
+                reason,
+                lost_class,
+                from_boot,
+                from_mono_ms,
+                to_mono_ms,
+                lost_first_seq: c,
+                lost_records: d,
+            },
+        )
 }
 
 fn entry() -> impl Strategy<Value = Entry> {
@@ -1209,14 +1556,20 @@ fn entry() -> impl Strategy<Value = Entry> {
 }
 
 fn any_block() -> impl Strategy<Value = Block> {
-    (
-        (any::<u32>(), any::<u32>(), any::<u64>()),
-        prop::collection::vec(any_define(), 0..3),
-        prop::collection::vec(anchor(), 0..3),
-        prop::collection::vec(gap(), 0..2),
-        prop::collection::vec(entry(), 0..3),
-        prop::collection::vec(any_column(), 0..6),
-    )
+    let types = [value_type(), value_type(), value_type(), value_type()];
+    (any::<u32>(), types)
+        .prop_flat_map(|(boot_id, types)| {
+            let columns =
+                signal(types, SIGNALS).prop_flat_map(|(id, value_type)| column_of(id, value_type));
+            (
+                (Just(boot_id), any::<u32>(), time()),
+                prop::collection::vec(any_define(types), 0..3),
+                prop::collection::vec(anchor(), 0..3),
+                prop::collection::vec(gap(boot_id), 0..2),
+                prop::collection::vec(entry(), 0..3),
+                prop::collection::vec(columns, 0..6),
+            )
+        })
         .prop_map(
             |((boot_id, table_version, base_mono_ms), defines, anchors, gaps, entries, columns)| {
                 Block {
@@ -1238,19 +1591,20 @@ fn any_block() -> impl Strategy<Value = Block> {
 /// encoder's code. A sample of another type than its column, which `encode` refuses, cannot be.
 fn written_scale(c: &Column) -> Option<i8> {
     let float = matches!(c.value_type, ValueType::F32 | ValueType::F64);
-    let alone = |s: &(u64, Value)| {
-        let mut out = Vec::new();
-        let one = Column {
-            samples: vec![s.clone()],
-            ..c.clone()
-        };
-        block_of(vec![one]).encode(&mut out).is_ok()
-            && Block::decode_bounded(&out, u32::MAX).unwrap().columns[0]
-                .scale
-                .is_some()
-    };
+    let fits = |s| alone(c, s).is_some_and(|c| c.scale.is_some());
     c.scale
-        .filter(|s| float && (-MAX_SCALE..=MAX_SCALE).contains(s) && c.samples.iter().all(alone))
+        .filter(|s| float && (-MAX_SCALE..=MAX_SCALE).contains(s) && c.samples.iter().all(fits))
+}
+
+/// `c` with the one sample `s`, as it decodes in a block of its own, if `encode` writes it.
+fn alone(c: &Column, s: &(u64, Value)) -> Option<Column> {
+    let one = Column {
+        samples: vec![s.clone()],
+        ..c.clone()
+    };
+    let mut out = Vec::new();
+    block_of(vec![one]).encode(&mut out).ok()?;
+    Block::decode_bounded(&out, u32::MAX).unwrap().columns.pop()
 }
 
 /// `b`'s columns as the decoder reads them (spec 3.1): in order of local id, each signal's
@@ -1274,11 +1628,26 @@ fn layout(b: &Block) -> Vec<Vec<&Column>> {
     runs.into_iter().map(|r| r.2).collect()
 }
 
-/// The error the decoder gives first for `b`, if `b` holds a value spec 3.1 refuses (a define's
-/// scale beyond `MAX_SCALE` or on a signal that is not a float, entry text or attachments over
-/// their caps, a blob over its cap) or more records than a `u32` counts. Worked out from the
-/// spec and the decoder's reading order (defines, anchors, gaps, entries, columns as `layout`
-/// gives them, and a column's samples in order), not from the encoder's code. A sample whose
+/// The samples of the column that `run`, one of `layout`'s, is written as: all of its columns',
+/// one time after the other, those of one time in the order given (#132). Each comes with the
+/// column it was given in.
+fn in_time_order<'a>(run: &[&'a Column]) -> Vec<(&'a Column, &'a (u64, Value))> {
+    let mut at: BTreeMap<u64, Vec<_>> = BTreeMap::new();
+    for c in run {
+        for s in &c.samples {
+            at.entry(s.0).or_default().push((*c, s));
+        }
+    }
+    at.into_values().flatten().collect()
+}
+
+/// The error the decoder gives first for `b`, if `b` holds a value spec 3.1 refuses (two defines
+/// of one local id, a define's scale beyond `MAX_SCALE` or on a signal that is not a float, a
+/// gap's class id over 2 or its range, entry text or attachments over their caps, a column whose
+/// value type is not its define's, a blob over its cap) or more records than a `u32` counts.
+/// Worked out from the spec and the decoder's reading order (defines, anchors, gaps, entries,
+/// columns as `layout` gives them, and a column's samples as `in_time_order` gives them), not
+/// from the encoder's code. A sample whose
 /// value is not its column's type cannot be written: it is refused as `BadTag` of the column's
 /// value type, where the decoder would read it (owner's decision on #107).
 fn first_refusal(b: &Block) -> Option<DecodeError> {
@@ -1294,7 +1663,10 @@ fn first_refusal(b: &Block) -> Option<DecodeError> {
     let float = |t: ValueType| matches!(t, ValueType::F32 | ValueType::F64);
     let mut check = || -> Result<(), DecodeError> {
         take(b.defines.len())?;
-        for d in &b.defines {
+        for (i, d) in b.defines.iter().enumerate() {
+            if b.defines[..i].iter().any(|e| e.local_id == d.local_id) {
+                return Err(DecodeError::Inconsistent);
+            }
             if let Some(s) = d.scale
                 && (!(-MAX_SCALE..=MAX_SCALE).contains(&s) || !float(d.value_type))
             {
@@ -1303,6 +1675,14 @@ fn first_refusal(b: &Block) -> Option<DecodeError> {
         }
         take(b.anchors.len())?;
         take(b.gaps.len())?;
+        for g in &b.gaps {
+            if g.lost_class > 2 {
+                return Err(DecodeError::BadTag(g.lost_class));
+            }
+            if g.from_boot == b.boot_id && g.from_mono_ms > g.to_mono_ms {
+                return Err(DecodeError::Inconsistent);
+            }
+        }
         take(b.entries.len())?;
         if b.entries
             .iter()
@@ -1311,15 +1691,19 @@ fn first_refusal(b: &Block) -> Option<DecodeError> {
             return Err(DecodeError::BadLength);
         }
         for run in layout(b) {
+            let signal = |d: &&Define| d.local_id == run[0].local_id;
+            if let Some(d) = b.defines.iter().find(signal)
+                && d.value_type != run[0].value_type
+            {
+                return Err(DecodeError::Inconsistent);
+            }
             take(run.iter().map(|c| c.samples.len()).sum())?;
-            for c in run {
-                for (_, v) in &c.samples {
-                    if v.value_type() != c.value_type {
-                        return Err(DecodeError::BadTag(c.value_type as u8));
-                    }
-                    if matches!(v, Value::Blob(x) if x.len() > MAX_BLOB) {
-                        return Err(DecodeError::BadLength);
-                    }
+            for (c, (_, v)) in in_time_order(&run) {
+                if v.value_type() != c.value_type {
+                    return Err(DecodeError::BadTag(c.value_type as u8));
+                }
+                if matches!(v, Value::Blob(x) if x.len() > MAX_BLOB) {
+                    return Err(DecodeError::BadLength);
                 }
             }
         }
@@ -1351,20 +1735,47 @@ proptest! {
                 prop_assert_eq!(&back.anchors, &b.anchors);
                 prop_assert_eq!(&back.gaps, &b.gaps);
                 prop_assert_eq!(&back.entries, &b.entries);
-                // Each sample's signal, time and type, in the order the columns are written.
-                let samples = |columns: Vec<&Column>| -> Vec<(u32, u64, ValueType)> {
-                    columns.into_iter().flat_map(|c| c.samples.iter().map(|(t, v)| (c.local_id, *t, v.value_type()))).collect()
-                };
                 let runs = layout(&b);
                 prop_assert_eq!(back.columns.len(), runs.len());
                 for (got, run) in back.columns.iter().zip(&runs) {
                     prop_assert_eq!((got.local_id, got.value_type), (run[0].local_id, run[0].value_type));
-                    prop_assert_eq!(got.scale, written_scale(run[0]));
+                    let scale = written_scale(run[0]);
+                    prop_assert_eq!(got.scale, scale);
+                    // Every sample, in time order: exact in a raw column, else as it decodes
+                    // when written alone. Compared as text, where a NaN equals itself.
+                    let want: Vec<_> = in_time_order(run).into_iter().map(|(c, s)| match scale {
+                        Some(_) => alone(c, s).unwrap().samples[0].clone(),
+                        None => s.clone(),
+                    }).collect();
+                    prop_assert_eq!(format!("{:?}", got.samples), format!("{want:?}"));
                 }
-                prop_assert_eq!(samples(back.columns.iter().collect()), samples(runs.concat()));
                 let mut again = Vec::new();
                 back.encode(&mut again).unwrap();
                 prop_assert_eq!(&again[..], &out[1..]);
+            }
+        }
+    }
+
+    /// The decoder takes a column whose times do not fall, and re-encodes it to the same bytes,
+    /// and refuses any other (spec 3.1, #132), whatever the base the offsets wrap about.
+    #[test]
+    fn the_decoder_takes_a_column_only_in_time_order(
+        base in time(),
+        mut times in prop::collection::vec(time(), 0..5),
+        sorted in any::<bool>(),
+    ) {
+        if sorted {
+            times.sort();
+        }
+        let buf = bools_at(base, &times);
+        match Block::decode_bounded(&buf, u32::MAX) {
+            Ok(b) => {
+                prop_assert!(times.windows(2).all(|w| w[0] <= w[1]));
+                prop_assert_eq!(encoded(&b), buf);
+            }
+            Err(e) => {
+                prop_assert!(times.windows(2).any(|w| w[0] > w[1]));
+                prop_assert_eq!(e, DecodeError::NonCanonical);
             }
         }
     }

@@ -591,6 +591,15 @@ fn a_frame_refuses_a_block_for_the_reason_the_spec_gives() {
     sl_proto::varint::put_i64(&mut units, 9_000_000_000_000_001);
     let mut over_u32 = Vec::new();
     sl_proto::varint::put_u64(&mut over_u32, 1 << 32);
+    // Signal 1, an I64: local id, stable key, no path, source, type, no unit, kind, no scale,
+    // heartbeat. Then a gap: reason, lost class, from boot, from, to, first lost, lost.
+    let define: &[u8] = &[1, 0, 0, 0, 3, 0, 0, 0x80, 0];
+    let twice_defined = [&[2, 1, 1, 0, 2], define, define, &[0, 0, 0, 0]].concat();
+    let gap_of = |g: &[u8]| [&[2, 1, 1, 0, 0, 0, 1], g, &[0, 0]].concat();
+    let defined = [&[2, 1, 1, 0, 1], define, &[0, 0, 0, 1], i64_7].concat();
+    assert_eq!(opened(&defined, 2, None), Ok(()));
+    assert_eq!(opened(&gap_of(&[1, 2, 1, 5, 6, 0, 0]), 1, None), Ok(()));
+    assert_eq!(opened(&gap_of(&[1, 0, 7, 6, 5, 0, 0]), 1, None), Ok(()));
     for (name, encoded, count, want) in [
         ("version 0", version(0), 1, Unsupported),
         ("version 1", version(1), 1, Unsupported),
@@ -648,6 +657,31 @@ fn a_frame_refuses_a_block_for_the_reason_the_spec_gives() {
             raw_block(1, &[&[1, 1, 1, 1, 0, 0, 0], &units, &[0]]),
             1,
             NonCanonical,
+        ),
+        (
+            "samples out of time order",
+            raw_block(1, &[&[1, 4, 2, 0, 2, 1, 1, 0]]),
+            2,
+            NonCanonical,
+        ),
+        ("two defines of one local id", twice_defined, 2, Malformed),
+        (
+            "a lost class of 3",
+            gap_of(&[1, 3, 1, 5, 6, 0, 0]),
+            1,
+            Malformed,
+        ),
+        (
+            "a gap that ends before it starts",
+            gap_of(&[1, 0, 1, 6, 5, 0, 0]),
+            1,
+            Malformed,
+        ),
+        (
+            "a column of another type than its define",
+            [&[2, 1, 1, 0, 1], define, &[0, 0, 0, 1], bools, &[0]].concat(),
+            3,
+            Malformed,
         ),
         ("a cut block", one[..one.len() - 1].to_vec(), 1, Malformed),
         ("an empty block", vec![], 1, Malformed),

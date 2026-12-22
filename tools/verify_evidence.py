@@ -592,6 +592,7 @@ BLOCK_VERSION, MAX_FRAME_RECORDS = 2, 65_536
 MAX_BLOB, MAX_ENTRY_TEXT, MAX_ATTACHMENTS, MAX_SCALE, MAX_SCALED = 16 * 1024, 1024, 8, 18, 9.0e15
 F32, F64, I64, BOOL, ENUM, POSITION, BLOB = range(1, 8)
 VALUE_TYPES, SIGNAL_KINDS, ANCHOR_SOURCES, GAP_REASONS, ENTRY_KINDS = range(1, 8), range(6), range(1, 7), range(1, 9), range(1, 7)
+CLASSES = range(3)
 NO_SCALE = 0x80
 I32 = 1 << 31
 
@@ -754,14 +755,18 @@ class BlockReader:
 
 def decode_block(buf, records):
     """Spec 3.1: a block holding at most `records` records, in its one encoding. Returns it as a
-    dict; "records" is how many it holds (defines, anchors, gaps, entries and samples)."""
+    dict; "records" is how many it holds (defines, anchors, gaps, entries and samples). Each rule
+    is checked as soon as what it is about has been read, so the first one broken is the refusal."""
     r = BlockReader(buf, records)
     version = r.u8()
     need(version == BLOCK_VERSION, f"unsupported block version {version}")
     b = {"boot": r.u32(), "table": r.u32(), "base": r.u64(), "defines": [], "anchors": [], "gaps": [], "entries": [], "columns": []}
+    defined = {}  # the value type of each define's signal, by local id
     for _ in range(r.records()):
-        local_id, stable_key, path, source = r.u32(), r.u64(), r.string(), r.u64()
-        value_type = r.one_of(VALUE_TYPES, "value type")
+        local_id = r.u32()
+        need(local_id not in defined, f"two defines of local id {local_id}")
+        stable_key, path, source = r.u64(), r.string(), r.u64()
+        defined[local_id] = value_type = r.one_of(VALUE_TYPES, "value type")
         unit, kind = r.string(), r.one_of(SIGNAL_KINDS, "signal kind")
         scale = r.scale(value_type, none=NO_SCALE)
         b["defines"].append((local_id, stable_key, path, source, value_type, unit, kind, scale, r.u32()))
@@ -771,8 +776,11 @@ def decode_block(buf, records):
         need(flags < 8 and flags >> 1 != 3, f"bad anchor flags {flags}")
         b["anchors"].append((mono, utc, source, quality, bool(flags & 1), flags >> 1))
     for _ in range(r.records()):
-        reason, lost_class = r.one_of(GAP_REASONS, "gap reason"), r.u8()
-        b["gaps"].append((reason, lost_class, r.u32(), r.u64(), r.u64(), r.u64(), r.u64()))
+        reason, lost_class = r.one_of(GAP_REASONS, "gap reason"), r.one_of(CLASSES, "lost class")
+        from_boot, start, end = r.u32(), r.u64(), r.u64()
+        # The start is on from_boot's clock and the end on the block's: only within one boot do they compare.
+        need(from_boot != b["boot"] or start <= end, "a gap that ends before it starts")
+        b["gaps"].append((reason, lost_class, from_boot, start, end, r.u64(), r.u64()))
     for _ in range(r.records()):
         mono, utc, kind, text = r.u64(), r.u64(), r.one_of(ENTRY_KINDS, "entry kind"), r.string()
         need(len(text.encode()) <= MAX_ENTRY_TEXT, "entry text over 1 KiB")
@@ -783,12 +791,15 @@ def decode_block(buf, records):
     for _ in range(r.count()):
         local_id = r.u32()
         one_encoding(previous is None or local_id >= previous[0], "a column with a lower local id than the previous column's")
-        value_type, n = r.one_of(VALUE_TYPES, "value type"), r.records()
+        value_type = r.one_of(VALUE_TYPES, "value type")
+        need(defined.get(local_id, value_type) == value_type, "a column whose value type is not its define's")
+        n = r.records()
         flag = r.one_of((0, 1), "column scale flag")
         scale = r.scale(value_type) if flag else None
         one_encoding(previous != (local_id, value_type, scale), "a column written like its signal's previous column")
         previous = (local_id, value_type, scale)
         times = [(b["base"] + t) % U64 for t in r.series(n)]
+        one_encoding(all(t <= u for t, u in zip(times, times[1:])), "a column's samples out of time order")
         values = [from_units(q, scale, value_type) for q in r.series(n)] if flag else r.raw(value_type, n)
         b["columns"].append((local_id, value_type, scale, list(zip(times, values))))
     need(r.pos == len(buf), "data after the block")

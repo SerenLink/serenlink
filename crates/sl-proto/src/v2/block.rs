@@ -9,26 +9,35 @@
 //! never written with the value type and scale of its signal's previous column: the encoder
 //! sorts the columns and merges such a column into that one, and the decoder refuses a column
 //! whose local id is lower than the previous column's, or written like it with the same local
-//! id. A blob holds at most [`MAX_BLOB`] bytes.
+//! id. A column's samples are in time order, those of one time in the order given: the encoder
+//! sorts them, after merging, and the decoder refuses a column out of order. A blob holds at
+//! most [`MAX_BLOB`] bytes.
+//! A block may not contradict itself: a local id has at most one define in it, a column has its
+//! define's value type, when the block holds that define (one in an earlier block is out of a
+//! block decoder's reach), a gap's lost class is a class id, and a gap from the block's own
+//! boot does not end before it starts (two boots' clocks are not comparable).
 //! Defines carry `scale` (only on a float signal, within [`MAX_SCALE`]) and `heartbeat_ms`
 //! (spec 3.2); anchors carry validity and leap flags. Section 5 holds logbook entries (ADR
 //! 0015): service, crew, laid-up periods, incidents and notes, signed and receipted like
 //! instrument data.
 //!
 //! The encoder refuses whatever the decoder would refuse, with the error the decoder gives
-//! first for it, before writing anything (`Block::encode`): a define's scale, entry text and
-//! attachments over their caps, a blob over its cap, more records than a `u32` counts. It
-//! also refuses a sample whose value is not its column's type (spec 3.1: a column holds one
-//! value type), which no bytes can hold, as `BadTag` of the column's value type. Any other
-//! block is written so it decodes: a column scale it cannot write is written raw, columns are
-//! written stably sorted by local id, and a column written like its signal's previous column
-//! is merged into it.
+//! first for it, before writing anything (`Block::encode`): a define's scale, a block that
+//! contradicts itself as above, entry text and attachments over their caps, a blob over its
+//! cap, more records than a `u32` counts. It also refuses a sample whose value is not its
+//! column's type (spec 3.1: a column holds one value type), which no bytes can hold, as
+//! `BadTag` of the column's value type. Any other block is written so it decodes: a column
+//! scale it cannot write is written raw, columns are written stably sorted by local id, a
+//! column written like its signal's previous column is merged into it, and each column's
+//! samples are then stably sorted by time.
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
 use super::bitpack::{pack, unpack, unzigzag, zigzag};
 use crate::error::DecodeError;
+use crate::ids::Class;
 use crate::record::{AnchorSource, Gap, GapReason, Kind};
 use crate::value::{Value, ValueType};
 use crate::varint::{get_u64, put_u64};
@@ -125,6 +134,7 @@ pub struct Column {
     /// adjacent or not) is merged into that column by `encode`, which writes the columns
     /// stably sorted by local id.
     pub scale: Option<i8>,
+    /// (monotonic ms, value). `encode` writes them stably sorted by time.
     pub samples: Vec<(u64, Value)>,
 }
 
@@ -201,6 +211,40 @@ fn from_units_exact(q: i64, scale: i8, value_type: ValueType) -> Option<Value> {
 fn scale_fits(scale: i8, value_type: ValueType) -> bool {
     (-MAX_SCALE..=MAX_SCALE).contains(&scale)
         && matches!(value_type, ValueType::F32 | ValueType::F64)
+}
+
+/// The value type each define of a block gives its signal, by local id.
+type Defined = BTreeMap<u32, ValueType>;
+
+/// Refuse a second define of one local id, identical or not.
+fn check_define(defined: &Defined, local_id: u32) -> Result<(), DecodeError> {
+    if defined.contains_key(&local_id) {
+        return Err(DecodeError::Inconsistent);
+    }
+    Ok(())
+}
+
+/// Refuse a column whose value type is not its signal's define's, if the block holds it.
+fn check_column(defined: &Defined, local_id: u32, t: ValueType) -> Result<(), DecodeError> {
+    if defined.get(&local_id).is_some_and(|d| *d != t) {
+        return Err(DecodeError::Inconsistent);
+    }
+    Ok(())
+}
+
+fn check_lost_class(class: u8) -> Result<(), DecodeError> {
+    Class::from_u8(class)
+        .map(|_| ())
+        .ok_or(DecodeError::BadTag(class))
+}
+
+/// Refuse a gap that ends before it starts, in a block of boot `boot_id`. Its start is on the
+/// clock of `from_boot` and its end on the block's, so they compare only within one boot.
+fn check_gap_range(boot_id: u32, from_boot: u32, from: u64, to: u64) -> Result<(), DecodeError> {
+    if from_boot == boot_id && from > to {
+        return Err(DecodeError::Inconsistent);
+    }
+    Ok(())
 }
 
 /// Take `n` records from what a block may still hold, as the decoder does for each count it
@@ -330,20 +374,23 @@ impl Block {
         }
     }
 
-    /// Append the block to `out`. What `decode_bounded` would refuse is refused with the
-    /// error it would give first, and `out` is left as it was: a define's scale beyond
-    /// [`MAX_SCALE`] (`-128` included, the byte for no scale) or on a signal that is not a
-    /// float (`BadTag` of the scale byte), entry text over [`MAX_ENTRY_TEXT`] bytes, more
-    /// than [`MAX_ATTACHMENTS`] attachments or a blob over [`MAX_BLOB`] (`BadLength`), more
-    /// than `u32::MAX` records (`TooManyRecords`). So is a sample whose value is not its
-    /// column's type, which `push_sample` never builds but a column built by hand can
-    /// (`BadTag` of the column's value type, in the decoder's order: at the samples of the
-    /// column it is written in, in sample order). Columns are written stably sorted by local
-    /// id, so a block decodes with its signals in that order, each signal's columns in the
-    /// order given. A column written with the value type and scale of its signal's previous
-    /// column, adjacent or not (built by hand, or kept apart by `push_sample` but both written
-    /// raw), is written as part of that column, which decodes as both columns' samples in
-    /// order.
+    /// Append the block to `out`. What `decode_bounded` would refuse is refused with the error
+    /// it would give first, and `out` is left as it was: a define's scale beyond [`MAX_SCALE`]
+    /// (`-128` included, the byte for no scale) or on a signal that is not a float (`BadTag`
+    /// of the scale byte), a gap's lost class over 2 (`BadTag`), two defines of one local id,
+    /// a column of another value type than its signal's define in this block or a gap from the
+    /// block's boot that ends before it starts (`Inconsistent`), entry text over
+    /// [`MAX_ENTRY_TEXT`] bytes, more than [`MAX_ATTACHMENTS`] attachments or a blob over
+    /// [`MAX_BLOB`] (`BadLength`), more than `u32::MAX` records (`TooManyRecords`). So is a
+    /// sample whose value is not its column's type, which `push_sample` never builds but a
+    /// column built by hand can (`BadTag` of the column's value type, in the decoder's order:
+    /// at the samples of the column it is written in, in the order they are written). Columns
+    /// are written stably sorted by local id, so a block decodes with its signals in that
+    /// order, each signal's columns in the order given. A column written with the value type
+    /// and scale of its signal's previous column, adjacent or not (built by hand, or kept
+    /// apart by `push_sample` but both written raw), is written as part of that column. Each
+    /// column's samples, once merged, are written stably sorted by time, so one late sample
+    /// never makes a block impossible to write.
     pub fn encode(&self, out: &mut Vec<u8>) -> Result<(), DecodeError> {
         let runs = runs(&self.columns);
         self.check(&runs, u64::from(u32::MAX))?;
@@ -401,11 +448,9 @@ impl Block {
 
         put_u64(out, runs.len() as u64);
         for run in &runs {
-            let first = &run.columns[0];
-            let samples = || run.columns.iter().flat_map(|c| &c.samples);
-            put_u64(out, u64::from(first.local_id));
-            out.push(first.value_type as u8);
-            put_u64(out, samples().count() as u64);
+            put_u64(out, u64::from(run.local_id));
+            out.push(run.value_type as u8);
+            put_u64(out, run.samples.len() as u64);
             match &run.scaled {
                 Some((scale, _)) => {
                     out.push(1);
@@ -413,13 +458,15 @@ impl Block {
                 }
                 None => out.push(0),
             }
-            let times: Vec<i64> = samples()
+            let times: Vec<i64> = run
+                .samples
+                .iter()
                 .map(|(t, _)| t.wrapping_sub(self.base_mono_ms) as i64)
                 .collect();
             put_series(out, &times);
             match &run.scaled {
                 Some((_, units)) => put_series(out, units),
-                None => encode_raw(out, first.value_type, samples()),
+                None => encode_raw(out, run.value_type, &run.samples),
             }
         }
         Ok(())
@@ -433,7 +480,10 @@ impl Block {
     fn check(&self, runs: &[Run<'_>], max_records: u64) -> Result<(), DecodeError> {
         let mut left = max_records;
         take_records(&mut left, self.defines.len() as u64)?;
+        let mut defined = Defined::new();
         for d in &self.defines {
+            check_define(&defined, d.local_id)?;
+            defined.insert(d.local_id, d.value_type);
             if let Some(s) = d.scale
                 && !scale_fits(s, d.value_type)
             {
@@ -442,6 +492,10 @@ impl Block {
         }
         take_records(&mut left, self.anchors.len() as u64)?;
         take_records(&mut left, self.gaps.len() as u64)?;
+        for g in &self.gaps {
+            check_lost_class(g.lost_class)?;
+            check_gap_range(self.boot_id, g.from_boot, g.from_mono_ms, g.to_mono_ms)?;
+        }
         take_records(&mut left, self.entries.len() as u64)?;
         for e in &self.entries {
             if e.text.len() > MAX_ENTRY_TEXT || e.attachments.len() > MAX_ATTACHMENTS {
@@ -449,14 +503,13 @@ impl Block {
             }
         }
         for run in runs {
-            let samples = run.columns.iter().flat_map(|c| &c.samples);
-            take_records(&mut left, samples.clone().count() as u64)?;
-            // A run's columns share one value type. A value of another type cannot be
-            // written: `encode_raw` would write it as a zero of the column's type.
-            let value_type = run.columns[0].value_type;
-            for (_, v) in samples {
-                if v.value_type() != value_type {
-                    return Err(DecodeError::BadTag(value_type as u8));
+            check_column(&defined, run.local_id, run.value_type)?;
+            take_records(&mut left, run.samples.len() as u64)?;
+            // A value of another type than the run's cannot be written: `encode_raw` would
+            // write it as a zero of that type.
+            for (_, v) in &run.samples {
+                if v.value_type() != run.value_type {
+                    return Err(DecodeError::BadTag(run.value_type as u8));
                 }
                 if matches!(v, Value::Blob(b) if b.len() > MAX_BLOB) {
                     return Err(DecodeError::BadLength);
@@ -474,8 +527,12 @@ impl Block {
         };
         let mut block = Block::new(r.boot()?, r.u32()?, r.u64()?);
 
+        // Each rule is checked as soon as what it is about has been read, so the first broken
+        // gives the error (spec 3.1), and `check` follows the same order.
+        let mut defined = Defined::new();
         for _ in 0..r.records()? {
             let local_id = r.u32()?;
+            check_define(&defined, local_id)?;
             let stable_key = r.u64()?;
             let path = r.string()?;
             let source = r.u64()?;
@@ -485,6 +542,7 @@ impl Block {
             let kind = Kind::from_u8(kind).ok_or(DecodeError::BadTag(kind))?;
             let scale = r.scale_byte(value_type)?;
             let heartbeat_ms = r.u32()?;
+            defined.insert(local_id, value_type);
             block.defines.push(Define {
                 local_id,
                 stable_key,
@@ -527,12 +585,18 @@ impl Block {
         for _ in 0..r.records()? {
             let reason = r.u8()?;
             let reason = GapReason::from_u8(reason).ok_or(DecodeError::BadTag(reason))?;
+            let lost_class = r.u8()?;
+            check_lost_class(lost_class)?;
+            let from_boot = r.u32()?;
+            let from_mono_ms = r.u64()?;
+            let to_mono_ms = r.u64()?;
+            check_gap_range(block.boot_id, from_boot, from_mono_ms, to_mono_ms)?;
             block.gaps.push(Gap {
                 reason,
-                lost_class: r.u8()?,
-                from_boot: r.u32()?,
-                from_mono_ms: r.u64()?,
-                to_mono_ms: r.u64()?,
+                lost_class,
+                from_boot,
+                from_mono_ms,
+                to_mono_ms,
                 lost_first_seq: r.u64()?,
                 lost_records: r.u64()?,
             });
@@ -577,6 +641,7 @@ impl Block {
                 return Err(DecodeError::NonCanonical);
             }
             let value_type = r.value_type()?;
+            check_column(&defined, local_id, value_type)?;
             let n = r.records()?;
             let scale = match r.u8()? {
                 0 => None,
@@ -600,6 +665,10 @@ impl Block {
                 .into_iter()
                 .map(|t| base.wrapping_add(t as u64))
                 .collect();
+            // The encoder would have sorted them.
+            if !times.is_sorted() {
+                return Err(DecodeError::NonCanonical);
+            }
             let values = match scale {
                 Some(s) => r
                     .series(n)?
@@ -623,17 +692,36 @@ impl Block {
     }
 }
 
-/// Columns of one signal written alike: one local id, value type and scale as written
-/// (`scaled` gives it, with the units when the run is scaled). The encoder writes a run as one
-/// column.
+/// Columns of one signal written alike, as the one column the encoder writes them as: one local
+/// id, value type and scale as written (`scaled` gives it, with the units, one a sample, when
+/// the run is scaled), and all their samples in time order.
 struct Run<'a> {
-    columns: Vec<&'a Column>,
+    local_id: u32,
+    value_type: ValueType,
     scaled: Option<(i8, Vec<i64>)>,
+    samples: Vec<&'a (u64, Value)>,
+}
+
+impl Run<'_> {
+    /// Stably sort the samples by time, their units with them.
+    fn sort_by_time(&mut self) {
+        if self.samples.is_sorted_by_key(|s| s.0) {
+            return;
+        }
+        if let Some((_, units)) = &mut self.scaled {
+            let mut both: Vec<_> = self.samples.iter().copied().zip(units.drain(..)).collect();
+            both.sort_by_key(|(s, _)| s.0);
+            (self.samples, *units) = both.into_iter().unzip();
+        } else {
+            self.samples.sort_by_key(|s| s.0);
+        }
+    }
 }
 
 /// The runs `encode` writes, in its order: the columns stably sorted by local id, so each
 /// signal's are together and in the order given, and a column written like its signal's
-/// previous run (adjacent once sorted) joined to it.
+/// previous run (adjacent once sorted) joined to it; then each run's samples stably sorted by
+/// time.
 fn runs(columns: &[Column]) -> Vec<Run<'_>> {
     let mut sorted: Vec<&Column> = columns.iter().collect();
     sorted.sort_by_key(|c| c.local_id);
@@ -642,10 +730,9 @@ fn runs(columns: &[Column]) -> Vec<Run<'_>> {
         let scaled = scaled(c);
         if let Some(run) = runs
             .last_mut()
-            .filter(|r| r.columns[0].local_id == c.local_id)
+            .filter(|r| (r.local_id, r.value_type) == (c.local_id, c.value_type))
         {
             let merged = match (&mut run.scaled, scaled.as_ref()) {
-                _ if run.columns[0].value_type != c.value_type => false,
                 (None, None) => true,
                 (Some((a, units)), Some((b, more))) if a == b => {
                     units.extend_from_slice(more);
@@ -654,25 +741,25 @@ fn runs(columns: &[Column]) -> Vec<Run<'_>> {
                 _ => false,
             };
             if merged {
-                run.columns.push(c);
+                run.samples.extend(&c.samples);
                 continue;
             }
         }
         runs.push(Run {
-            columns: vec![c],
+            local_id: c.local_id,
+            value_type: c.value_type,
             scaled,
+            samples: c.samples.iter().collect(),
         });
     }
+    runs.iter_mut().for_each(Run::sort_by_time);
     runs
 }
 
 /// `samples` raw, as `value_type`. `check` has refused any sample of another type; the
 /// fallbacks for one (a zero of the column's type) only keep this total.
-fn encode_raw<'a>(
-    out: &mut Vec<u8>,
-    value_type: ValueType,
-    samples: impl Iterator<Item = &'a (u64, Value)>,
-) {
+fn encode_raw(out: &mut Vec<u8>, value_type: ValueType, samples: &[&(u64, Value)]) {
+    let samples = samples.iter();
     match value_type {
         ValueType::F64 => {
             let mut prev = 0u64;
@@ -998,7 +1085,7 @@ mod tests {
         b.columns = vec![ints(1, 2, false), ints(2, 3, false), ints(1, 2, true)];
         let merged = runs(&b.columns);
         assert_eq!(merged.len(), 2);
-        assert_eq!(merged[0].columns.len(), 2);
+        assert_eq!(merged[0].samples.len(), 4);
         // Signal 1's four samples overflow an allowance of 3, before signal 2's are counted.
         assert_eq!(b.check(&merged, 3), Err(DecodeError::TooManyRecords));
         // With 4, signal 1's Bool is read before signal 2's three samples overflow it.
