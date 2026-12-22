@@ -164,7 +164,7 @@ of a frame or device certificate.
 | Device key | Ed25519 | as above |
 | Appliance TLS chain | ECDSA P-256 | X.509, outside COSE (section 5.2) |
 
-SLH-DSA public keys are COSE_Keys of the Algorithm Key Pair (AKP) type that RFC 9964 defines for ML-DSA and the SLH-DSA draft reuses (`SEC/D53_Draft-COSE-SLH-DSA-11.md §9`, `SEC/D52_RFC-9964-ML-DSA-For-COSE.md §7`).
+An SLH-DSA public key is carried as its raw 32 bytes, a byte string, in the trust store (section 1.5), not as a COSE_Key; the Algorithm Key Pair (AKP) COSE_Key that RFC 9964 defines for ML-DSA and the SLH-DSA draft reuses (`SEC/D53_Draft-COSE-SLH-DSA-11.md §9`, `SEC/D52_RFC-9964-ML-DSA-For-COSE.md §7`) is not used in format 2.
 
 Sizes: SLH-DSA-SHA2-128s public key 32 B, signature 7,856 B (`SEC/D19_FIPS-205-SLH-DSA.pdf p.53`).
 Measured in `docs/reviews/2026-12-03-rationale-review/11-pq-signatures.md`: verify 0.1 ms native,
@@ -198,12 +198,12 @@ payload must fit):
 |---|---|
 | `version` | strictly increasing |
 | `fresh_until` | UTC; a device treats the store as stale after it, and checks against time not supplied by the gateway (GNSS anchors), section 3.1 |
-| `release_keys` | `[{ed25519_pub, slhdsa_pub, roles, valid_from?, valid_until?}]`, up to 6; roles: `trust`, `firmware`, `tables`, `config`, `identity`, `log`. A key holding `log` holds no other role: it is the online log key (section 3.5), never a release key. Only a log key carries a validity window (UTC ms), which bounds the checkpoints it may sign; a window on any other key is refused, since nothing would hold it. A `valid_from` of 0 is written by leaving the field out. A `valid_until` below the `valid_from` (a window that ends before it starts) is refused as malformed. No two keys share a half |
-| `thresholds` | per role, between 1 and the number of keys holding that role; 1 today |
+| `release_keys` | `[{ed25519_pub, slhdsa_pub, roles, valid_from?, valid_until?}]`, up to 6; roles: `trust`, `firmware`, `tables`, `config`, `identity`, `log`. A key holding `log` holds no other role: it is the online log key (section 3.5), never a release key. Only a log key carries a validity window (UTC ms), which bounds the checkpoints it may sign; a window on any other key is refused, since nothing would hold it. The window is optional: a log key with no `valid_from` starts at 0, one with no `valid_until` never ends, and a log key with neither is unbounded. A `valid_from` of 0 is written by leaving the field out. A `valid_until` below the `valid_from` (a window that ends before it starts) is refused as malformed. `roles` is a bit set that is never 0 and sets no bit other than the six roles'. No two keys share a half (the Ed25519 half, or the SLH-DSA half, of another entry), refused as malformed |
+| `thresholds` | per role, between 1 and the number of keys holding that role, so every one of the five roles must be held by at least one key; a threshold of 0, or above the keys holding the role, is refused as malformed; 1 today |
 | `min_identity_serial`, `identity_floor`, `revoked_identity_serials` | identity certificate revocation. `revoked_identity_serials`, up to 64, strictly ascending, are revoked whatever the time. `identity_floor`, optional, is a list of 1 to 32 steps `[serial, from_ms]` above `min_identity_serial`, and the two read as one floor, `[[min_identity_serial, 0]] ++ identity_floor`, under the rules of `device_floor` below: an identity serial is revoked from the `from_ms` of the first step whose serial is above it, so below `min_identity_serial` whatever the time, and above the last step the floor does not revoke it. The time compared is the receipted registration time of the device certificate the identity signed: device certificates registered before the step keep their standing, and so do their devices' later frames; without a proven time the identity is refused (ADR 0018) |
 | `revoked_devices`, `device_floor` | device certificate revocation. `revoked_devices` is `[[serial, from_ms]]`, up to 256, strictly ascending by serial, each revocation effective from `from_ms`. `device_floor`, optional, is a list of 1 to 32 steps `[serial, from_ms]`, strictly ascending in serial and in `from_ms`, the first serial at least 1: a device serial is revoked from the `from_ms` of the first step whose serial is above it, as if it were listed with that time, and above the last step the floor does not revoke it; absent, there is no floor. Frames registered before a revocation's or the floor's `from_ms` keep their standing, which only a receipted registration time can show; without one the device is refused. 32 steps, one a year, compact revocations for 32 years before two steps must merge |
 | `min_full_version` | the oldest protocol version given full service (section 4.3) |
-| `appliance_tls_root` | DER, ECDSA P-256 (section 5.2); absent until the appliance exists |
+| `appliance_tls_root` | DER, ECDSA P-256 (section 5.2); absent until the appliance exists; 1 to 2,048 bytes (empty is malformed, longer is over a size cap). The store checks the length, not the DER |
 
 A store has one encoding: the same keys and the same listed revocations are written one way only. An
 explicit `valid_from` of 0, an empty `device_floor` or one with a step at serial 0 (which revokes
@@ -243,17 +243,17 @@ and the website, and given to insurers with the verifier), never taken from the 
 follows each successor in turn.
 
 **Release manifest** (cap 32 KiB, was 10 KiB; a threshold above 1 needs several hybrid signatures of about 7.9 KB each): kind, version, hardware id, size, SHA-256 of the body, the
-protocol versions the firmware speaks, `fresh_until` for tables and config. A version not above
+protocol versions the firmware speaks (1 to 16, each below 2^32), `fresh_until` for tables and config. The hardware id is 1 to 64 bytes, and the size at least 1. A version not above
 the installed one is refused (anti-rollback). A trust-store artifact is capped at the trust
 store's 33 KiB.
 
 **Server identity certificate** (cap 32 KiB, was 10 KiB, and 1 KiB before; the same reason as the manifest's): identity public key, hostnames (up to
-8), serial, scope (the hardware ids it may serve; none means any). A scoped identity cannot
+8, each 1 to 253 bytes, and at least one), serial, scope (the hardware ids it may serve, up to 16, each 1 to 64 bytes; none means any). A scoped identity cannot
 vouch for a device certificate whose hardware id is outside its scope. Fleets are not part of the
 scope in format 2; if they come, it is as an optional payload key omitted when empty, so
 certificates without fleets stay valid on every device.
 
-**Device certificate** (cap 1 KiB, new): device public key, device id, hardware id, serial,
+**Device certificate** (cap 1 KiB, new): device public key, device id, hardware id (1 to 64 bytes), serial,
 issued by the server identity key at pairing. Serials are assigned in ascending order at pairing
 and are unique across every identity under the trust store chain, so a lower serial is an older
 certificate: the `device_floor` relies on it. It binds a device, not a boat: resale changes the
@@ -356,13 +356,13 @@ removes most of the 37 % repeated rows seen in `sl` (memory: sl dedup later).
 ### 3.3 Frames: upload, acknowledgement and signature
 
 A **frame** carries one class's sealed blocks: up to 60 s of them, plus any backlog, up to
-256 KiB before compression and 65,536 records in all. It is a COSE_Sign1 signed by the device key:
+256 KiB before compression and 65,536 records in all; the signed frame, whole, is at most 264 KiB (the 256 KiB plus 8 KiB for the framing, header and signature). It is a COSE_Sign1 signed by the device key:
 
 - protected header: `alg`, `kid`, content type `frame`;
 - payload: a CBOR header, then the blocks.
 
 Frame header fields: device id, epoch, class, first and end sequence, the chain hash before the
-first block and after the last, compression id, the boot ids covered.
+first block and after the last, compression id, the boot ids covered (1 to 16, each below 2^32).
 
 - **Compression** is applied to the concatenated blocks: zstd on Linux and in the plugin; none on
   the appliance until ruzstd is measured on the board.
@@ -435,12 +435,12 @@ receipted, and against SerenLink only once anchored and the anchor's time-stamps
   checkpoint with its payload detached and an inclusion proof `[tree_size, leaf_index, path]`
   under `vdp` 396. They are built on demand, never stored per frame.
 - **Evidence.** A frame presented as evidence carries in its unprotected header two receipts
-  (label 394), one per half of the same log key from one hourly checkpoint, and its
+  (label 394), one per half of the same log key from one hourly checkpoint, the Ed25519 half first and the SLH-DSA half second (the other order is refused as not in deterministic encoding), and its
   `registered_ms` (label `-65_541`). Both must verify (the hybrid rule of 1.4). The device
   certificate comes the same way, receipted under the same checkpoint and registered no later
   than the frame; with them come the identity certificate, the trust store chain from the
-  pinned root and, once anchored, the **anchor**: the daily checkpoint signed by both halves, a
-  consistency proof from the evidence's checkpoint to it, and the RFC 3161 tokens over
+  pinned root and, once anchored, the **anchor**: the daily checkpoint signed by both halves, Ed25519 first and SLH-DSA second (as in a receipt), a
+  consistency proof from the evidence's checkpoint to it, and two to four RFC 3161 tokens over
   SHA-256 of `[tree_size, checkpoint_ms, root]`.
 - **Time ordering.** `registered_ms` is no later than the checkpoint's time, and the checkpoint
   no later than the anchor's. A checkpoint outside its log key's validity window is refused.
@@ -454,7 +454,7 @@ receipted, and against SerenLink only once anchored and the anchor's time-stamps
   repository of checkpoints. After that, rewriting the past contradicts a published, independently
   timed checkpoint.
 - **Log key.** A hybrid pair like a release key, held online by the gateway, listed in the trust
-  store with the `log` role only and a validity window, so it is rotated by a signed store
+  store with the `log` role only and, as a rule, a validity window (optional: a log key without one is unbounded, section 1.5), so it is rotated by a signed store
   update. A retired log key stays listed, with its window closed, while its receipts may be
   presented: a stolen retired key cannot sign a checkpoint dated after its window.
 - **Privacy.** Published checkpoints reveal the log's size over time and nothing else
@@ -508,7 +508,7 @@ versions).
 
 ### 5.1 Hardware id
 
-A registered string: `pi-linux-arm64`, `pi-linux-armv7`, `signalk-wasm`, `esp32s3-v1`, …. It is
+A registered string of 1 to 64 bytes: `pi-linux-arm64`, `pi-linux-armv7`, `signalk-wasm`, `esp32s3-v1`, …. It is
 in `Hello`, the device certificate, release manifests and the server's registry. Releases are
 versioned per (kind, hardware); a device refuses a manifest for another hardware id.
 
@@ -556,6 +556,11 @@ its current trust and artifacts:
 - over a size cap;
 - a validity window on a trust store key without the `log` role (section 1.5), refused as
   malformed; so is a window that ends before it starts (`valid_until` below `valid_from`);
+- a trust store with a key half shared between two entries, a `roles` of 0 or with an unknown
+  bit, a `log` key holding another role, no release key, or a threshold of 0 or above the number
+  of keys holding its role (so a role no key holds), all refused as malformed (section 1.5);
+  more than 6 keys, more than 64 revoked identities, more than 256 revoked devices, more than 32
+  steps in a floor, or an appliance TLS root over 2,048 bytes, refused as over a size cap;
 - a trust store successor that revokes less than the current store: a lower
   `min_identity_serial`, a revoked identity serial dropped at or above the successor's
   `min_identity_serial`, a successor's identity floor or `device_floor` that revokes some serial
@@ -582,7 +587,7 @@ its current trust and artifacts:
 **Receipts.** Inclusion proof that does not reach the signed root, leaf index not below tree
 size, tree size or time not matching the checkpoint's protected header, a log key not in the
 trust store or holding another role, a checkpoint outside its log key's window, only one half of
-a hybrid log key, a registration after its checkpoint, a device certificate not receipted under
+a hybrid log key, a receipt pair or an anchor's checkpoints with the SLH-DSA half before the Ed25519 half (section 3.5), a registration after its checkpoint, a device certificate not receipted under
 the same checkpoint before the frame, an identity revoked (listed, or by the identity floor) at or
 before the device certificate's registration, a device revoked (listed, or below the store's
 `device_floor`) at or before the registration, or an anchor that is not a later checkpoint
