@@ -143,7 +143,9 @@ git commit -m "sl-server-core: the server state machine, ported from v2 on proto
 
 - [ ] **Step 1: Copy the in-memory part**
 
-Follow the port notes, Task 2. What comes across is the boat, the world, the reference server, the adapter for `sl-server-core` and the generic tests, on in-memory storage only. The generic tests stay reachable from another crate, so that another store can run them.
+Follow the port notes, Task 2. What comes across is the boat, the world, the reference server, the adapter for `sl-server-core` and the generic tests, on in-memory storage only. The generic tests stay as they are, private functions in `tests/*.rs`.
+
+> **Amended 2026-12-22 (#161, owner's decision).** This step said another crate can reach the generic tests. It cannot yet: they are private functions in `tests/*.rs`. Slice B moves them into a module it can import, so that another store can run them.
 
 Add `crates/sl-sim` to `members` in the root `Cargo.toml`. `crates/sl-sim/Cargo.toml`:
 
