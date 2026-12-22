@@ -1146,6 +1146,23 @@ class Nesting(unittest.TestCase):
         raises(self, "indefinite length or reserved CBOR head", ve.payload_map, b"\x9f\x00\xff", "x", ())
         raises(self, "indefinite length or reserved CBOR head", ve.payload_map, b"\xa1\x19\x03\xe8\x1c", "x", ())
 
+    def test_a_whole_cose_object_and_each_header_is_bounded(self):
+        # As v2_signed.rs and v2_evidence.rs: the object's tag, array and unprotected map are the
+        # first three levels; a protected header's map, and an inclusion proof, the first one.
+        deep, body = lambda n: b"\x81" * n + b"\x00", protected()
+        for tag, head in ((18, b"\xd2\x84"), (98, b"\xd8\x62\x84")):
+            def signed(n):
+                return head + cbor2.dumps(body) + b"\xa1\x19\x03\xe8" + deep(n) + b"\x40\x40"
+            with self.subTest(tag=tag):
+                self.assertEqual(ve.untag(signed(13), tag)[0], body)
+                raises(self, "nested more than 16 levels", ve.untag, signed(14), tag)
+                raises(self, "nested more than 16 levels", ve.untag, signed(100_000), tag)
+        ve.canonical(nested(16))
+        for n in (17, 100_000):
+            raises(self, "nested more than 16 levels", ve.header, nested(n), "frame")
+            raises(self, "nested more than 16 levels", ve.open_sign, cose_sign([[nested(n), {}, b"s"]]), "trust-store", [], 1, 1)
+            raises(self, "nested more than 16 levels", ve.receipts_for, receipted(proof=deep(n)), lambda *_: [], [])
+
     def test_a_trust_store_extension_counts_from_the_store_map(self):
         # The store's own map is level 1, so an extension holds 15 levels at most.
         def deep(n):
@@ -1154,6 +1171,49 @@ class Nesting(unittest.TestCase):
         with self.assertRaises(ve.Refused) as e:
             ve.parse_store(store([key(1)], extra={1000: deep(16)}))
         self.assertIn("nested more than 16 levels", str(e.exception))
+
+
+def receipted(proof=None, registered=1):
+    """A statement whose two receipts each hold `proof`, given as raw CBOR: a frame's by default,
+    at leaf 2 of a tree of 3. Nothing in it is signed."""
+    proof = cbor2.dumps([3, 2, [bytes(32)]]) if proof is None else proof
+    receipt = statement(protected(CHECKPOINT, "receipt"), {ve.VDP: {-1: [proof]}}, None, b"s")
+    return statement(protected(), {ve.RECEIPTS: [receipt, receipt], ve.REGISTERED_MS: registered}, b"\xa0", b"s")
+
+
+class OnlyRefused(unittest.TestCase):
+    """What cbor2 cannot read or write is refused: none of its errors leaves a parsing function."""
+
+    MALFORMED = {
+        "text that is not UTF-8": b"\x61\xff", "false in two bytes": b"\xf8\x14", "a reserved simple value": b"\xfc",
+        "a bignum over an integer": b"\xc2\x00", "a break": b"\xff", "a truncated head": b"\x19\x03", "nothing": b"",
+        "a truncated string": b"\x5b" + b"\xff" * 8, "a truncated array": b"\x9b" + b"\xff" * 8,
+    }
+
+    def parsers(self, x):
+        yield ve.canonical, x
+        yield ve.payload_map, b"\xa1\x19\x03\xe8" + x, "x", ()
+        yield ve.header, x, "frame"
+        yield ve.untag, x, 18
+        yield ve.open_sign1, statement(x, {}, b"", b""), "frame", bytes(32)
+        yield ve.open_sign, cose_sign([[x, {}, b"s"]]), "trust-store", [], ve.ROLE_TRUST, 1
+        yield ve.parse_store, cbor2.dumps(cbor2.CBORTag(98, [protected(kind="trust-store"), {}, x, []]))
+        yield ve.receipts_for, x, None, []
+        yield ve.receipts_for, receipted(proof=x), None, []
+
+    def test_malformed_cbor(self):
+        for what, x in self.MALFORMED.items():
+            for f, *args in self.parsers(x):
+                with self.subTest(what=what, f=f.__name__), self.assertRaises(ve.Refused):
+                    f(*args)
+
+    def test_any_error_of_cbor2(self):
+        parsers = list(self.parsers(protected()))
+        for call, error in (("loads", cbor2.CBORDecodeError), ("loads", cbor2.CBORDecodeEOF), ("dumps", cbor2.CBOREncodeError)):
+            with mock.patch.object(ve.cbor2, call, side_effect=error("no")):
+                for f, *args in parsers:
+                    with self.subTest(call=call, f=f.__name__), self.assertRaises(ve.Refused):
+                        f(*args)
 
 
 class Bignums(unittest.TestCase):
@@ -1171,8 +1231,8 @@ class Bignums(unittest.TestCase):
     def test_a_bignum_tag_over_anything_but_a_byte_string(self):
         for content in (b"\x00", b"\x60", b"\x80", b"\xa0", b"\xc2\x41\x01"):
             for tag in (b"\xc2", b"\xc3"):
-                with self.subTest(tag=tag, content=content), self.assertRaises(cbor2.CBORDecodeError):
-                    ve.payload_map(b"\xa1\x19\x03\xe8" + tag + content, "x", ())
+                with self.subTest(tag=tag, content=content):
+                    raises(self, "malformed CBOR", ve.payload_map, b"\xa1\x19\x03\xe8" + tag + content, "x", ())
 
     def test_leading_zeros_are_not_deterministic(self):
         for tag in (2, 3):
@@ -1201,8 +1261,7 @@ class IgnoredValues(unittest.TestCase):
         for x in (b"\xf4", b"\xf5", b"\xf6"):
             ve.payload_map(nested(1, leaf=x), "x", ())
         # false in two bytes is not well-formed (RFC 8949 3.3).
-        with self.assertRaises(cbor2.CBORDecodeError):
-            ve.payload_map(nested(1, leaf=b"\xf8\x14"), "x", ())
+        raises(self, "malformed CBOR", ve.payload_map, nested(1, leaf=b"\xf8\x14"), "x", ())
 
     def test_a_tag_other_than_2_or_3_is_opaque(self):
         # Its content is not checked against the tag, and the tag is kept as read: cbor2 would
