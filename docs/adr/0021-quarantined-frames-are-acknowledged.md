@@ -15,11 +15,11 @@ A frame can arrive as the device sent it and still be unacceptable: a bad signat
 
 ## Decision
 
-Keep the bytes, then acknowledge (the owner, 2026-12-22). A frame damaged on the way is not quarantined and is never acknowledged: the device still holds a good copy. A frame that does not fit the quarantine quota is not acknowledged either.
+Keep the bytes, then acknowledge (the owner, 2026-12-22). A frame damaged on the way is not quarantined and is never acknowledged: the device still holds a good copy. When a class's quarantine is full, the server grants that class no credit until kept frames are released, so nothing is discarded and nothing more is taken.
 
 ## Consequences
 
 - One bad frame cannot block a class. The kept bytes can be processed again after a fix.
 - The upload message repeats the frame's class, range and chain outside the signature, so that the mark can move past a frame that does not open.
 - A quarantined frame is not evidence until it opens.
-- A device that only ever sends bad frames fills its quota, then waits, and keeps its data.
+- A class that only ever sends bad frames fills its quota, then waits, and the device keeps its data. The other classes go on. If the device's log fills meanwhile, it evicts lower classes first, and declares it.

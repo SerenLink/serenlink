@@ -285,7 +285,8 @@ Session messages stay protobuf (`sl-proto/src/wire.rs`); field tags remain the c
 - `Welcome` states the chosen protocol version. Protocol 2 is this design.
 - Frames replace per-block batches in the upload and ack messages (section 3.3).
 - **Unknown values are skipped.** An unknown enum value or field in a session message is logged
-  and ignored, never a session error. (Signed objects are the opposite: section 1.2.)
+  and ignored, never a session error. One exception: an upload of an unknown class closes the
+  session, since the server can neither store nor acknowledge it. (Signed objects are the opposite: section 1.2.)
 
 ## 3. Data
 
@@ -466,7 +467,7 @@ removes most of the 37 % repeated rows seen in `sl` (memory: sl dedup later).
 ### 3.3 Frames: upload, acknowledgement and signature
 
 A **frame** carries one class's sealed blocks: up to 60 s of them, plus any backlog, up to
-256 KiB before compression and 65,536 records in all; the signed frame, whole, is at most 264 KiB (the 256 KiB plus 8 KiB for the framing, header and signature). It is a COSE_Sign1 signed by the device key:
+256 KiB before compression (each block's count and length included) and 65,536 records in all; the signed frame, whole, is at most 264 KiB (the 256 KiB plus 8 KiB for the header and signature). It is a COSE_Sign1 signed by the device key:
 
 - protected header: `alg`, `kid`, content type `frame`;
 - payload: a CBOR header, then the blocks.
@@ -481,7 +482,7 @@ first block and after the last, compression id, the boot ids covered (1 to 16, e
   held to one encoding, since a compressor's level and version may change it.
 - **Durability does not wait for the frame.** Each block is written and synced to the durable log
   when it seals, every 5 s, with its CRC and chain hash, as now. A power cut loses at most 5 s.
-  Blocks sealed but not yet framed are framed and signed at the next frame close after reboot;
+  Blocks are framed and signed when they are sent, those of an earlier boot included (ADR 0020);
   the time anchors inside carry the timeline, whenever the signature was made.
 - **Acknowledgement is per frame.** The committed and backed-up marks stay per sequence number.
 - **Signature binds the record.** Because the header carries the chain hashes and the blocks
@@ -628,7 +629,7 @@ Frozen forever, byte for byte, on every future server:
 
 - a minimal `Hello` (device id, protocol versions, hardware id, current versions);
 - the server identity proof (`2026-11-21-server-identity-proof-design.md`);
-- `UpdateRequired`, naming a release manifest;
+- `UpdateRequired`, naming the protocol versions the server speaks;
 - artifact download (offer and chunks, `MAX_CHUNK` 16 KiB).
 
 Their field tags are frozen and marked so in `wire.rs`. A device on any retired version can
@@ -751,9 +752,8 @@ consistent with the evidence's: the evidence is refused, with the reason.
 the header, a boot id in the header that no block uses, compressed blocks that are not exactly one
 zstd frame (section 3.3), refused as malformed, unknown codec or compression id: the server
 keeps the frame in quarantine exactly as received, raises an alert, and then acknowledges it, so
-that one bad frame never blocks the ones behind it (ADR 0021). A frame it cannot keep, past the
-quarantine quota, is not acknowledged; nor is one damaged on the way, which the upload message's
-own check shows. The server never guesses at a format it does not know. A block, or its framing, that is not in its one encoding is refused with the
+that one bad frame never blocks the ones behind it (ADR 0021). A frame damaged on the way, which the upload message's own check
+shows, is neither kept nor acknowledged. A class whose quarantine is full is granted no credit. The server never guesses at a format it does not know. A block, or its framing, that is not in its one encoding is refused with the
 reason of the list above (not in deterministic encoding); a block version other than 2 is an
 unknown codec, refused as unsupported, like an unknown compression id; any other block that does
 not decode is malformed.
