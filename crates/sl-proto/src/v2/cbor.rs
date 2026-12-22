@@ -43,6 +43,18 @@ pub fn encode(value: &Value) -> Vec<u8> {
     out
 }
 
+/// Strictly ascending, so neither out of order nor repeated: the one encoding of a list that
+/// acts as a set (spec 1.5). Numbers go by value, text bytewise over its UTF-8 (`str`'s order),
+/// never length first.
+pub(crate) fn ascending<T: PartialOrd + Copy>(mut items: impl Iterator<Item = T>) -> bool {
+    let mut prev = None;
+    items.all(|x| {
+        let ok = prev.is_none_or(|p| x > p);
+        prev = Some(x);
+        ok
+    })
+}
+
 /// A map value with its keys in ascending order. Keys must be distinct.
 pub fn map(mut fields: Vec<(u64, Value)>) -> Value {
     fields.sort_by_key(|(k, _)| *k);

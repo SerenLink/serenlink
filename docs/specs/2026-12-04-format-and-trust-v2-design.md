@@ -244,13 +244,19 @@ SHA-256 of SerenLink's first trust store, published out of band (on the public e
 and the website, and given to insurers with the verifier), never taken from the evidence; it then
 follows each successor in turn.
 
+**Lists that act as sets.** A server identity certificate's hostnames and its scope, a release
+manifest's protocol versions and a frame's boot ids (section 3.3) are sets, so each has one
+encoding: the list is strictly ascending, numbers by value and text bytewise over its UTF-8, with
+no length-first rule (`aa` comes before `b`). One out of order, or repeating an entry, is refused
+as non-canonical (section 7), by the decoder and the encoder alike: the encoder does not sort it.
+
 **Release manifest** (cap 32 KiB, was 10 KiB; a threshold above 1 needs several hybrid signatures of about 7.9 KB each): kind, version, hardware id, size, SHA-256 of the body, the
-protocol versions the firmware speaks (1 to 16, each below 2^32), `fresh_until` for tables and config. The hardware id is 1 to 64 bytes, and the size at least 1. A version not above
+protocol versions the firmware speaks (1 to 16, each below 2^32, strictly ascending), `fresh_until` for tables and config. The hardware id is 1 to 64 bytes, and the size at least 1. A version not above
 the installed one is refused (anti-rollback). A trust-store artifact is capped at the trust
 store's 33 KiB.
 
 **Server identity certificate** (cap 32 KiB, was 10 KiB, and 1 KiB before; the same reason as the manifest's): identity public key, hostnames (up to
-8, each 1 to 253 bytes, and at least one), serial, scope (the hardware ids it may serve, up to 16, each 1 to 64 bytes; none means any). A scoped identity cannot
+8, each 1 to 253 bytes, and at least one), serial, scope (the hardware ids it may serve, up to 16, each 1 to 64 bytes; none means any). The hostnames and the scope are each strictly ascending. A scoped identity cannot
 vouch for a device certificate whose hardware id is outside its scope. Fleets are not part of the
 scope in format 2; if they come, it is as an optional payload key omitted when empty, so
 certificates without fleets stay valid on every device.
@@ -364,7 +370,7 @@ A **frame** carries one class's sealed blocks: up to 60 s of them, plus any back
 - payload: a CBOR header, then the blocks.
 
 Frame header fields: device id, epoch, class, first and end sequence, the chain hash before the
-first block and after the last, compression id, the boot ids covered (1 to 16, each below 2^32).
+first block and after the last, compression id, the boot ids covered (1 to 16, each below 2^32, strictly ascending).
 
 - **Compression** is applied to the concatenated blocks: zstd on Linux and in the plugin; none on
   the appliance until ruzstd is measured on the board.
@@ -377,7 +383,9 @@ first block and after the last, compression id, the boot ids covered (1 to 16, e
   carry the anchors, a verifier checks content, order, continuity and time with one signature
   per frame.
 - **Header against blocks.** A verifier decodes every block: its record count must equal the
-  count the frame gives it, and its boot must be one the header lists.
+  count the frame gives it, and its boot must be one the header lists. Every boot id the header
+  lists must be the boot of at least one block: one that no block uses is refused as malformed,
+  like a block whose boot is not listed.
 - **Record cap.** The counts the frame gives its blocks sum to at most 65,536, and a verifier
   refuses a frame over it before decoding a block. Bytes alone cannot bound a frame: a packed
   run of equal values takes about a byte for any number of samples.
@@ -495,7 +503,8 @@ Frozen forever, byte for byte, on every future server:
 Their field tags are frozen and marked so in `wire.rs`. A device on any retired version can
 connect, check the server's identity, and fetch firmware; it cannot upload. A release manifest
 lists the protocol versions the firmware speaks (at least one: an empty list is refused as
-malformed, by the decoder and the encoder alike), so a device never installs firmware that cannot
+malformed, and one not strictly ascending as non-canonical (section 1.5), by the decoder and the
+encoder alike), so a device never installs firmware that cannot
 reach the server. The comparison against the versions the server speaks is the device's install
 step (`sl-core`, plan 2), not the decoder's: the format does not know which versions the server
 speaks.
@@ -588,7 +597,8 @@ its current trust and artifacts:
 - a protected header or payload not in deterministic encoding (a NaN other than `f97e00`
   included, section 1.2), or a varint not in its shortest form,
   or a bit-packed run not at its smallest width, or a trust store not in its one encoding
-  (section 1.5), or a block column written like its signal's previous column, or with a lower
+  (section 1.5), or a list that acts as a set (hostnames, scope, protocol versions, boot ids) not
+  strictly ascending (section 1.5), or a block column written like its signal's previous column, or with a lower
   `local_id` than the column before it (section 3.1);
 - a trust store chain that does not start at the pinned root.
 
@@ -603,7 +613,7 @@ size cap (section 3.5), or an anchor that is not a later checkpoint
 consistent with the evidence's: the evidence is refused, with the reason.
 
 **Frames.** Bad device signature, broken chain, a block whose record count or boot does not match
-the header, unknown codec or compression id: the server
+the header, a boot id in the header that no block uses, unknown codec or compression id: the server
 quarantines the frame as today and does not acknowledge it. The server never guesses at a format
 it does not know.
 

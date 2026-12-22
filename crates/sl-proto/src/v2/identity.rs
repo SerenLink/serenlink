@@ -1,6 +1,7 @@
 //! The server identity certificate (spec 1.5): the identity key, the hosts it may serve and
 //! its scope of hardware, certified by release keys holding the identity role. No expiry
-//! (ADR 0011): freshness and revocation come from the trust store.
+//! (ADR 0011): freshness and revocation come from the trust store. The hosts and the scope are
+//! sets: each list is strictly ascending, bytewise, or the certificate is `NonCanonical`.
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -27,11 +28,12 @@ pub struct IdentityCert {
     pub hardware_ids: Vec<String>,
 }
 
+/// A list of texts that acts as a set: strictly ascending, or `NonCanonical`.
 fn texts(values: &[Value], max_count: usize, max_len: usize) -> Result<Vec<String>, Refusal> {
     if values.len() > max_count {
         return Err(Refusal::TooLarge);
     }
-    values
+    let texts = values
         .iter()
         .map(|v| {
             let t = cbor::as_text(v)?;
@@ -40,7 +42,11 @@ fn texts(values: &[Value], max_count: usize, max_len: usize) -> Result<Vec<Strin
             }
             Ok(String::from(t))
         })
-        .collect()
+        .collect::<Result<Vec<_>, _>>()?;
+    if !cbor::ascending(texts.iter()) {
+        return Err(Refusal::NonCanonical);
+    }
+    Ok(texts)
 }
 
 impl IdentityCert {
@@ -77,8 +83,13 @@ impl IdentityCert {
         })
     }
 
-    /// No signer at all is `Malformed` (see [`signed::seal_multi`]).
+    /// No signer at all is `Malformed` (see [`signed::seal_multi`]). Hostnames or a scope out of
+    /// order or repeated are `NonCanonical`, as [`IdentityCert::from_payload`] refuses them:
+    /// they are never sorted here.
     pub fn sign(&self, signers: &[&ReleaseSecret]) -> Result<Vec<u8>, Refusal> {
+        if !cbor::ascending(self.hostnames.iter()) || !cbor::ascending(self.hardware_ids.iter()) {
+            return Err(Refusal::NonCanonical);
+        }
         signed::seal_multi(Kind::IdentityCert, self.to_payload(), signers)
     }
 

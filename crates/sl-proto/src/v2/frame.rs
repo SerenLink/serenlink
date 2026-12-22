@@ -76,6 +76,7 @@ pub struct FrameHeader {
     pub chain_before: ChainHash,
     pub chain_after: ChainHash,
     pub compression: Compression,
+    /// The boots the blocks come from: strictly ascending, each used by at least one block.
     pub boot_ids: Vec<u32>,
 }
 
@@ -100,9 +101,10 @@ pub struct Frame {
 
 /// Sign `blocks` as one frame. `header.end_seq` and `header.chain_after` are computed from
 /// the blocks; the values passed in are ignored. It refuses what `open` would refuse of the
-/// boot ids, as `Malformed`: none listed, more than 16, a block whose boot is not listed, or a
-/// block that does not name its boot (a wrong version byte, truncated, an overlong varint or
-/// a boot id over `u32`).
+/// boot ids: as `NonCanonical`, ids not strictly ascending (it does not sort them); as
+/// `Malformed`, none listed, more than 16, a block whose boot is not listed, a listed boot no
+/// block uses, or a block that does not name its boot (a wrong version byte, truncated, an
+/// overlong varint or a boot id over `u32`).
 pub fn seal(
     header: &FrameHeader,
     blocks: &[SealedBlock],
@@ -110,6 +112,9 @@ pub fn seal(
 ) -> Result<Vec<u8>, Refusal> {
     if blocks.is_empty() || header.boot_ids.is_empty() || header.boot_ids.len() > MAX_BOOT_IDS {
         return Err(Refusal::Malformed);
+    }
+    if !cbor::ascending(header.boot_ids.iter()) {
+        return Err(Refusal::NonCanonical);
     }
     let mut seq = header.first_seq;
     let mut chain = header.chain_before;
@@ -134,11 +139,12 @@ pub fn seal(
     if body.len() > MAX_FRAME_BLOCKS_BYTES {
         return Err(Refusal::TooLarge);
     }
-    for b in blocks {
-        let boot = boot_id(&b.encoded).map_err(|_| Refusal::Malformed)?;
-        if !header.boot_ids.contains(&boot) {
-            return Err(Refusal::Malformed);
-        }
+    let boots = blocks
+        .iter()
+        .map(|b| boot_id(&b.encoded).map_err(|_| Refusal::Malformed))
+        .collect::<Result<Vec<_>, _>>()?;
+    if boots.iter().any(|b| !header.boot_ids.contains(b)) || !all_used(&header.boot_ids, &boots) {
+        return Err(Refusal::Malformed);
     }
     let packed = compress(header.compression, &body).map_err(|_| Refusal::Unsupported)?;
     let payload = cbor::encode(&map(vec![
@@ -166,6 +172,12 @@ pub fn seal(
         return Err(Refusal::TooLarge);
     }
     Ok(signed::seal_one(Kind::Frame, payload, device))
+}
+
+/// Whether every boot id a header lists is the boot of at least one block: `used` holds the
+/// blocks' boots. The other way round, a block's boot being listed, is checked block by block.
+fn all_used(listed: &[u32], used: &[u32]) -> bool {
+    listed.iter().all(|b| used.contains(b))
 }
 
 fn varint(buf: &[u8], pos: &mut usize) -> Result<u64, Refusal> {
@@ -260,6 +272,9 @@ pub fn open(signed_frame: &[u8], device_public: &[u8; 32]) -> Result<Frame, Refu
             .map(|b| u32::try_from(cbor::as_u64(b)?).map_err(|_| Refusal::Malformed))
             .collect::<Result<Vec<_>, _>>()?,
     };
+    if !cbor::ascending(header.boot_ids.iter()) {
+        return Err(Refusal::NonCanonical);
+    }
     let body =
         decompress(compression, m.bytes(10)?, MAX_FRAME_BLOCKS_BYTES).map_err(|e| match e {
             DecodeError::Unsupported => Refusal::Unsupported,
@@ -308,6 +323,10 @@ pub fn open(signed_frame: &[u8], device_public: &[u8; 32]) -> Result<Frame, Refu
             .ok_or(Refusal::Malformed)?;
     }
     if blocks.is_empty() || seq != header.end_seq {
+        return Err(Refusal::Malformed);
+    }
+    let boots: Vec<u32> = decoded.iter().map(|b| b.boot_id).collect();
+    if !all_used(&header.boot_ids, &boots) {
         return Err(Refusal::Malformed);
     }
     if chain != header.chain_after {

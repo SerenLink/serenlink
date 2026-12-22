@@ -2124,6 +2124,8 @@ git commit -m "sl-proto: v2 trust store with roles, thresholds, freshness and lo
 
 > **Amended 2026-12-22 (#146, G23).** Spec 1.5 states the manifest's limits `from_payload` already enforces: a hardware id of 1 to 64 bytes, 1 to 16 protocol versions, a size of at least 1. Text only; no code changed.
 
+> **Amended 2026-12-22 (#145, G10, owner's decision of 2026-12-18).** `protocol_versions` is a set (spec 1.5): strictly ascending by value, or `NonCanonical`, by `from_payload` and `Manifest::sign` alike; `sign` does not sort. The check is Task 5's `ascending`, now generic and in `cbor.rs`. The test is `protocol_versions_are_strictly_ascending_for_decoder_and_encoder`.
+
 - [ ] **Step 1: Write the failing test**
 
 Create `crates/sl-proto/tests/v2_manifest.rs`:
@@ -2422,6 +2424,8 @@ git commit -m "sl-proto: v2 release manifests with hardware id, protocol version
 > **Amended 2026-12-22 (#41, owner's decision of 2026-12-15).** `MAX_IDENTITY_CERT_BYTES` is `32 * 1024`, not 10 KiB, as the manifest's cap (Task 6): the cap applies to the whole COSE_Sign, so two hybrid signers (about 16 KB) could never meet an identity threshold of 2. The code below still says `10 * 1024`; `identity.rs` is the reference. The tests are `an_identity_threshold_of_two_is_met_by_two_release_keys` and `an_identity_certificate_one_byte_over_32_kib_is_too_large` in `v2_certs.rs`.
 
 > **Amended 2026-12-22 (#146, G23).** Spec 1.5 states the certificate limits the code already enforces: 1 to 8 hostnames of 1 to 253 bytes, a scope of up to 16 hardware ids of 1 to 64 bytes, and a device certificate's hardware id of 1 to 64 bytes. Text only; no code changed.
+
+> **Amended 2026-12-22 (#145, G10, owner's decision of 2026-12-18).** An identity certificate's hostnames and its scope are sets (spec 1.5): each strictly ascending, bytewise over the UTF-8 and not length first, or `NonCanonical`, by `from_payload` and `IdentityCert::sign` alike; `sign` does not sort. The test is `hostnames_and_scope_are_strictly_ascending_for_decoder_and_encoder`.
 
 - [ ] **Step 1: Write the failing test**
 
@@ -3856,6 +3860,8 @@ git commit -m "sl-proto: block codec v2 with bit packing, decimal scaling, heart
 > **Amended 2026-12-18 (#122, owner's decision).** `verify_chain_at` gains a sixth parameter, `cert_registered_ms: Option<u64>`, the device certificate's proven registration time. It opens the identity with `IdentityCert::open_at` at that time (Task 7's #122 amendment), and `verify_chain` passes `None` for both times. The frame's `registered_ms` still governs device revocations. `a_third_party_checks_frame_device_identity_and_store` in `v2_frame.rs` runs an identity under an identity floor step: a certificate registered before the step stands whatever the frame's time.
 
 > **Amended 2026-12-22 (#146, G23).** Spec 3.3 states the limits the code already enforces: 1 to 16 boot ids, and a signed frame of at most 264 KiB (`MAX_FRAME_BYTES`, the 256 KiB of blocks plus 8 KiB). Text only; no code changed.
+
+> **Amended 2026-12-22 (#145, G10, owner's decision of 2026-12-18).** A header's boot ids are a set (spec 1.5, 3.3): `open` and `seal` refuse ids not strictly ascending as `NonCanonical`, where the #62 amendment above let `seal` take them in any order, and a listed boot id that no block uses as `Malformed`. `seal` does not sort them. The tests are `a_frames_boot_ids_are_strictly_ascending_and_all_used` and `seal_refuses_boot_ids_open_would_refuse`.
 
 - [ ] **Step 1: Write the failing test**
 
@@ -6005,6 +6011,8 @@ Check from Python: `tools/verify_evidence.py sl-proto/vectors $(cat sl-proto/vec
 
 > **Amended 2026-12-22 (#144, G19).** A comment on the `inclusion-proof` rule says leaf 0 is refused for a frame or device certificate (Task 12's amendment of the same date). The rule and the committed vectors are unchanged.
 
+> **Amended 2026-12-22 (#145, G10, owner's decision of 2026-12-18).** A CDDL comment states the rule for the lists that act as sets (hostnames, scope, protocol versions, boot ids), which CDDL cannot. No committed vector changes: each holds at most one entry per list.
+
 Create `crates/sl-proto/cddl/check.sh`:
 
 ```bash
@@ -6476,6 +6484,8 @@ It is written from the spec, not from the Rust: COSE Sig_structure (RFC 9052 §4
 > **Amended 2026-12-22 (#144, G19).** `receipts_for` refuses a frame or device certificate at leaf 0 ("leaf 0 is the genesis entry's"). The test is `LeafZero`.
 
 > **Amended 2026-12-22 (#140).** The verifier accepts, under an ignored key, a map whose keys Python counts as equal though CBOR does not (1 and `true`, 0 and `false`, 1 and 1.0), as spec 1.2 and Task 2's `decode` do: cbor2 put such a map in a dict, which dropped an entry, so it was refused as not deterministic. `read` now decodes arrays, maps and tags from the bytes and leaves cbor2 the integers, strings, bignums, floats and simple values; a map no dict can hold becomes `Pairs`, which is not a `dict`, so it is accepted as an ignored value and never read as one of the format's own maps. `Opaque` (the #114 amendment above) is gone, as `read` keeps every tag as read. Keys out of order or repeated are refused as before. The tests are `test_a_map_whose_keys_python_counts_as_equal`, `test_such_a_map_still_has_its_keys_in_order_and_once_each` and `test_such_a_map_never_passes_for_a_map_the_format_reads` in `IgnoredValues`.
+
+> **Amended 2026-12-22 (#145, G10, owner's decision of 2026-12-18).** The verifier refuses hostnames, a scope or boot ids not strictly ascending ("not in deterministic encoding: … not strictly ascending") and a boot id no block uses. It reads no release manifest. The checks on the two payloads move from `main` into `parse_identity` and `parse_frame`, so the tests (`OrderedSets`, `test_a_listed_boot_no_block_uses`) can reach them without signing.
 
 - [ ] **Step 1: Write the verifier**
 

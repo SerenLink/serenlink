@@ -333,8 +333,16 @@ def open_sign1(data, kind, public):
     return payload
 
 
-def ascending(serials):
-    return all(a < b for a, b in zip(serials, serials[1:]))
+def ascending(items):
+    return all(a < b for a, b in zip(items, items[1:]))
+
+
+def ordered_set(items, what):
+    """Spec 1.5: a list that acts as a set is strictly ascending, numbers by value and text
+    bytewise over its UTF-8, so it has one encoding."""
+    need(ascending([x.encode() if type(x) is str else x for x in items]),
+         f"not in deterministic encoding: {what} not strictly ascending")
+    return items
 
 
 def parse_store(signed):
@@ -808,7 +816,8 @@ def frame_blocks(frame):
 
 def check_blocks(frame):
     """Spec 3.3: every block decodes to the record count the frame gives it and a boot the header
-    lists, and the blocks give the header's end sequence and chain hash. Returns them decoded."""
+    lists, every boot it lists is some block's, and the blocks give the header's end sequence and
+    chain hash. Returns them decoded."""
     seq, chain, decoded = frame[4], frame[6], []
     for count, encoded in frame_blocks(frame):
         block = decode_block(encoded, count)
@@ -818,6 +827,8 @@ def check_blocks(frame):
         need(seq < U64, "sequence number over 64 bits")
         chain = sha(b"serenlink/v2/chain\0", chain, seq.to_bytes(8, "little"), count.to_bytes(4, "little"), sha(b"serenlink/v2/block\0", encoded))
         seq += count
+    unused = set(frame[9]) - {block["boot"] for block in decoded}
+    need(not unused, f"boot ids no block uses: {sorted(unused)}")
     need(seq == frame[5], "end sequence does not match the blocks")
     need(chain == frame[7], "chain hash does not match the blocks")
     return decoded
@@ -887,6 +898,38 @@ def open_anchor(data, cp, log_keys):
     return sigs[0][2], tokens
 
 
+def parse_identity(payload):
+    """Spec 1.5: an identity certificate's fields, its hostnames and scope each one ordered set."""
+    c = payload_map(payload, "identity certificate", (1, 2, 3, 4))
+    bstr(c[1], "identity key", 32)
+    for host in array(c[2], "hostnames", 1, 8):
+        tstr(host, "hostname", 253)
+    ordered_set(c[2], "hostnames")
+    uint(c[3], "identity serial")
+    for hw in array(c[4], "identity scope", 0, 16):
+        tstr(hw, "hardware id", 64)
+    ordered_set(c[4], "identity scope")
+    return c
+
+
+def parse_frame(payload):
+    """Spec 3.3: a frame's header fields, before its blocks are read (`check_blocks`)."""
+    f = payload_map(payload, "frame", range(1, 11))
+    bstr(f[1], "frame device id", 16)
+    bstr(f[2], "epoch", 16)
+    uint(f[3], "class", 3)
+    uint(f[4], "first sequence")
+    uint(f[5], "end sequence")
+    bstr(f[6], "chain hash before", 32)
+    bstr(f[7], "chain hash after", 32)
+    uint(f[8], "compression id", 2)
+    for boot in array(f[9], "boot ids", 1, 16):
+        uint(boot, "boot id", U32)
+    ordered_set(f[9], "boot ids")
+    need(len(bstr(f[10], "blocks")) > 0, "frame has no blocks")
+    return f
+
+
 def main(d, pin):
     read = lambda n: (d / n).read_bytes()  # noqa: E731
     store, keys = pinned_store(d, pin)
@@ -894,13 +937,7 @@ def main(d, pin):
 
     signed_identity = read("identity-cert.cose")
     need(len(signed_identity) <= MAX_IDENTITY_CERT, "identity certificate over 32 KiB")
-    identity = payload_map(open_sign(signed_identity, "identity-cert", keys, ROLE_IDENTITY, store[4][5]), "identity certificate", (1, 2, 3, 4))
-    bstr(identity[1], "identity key", 32)
-    for host in array(identity[2], "hostnames", 1, 8):
-        tstr(host, "hostname", 253)
-    uint(identity[3], "identity serial")
-    for hw in array(identity[4], "identity scope", 0, 16):
-        tstr(hw, "hardware id", 64)
+    identity = parse_identity(open_sign(signed_identity, "identity-cert", keys, ROLE_IDENTITY, store[4][5]))
 
     def device_cert(signed):
         need(len(signed) <= MAX_DEVICE_CERT, "device certificate over 1 KiB")
@@ -923,19 +960,7 @@ def main(d, pin):
 
     def frame_payload(signed):
         need(len(signed) <= MAX_FRAME, "frame over 264 KiB")
-        f = payload_map(open_sign1(signed, "frame", device[1]), "frame", range(1, 11))
-        bstr(f[1], "frame device id", 16)
-        bstr(f[2], "epoch", 16)
-        uint(f[3], "class", 3)
-        uint(f[4], "first sequence")
-        uint(f[5], "end sequence")
-        bstr(f[6], "chain hash before", 32)
-        bstr(f[7], "chain hash after", 32)
-        uint(f[8], "compression id", 2)
-        for boot in array(f[9], "boot ids", 1, 16):
-            uint(boot, "boot id", U32)
-        need(len(bstr(f[10], "blocks")) > 0, "frame has no blocks")
-        return f
+        return parse_frame(open_sign1(signed, "frame", device[1]))
 
     def frame_entry(signed, ms):
         f = frame_payload(signed)
