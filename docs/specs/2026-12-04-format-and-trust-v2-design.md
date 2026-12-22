@@ -329,6 +329,21 @@ refused; the encoder writes the columns stably sorted by `local_id`, then merges
 like its signal's previous column into it, as above. A signal's previous column, if it has one, is
 therefore always the one just before it.
 
+A column's samples are in non-decreasing time, compared as the absolute times they decode to, not
+as offsets from the base; samples of one time keep the order they were given in. A column out of
+order is refused as non-canonical. The encoder stably sorts each column's samples by time, after
+merging columns, so one late sample never makes a block of live data impossible to write. Two
+columns are not compared, even of one signal.
+
+A block does not contradict itself. Each of these is malformed, and the encoder refuses it too:
+- two defines of one `local_id`, identical or not;
+- a column whose value type is not that of its signal's define in the same block. A define may be
+  in an earlier block, out of a block decoder's reach: a column with none in its own block is not
+  compared;
+- a gap whose lost class is not a class id (0 to 2), whether or not it lost records;
+- a gap from the block's own boot whose start is later than its end. A start in another boot is on
+  that boot's clock, which does not compare with the block's, so such a gap may have either order.
+
 The codec study (`8-codec-study.md`) measured decimal scaling at −12 % on P1; delta-of-delta was
 not worth it and is not used.
 
@@ -595,6 +610,9 @@ its current trust and artifacts:
   as malformed;
 - a block define with a `scale` on a signal that is not F32 or F64, or beyond ±18 (section 3.1),
   refused as malformed;
+- a block with two defines of one `local_id`, a column of another value type than its signal's
+  define in that block, a gap whose lost class is not 0 to 2, or a gap from the block's own boot
+  that ends before it starts (section 3.1), refused as malformed;
 - a release manifest with an empty `protocol_versions` (section 4.2), refused as malformed;
 - version not newer;
 - non-empty unprotected header, the body's or a signer's (except an evidence statement's
@@ -604,7 +622,8 @@ its current trust and artifacts:
   or a bit-packed run not at its smallest width or not padded with zeros, or a trust store not in
   its one encoding (section 1.5), or a list that acts as a set (hostnames, scope, protocol
   versions, boot ids) not strictly ascending (section 1.5), or a block column written like its
-  signal's previous column, or with a lower `local_id` than the column before it (section 3.1);
+  signal's previous column, or with a lower `local_id` than the column before it, or with its
+  samples out of time order (section 3.1);
 - a trust store chain that does not start at the pinned root.
 
 **Receipts.** Inclusion proof that does not reach the signed root, leaf index not below tree
