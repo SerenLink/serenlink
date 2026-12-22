@@ -12,14 +12,8 @@ from the evidence itself.
 Written from the spec, not the Rust. Known differences:
 - Ed25519 here is `cryptography`'s verify, which is not the strict verification the Rust side
   uses, so it can accept a few signatures Rust refuses.
-- Blocks are decoded and held to the header (spec 3.3), but much of the block codec is not in
-  the spec (#132) and follows crates/sl-proto/src/v2/block.rs: the byte layout (field order,
-  enum values, anchor flags), a define's no-scale byte 0x80, a column's own scale flag and scale
-  byte, the value ranges refused (a bool other than 0 or 1, an enum over u32, a position over
-  i32, header, define, gap and column fields over u32), and that scaled units encode back to
-  themselves and stay within 9e15. As in the Rust, a column's scale is not checked against its
-  signal's define, which may differ or be absent (#48). The data facts of "What a verifier
-  reports" are not reported yet.
+- Blocks are decoded and held to the header (spec 3.1, 3.3), but the data facts of "What a
+  verifier reports" are not reported yet.
 - RFC 3161 tokens are listed, not verified.
 - The trust store chain is the one DIR holds: a successor left out is not noticed, so the
   version used is printed, to be checked against SerenLink's published stores.
@@ -585,9 +579,7 @@ def sha(prefix, *parts):
     return hashlib.sha256(prefix + b"".join(parts)).digest()
 
 
-# Block codec v2 (spec 3.1). The spec gives the encodings and the one-encoding rules; the rest
-# (the layout, the scale bytes, value ranges, the exactness of scaled units: the module docstring
-# lists it) is the Rust codec's, crates/sl-proto/src/v2/block.rs, which this follows field for field.
+# Block codec v2 (spec 3.1: the encodings, the layout and what a block may not say).
 BLOCK_VERSION, MAX_FRAME_RECORDS = 2, 65_536
 MAX_BLOB, MAX_ENTRY_TEXT, MAX_ATTACHMENTS, MAX_SCALE, MAX_SCALED = 16 * 1024, 1024, 8, 18, 9.0e15
 F32, F64, I64, BOOL, ENUM, POSITION, BLOB = range(1, 8)
