@@ -28,7 +28,7 @@ use super::alg::Alg;
 use super::cbor::{self, bytes, uint};
 use super::device_cert::DeviceCert;
 use super::frame::{self, Frame, FrameHeader};
-use super::merkle::{self, Hash, MAX_PROOF_HASHES};
+use super::merkle::{self, Hash, MAX_CONSISTENCY_HASHES, MAX_PROOF_HASHES};
 use super::refusal::Refusal;
 use super::release::ReleaseSecret;
 use super::signed::{self, FORMAT, FORMAT_LABEL, Kind};
@@ -48,6 +48,8 @@ pub const MAX_RECEIPT_BYTES: usize = 16 * 1024;
 pub const MAX_RECEIPTS: usize = 2;
 pub const MAX_STATEMENT_BYTES: usize =
     frame::MAX_FRAME_BYTES + MAX_RECEIPTS * (MAX_RECEIPT_BYTES + 8) + 64;
+/// Room for both checkpoints (about 8 KB), the longest consistency proof (2 KB) and four
+/// time-stamp tokens of 13 KiB.
 pub const MAX_ANCHOR_BYTES: usize = 64 * 1024;
 /// Two independent time-stamping authorities sign each daily checkpoint (spec 3.5).
 pub const MIN_TSA_TOKENS: usize = 2;
@@ -315,9 +317,10 @@ pub fn receipt(
     s.to_tagged_vec().map_err(|_| Refusal::Malformed)
 }
 
-fn hashes(v: &Value) -> Result<Vec<Hash>, Refusal> {
+/// A proof's hashes, at most `most` of them.
+fn hashes(v: &Value, most: usize) -> Result<Vec<Hash>, Refusal> {
     let list = cbor::as_array(v)?;
-    if list.len() > MAX_PROOF_HASHES {
+    if list.len() > most {
         return Err(Refusal::Malformed);
     }
     list.iter()
@@ -359,7 +362,7 @@ fn open_receipt(
         return Err(Refusal::Malformed);
     };
     let (size, index) = (cbor::as_u64(size)?, cbor::as_u64(index)?);
-    let path = hashes(path)?;
+    let path = hashes(path, MAX_PROOF_HASHES)?;
     if path.is_empty() {
         return Err(Refusal::Malformed);
     }
@@ -510,7 +513,7 @@ fn open_anchor(
     }
     hybrid_pair((a.1, a.2), (b.1, b.2))?;
     let checkpoint = a.0;
-    let path = hashes(m.req(2)?)?;
+    let path = hashes(m.req(2)?, MAX_CONSISTENCY_HASHES)?;
     if checkpoint.checkpoint_ms < from.checkpoint_ms
         || !merkle::verify_consistency(
             from.tree_size,

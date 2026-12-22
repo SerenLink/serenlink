@@ -43,6 +43,7 @@ FORMAT, TREE_SIZE, CHECKPOINT_MS, REGISTERED_MS = -65538, -65539, -65540, -65541
 RECEIPTS, VDS, VDP = 394, 395, 396
 ROLE_TRUST, ROLE_IDENTITY, ROLE_LOG = 1, 16, 32
 MAX_PATH, MAX_KEYS = 64, 6
+MAX_CONSISTENCY_PATH = MAX_PATH + 1  # RFC 9162 2.1.4.2: sizes 2^63 + 1 to 2^64 - 1 need it
 MAX_FLOOR_STEPS = 32  # steps of the device floor (spec 1.5)
 MAX_IDENTITY_FLOOR_STEPS = 32  # timed steps of the identity floor (spec 1.5)
 MAX_TRUST_STORE, MAX_IDENTITY_CERT, MAX_DEVICE_CERT = 33 * 1024, 32 * 1024, 1024
@@ -465,8 +466,8 @@ def node(a, b):
     return hashlib.sha256(b"\x01" + a + b).digest()
 
 
-def proof_path(path, least):
-    for p in array(path, "proof path", least, MAX_PATH):
+def proof_path(path, least, most=MAX_PATH):
+    for p in array(path, "proof path", least, most):
         bstr(p, "proof hash", 32)
     return path
 
@@ -492,11 +493,10 @@ def inclusion_root(leaf, index, size, path):
 
 
 def consistent(first, first_hash, second, second_hash, path):
-    """RFC 9162 2.1.4.2. A consistency proof may hold one hash more than an inclusion path
-    (sizes 2^63 + 1 to 2^64 - 1 need it). Equal sizes need equal roots and an empty proof; the
+    """RFC 9162 2.1.4.2. Equal sizes need equal roots and an empty proof; the
     empty tree is consistent with every tree, given SHA-256 of nothing as its root and an empty
     proof."""
-    if first > second or len(path) > MAX_PATH + 1:
+    if first > second or len(path) > MAX_CONSISTENCY_PATH:
         return False
     if first == 0 and first_hash != hashlib.sha256(b"").digest():
         return False
@@ -855,7 +855,7 @@ def open_anchor(data, cp, log_keys):
     for t in tokens:
         bstr(t, "time-stamp token")
     size, ms, root = sigs[0][2]
-    need(ms >= cp[1] and consistent(cp[0], cp[2], size, root, proof_path(a[2], 0)), "anchor not consistent with the evidence")
+    need(ms >= cp[1] and consistent(cp[0], cp[2], size, root, proof_path(a[2], 0, MAX_CONSISTENCY_PATH)), "anchor not consistent with the evidence")
     return sigs[0][2], tokens
 
 

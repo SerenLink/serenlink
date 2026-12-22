@@ -1349,8 +1349,25 @@ class Merkle(unittest.TestCase):
         unread = Unreadable(proof + [bytes(32)] * 935)
         self.assertFalse(ve.consistent(old, old_root, new, new_root, unread))
         self.assertFalse(ve.consistent(old, old_root, new, new_root, proof + [bytes(32)] * 935))
-        # An anchor's path is bounded by the CDDL, at 64 hashes.
-        raises(self, "proof path", ve.proof_path, proof, 0)
+
+    def test_an_anchors_consistency_path_holds_up_to_65_hashes(self):
+        # As v2_evidence.rs, within the anchor's cap with four tokens of 13 KiB.
+        proof, old_root, new_root = longest_consistency_proof()
+        log = {"ed": bytes(32), "slh": bytes(32), "from": 0, "until": None}
+        size = (1 << 64) - 1
+
+        def anchor_of(path, tokens):
+            over = {**CHECKPOINT, 4: ve.kid(log["ed"], log["slh"]), ve.TREE_SIZE: size}
+            signed = [statement(protected({**over, 1: alg}, "receipt"), {}, new_root, sig)
+                      for alg, sig in ((ve.ED25519, bytes(64)), (ve.SLH_DSA, bytes(7856)))]
+            return cbor2.dumps({1: signed, 2: path, 3: tokens})
+
+        cp = ((1 << 63) + 1, 7, old_root)
+        with mock.patch.object(ve, "verify", return_value=True):
+            opened, tokens = ve.open_anchor(anchor_of(proof, [bytes(13 * 1024)] * 4), cp, [log])
+            self.assertEqual((opened, len(tokens)), ((size, 7, new_root), 4))
+            raises(self, "proof path is not an array of 0 to 65", ve.open_anchor, anchor_of([*proof, bytes(32)], [b"a", b"b"]), cp, [log])
+            raises(self, "not consistent", ve.open_anchor, anchor_of(proof[:64], [b"a", b"b"]), cp, [log])
 
     def test_an_inclusion_proof_holds_at_most_64_hashes(self):
         leaf, size = hashlib.sha256(b"\x00x").digest(), (1 << 64) - 1

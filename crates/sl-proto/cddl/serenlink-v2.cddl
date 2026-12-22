@@ -176,7 +176,7 @@ checkpoint-protected = {
 ; SHA-256 of [tree-size, checkpoint-ms, root].
 anchor = {
   1 => [2*2 bstr],                  ; COSE_Sign1 checkpoints, root attached: Ed25519, then SLH-DSA
-  2 => [0*64 bstr .size 32],        ; consistency path
+  2 => [0*65 bstr .size 32],        ; consistency path: one hash more than an inclusion path
   3 => [2*4 bstr],                  ; RFC 3161 time-stamp tokens, DER: two authorities at least
   extensions
 }

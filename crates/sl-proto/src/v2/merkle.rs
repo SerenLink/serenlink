@@ -14,7 +14,7 @@ pub const MAX_PROOF_HASHES: usize = 64;
 
 /// The longest consistency proof, one hash more than an inclusion proof: RFC 9162 2.1.4.2
 /// allows it, and sizes 2^63 + 1 to 2^64 - 1 need it.
-const MAX_CONSISTENCY_HASHES: usize = MAX_PROOF_HASHES + 1;
+pub const MAX_CONSISTENCY_HASHES: usize = MAX_PROOF_HASHES + 1;
 
 pub fn leaf_hash(entry: &[u8]) -> Hash {
     let mut h = Sha256::new();
