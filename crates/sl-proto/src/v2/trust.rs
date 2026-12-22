@@ -295,7 +295,7 @@ impl TrustStore {
         if revoked_identity_serials.len() > MAX_REVOKED_IDENTITIES {
             return Err(Refusal::TooLarge);
         }
-        if !ascending(revoked_identity_serials.iter().copied()) {
+        if !cbor::ascending(revoked_identity_serials.iter().copied()) {
             return Err(Refusal::NonCanonical);
         }
         let min_identity_serial = m.u64(5)?;
@@ -333,7 +333,7 @@ impl TrustStore {
                 _ => Err(Refusal::Malformed),
             })
             .collect::<Result<Vec<_>, _>>()?;
-        if !ascending(revoked_devices.iter().map(|r| r.serial)) {
+        if !cbor::ascending(revoked_devices.iter().map(|r| r.serial)) {
             return Err(Refusal::NonCanonical);
         }
         let device_floor = floor_steps(m.get(10), MAX_FLOOR_STEPS)?;
@@ -568,16 +568,6 @@ fn rising(steps: &[FloorStep]) -> bool {
     steps
         .windows(2)
         .all(|w| w[0].serial < w[1].serial && w[0].from_ms < w[1].from_ms)
-}
-
-/// Strictly ascending, so neither out of order nor repeated.
-fn ascending(mut serials: impl Iterator<Item = u64>) -> bool {
-    let mut prev = None;
-    serials.all(|s| {
-        let ok = prev.is_none_or(|p| s > p);
-        prev = Some(s);
-        ok
-    })
 }
 
 #[cfg(test)]

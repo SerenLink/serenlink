@@ -12,6 +12,10 @@
 ; `undefined` and the simple values other than false, true and null are refused; a NaN is
 ; deterministic only as f97e00; a bignum (tag 2 or 3) is only over a byte string; any
 ; other tag is opaque, its content checked as any item, not against the tag.
+;
+; A list that acts as a set (hostnames, scope, protocol versions, boot ids) is strictly
+; ascending, so in order and without repeats: numbers by value, text bytewise over its UTF-8,
+; never length first (spec section 1.5). CDDL cannot state it.
 
 serenlink-v2 = trust-store / release-manifest / identity-cert / device-cert /
                frame / log-entry / inclusion-proof / checkpoint-protected / anchor
@@ -100,7 +104,7 @@ release-manifest = {
   3 => hardware-id,
   4 => uint .ge 1,                  ; body size
   5 => bstr .size 32,               ; SHA-256 of the body
-  6 => [1*16 u32],                  ; protocol versions the firmware speaks
+  6 => [1*16 u32],                  ; protocol versions the firmware speaks, a set as above
   extensions
 }
 
@@ -113,9 +117,9 @@ manifest-kind = (
 
 identity-cert = {
   1 => bstr .size 32,               ; identity public key, Ed25519
-  2 => [1*8 tstr .size (1..253)],   ; hostnames
+  2 => [1*8 tstr .size (1..253)],   ; hostnames, a set as above
   3 => uint,                        ; serial
-  4 => [0*16 hardware-id],          ; scope; empty means any
+  4 => [0*16 hardware-id],          ; scope, a set as above; empty means any
   extensions
 }
 
@@ -136,7 +140,7 @@ frame = {
   6 => bstr .size 32,               ; chain hash before the first block
   7 => bstr .size 32,               ; chain hash after the last block
   8 => 0..1,                        ; compression: none, zstd
-  9 => [1*16 u32],                  ; boot ids covered; every block's boot is listed
+  9 => [1*16 u32],                  ; boot ids covered, a set as above; exactly the blocks' boots
   10 => bstr .ne h'',               ; blocks: (varint count, varint length, block)*, at least one
   extensions
 }

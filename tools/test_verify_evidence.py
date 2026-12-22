@@ -466,7 +466,14 @@ class HeaderAgainstBlocks(unittest.TestCase):
 
     def test_a_boot_the_header_does_not_list(self):
         raises(self, "header does not list", ve.check_blocks, chained((1, block(ints(1, [7]), boot=4)), boots=(1, 2)))
-        ve.check_blocks(chained((1, block(ints(1, [7]), boot=4)), boots=(1, 4)))
+        ve.check_blocks(chained((1, ONE), (1, block(ints(1, [7]), boot=4)), boots=(1, 4)))
+
+    def test_a_listed_boot_no_block_uses(self):
+        two = (1, block(ints(1, [7]), boot=2)), (1, block(ints(1, [7]), boot=256))
+        ve.check_blocks(chained(*two, two[0], boots=(2, 256)))
+        for boots, unused in (((2, 3, 256), 3), ((1, 2, 256), 1), ((2, 256, 257), 257)):
+            with self.subTest(boots=boots):
+                raises(self, f"boot ids no block uses: [{unused}]", ve.check_blocks, chained(*two, boots=boots))
 
     def test_every_block_is_decoded(self):
         raises(self, "data after the block", ve.check_blocks, chained((1, ONE), (1, ONE + b"\x00")))
@@ -485,6 +492,32 @@ class HeaderAgainstBlocks(unittest.TestCase):
         # Blocks that do not decode at all are refused for the cap, so none was decoded.
         raises(self, "65,536 records", ve.check_blocks, chained((65_536, b"x"), (1, b"x")))
         raises(self, "65,536 records", ve.check_blocks, chained(*[(1 << 15, b"x")] * 2, (1, b"x")))
+
+
+class OrderedSets(unittest.TestCase):
+    """Spec 1.5: a list that acts as a set is strictly ascending: numbers by value, text bytewise
+    over its UTF-8 and not length first."""
+    TEXT = (["aa", "b"], ["B", "a"], ["a", "a-b", "a.b"], ["z", "é"]), (["b", "aa"], ["a", "B"], ["a.b", "a"], ["a", "a"], ["a", "b", "b"])
+    NUMBERS = ([2, 256], [0, 1, ve.U32 - 1]), ([256, 2], [2, 2, 256], [2, 256, 256])
+
+    def held(self, parse, payload, key, lists, what):
+        ordered, refused = lists
+        for value in ordered:
+            with self.subTest(value=value):
+                self.assertEqual(list(parse(ve.deterministic({**payload, key: value}))[key]), value)
+        for value in refused:
+            with self.subTest(value=value):
+                raises(self, f"not in deterministic encoding: {what} not strictly ascending",
+                       parse, ve.deterministic({**payload, key: value}))
+
+    def test_hostnames_and_scope(self):
+        payload = ve.canonical((VECTORS / "identity-cert.payload.cbor").read_bytes())
+        self.held(ve.parse_identity, payload, 2, self.TEXT, "hostnames")
+        self.held(ve.parse_identity, payload, 4, self.TEXT, "identity scope")
+
+    def test_boot_ids(self):
+        payload = ve.canonical((VECTORS / "frame.payload.cbor").read_bytes())
+        self.held(ve.parse_frame, payload, 9, self.NUMBERS, "boot ids")
 
 
 class Blocks(unittest.TestCase):

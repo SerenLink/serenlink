@@ -311,6 +311,35 @@ fn block_of_boot(boot: u32, first_seq: u64) -> SealedBlock {
 }
 
 #[test]
+fn a_frames_boot_ids_are_strictly_ascending_and_all_used() {
+    let device = KeySigner::from_seed([5; 32]);
+    let two_boots = [block_of_boot(2, 100), block_of_boot(256, 103)];
+    let open_with = |boots: &[u32]| {
+        open(
+            &hand_sealed_with(&two_boots, boots, &device),
+            &device.public_key(),
+        )
+        .map(|f| f.header.boot_ids)
+    };
+    // By value: 2 comes before 256, whatever their bytes.
+    assert_eq!(open_with(&[2, 256]), Ok(vec![2, 256]));
+    // Blocks may come in any order of boot, and a boot may return.
+    let interleaved = [
+        block_of_boot(256, 100),
+        block_of_boot(2, 103),
+        block_of_boot(256, 106),
+    ];
+    let signed = hand_sealed_with(&interleaved, &[2, 256], &device);
+    assert!(open(&signed, &device.public_key()).is_ok());
+    for boots in [&[256, 2][..], &[2, 2, 256], &[2, 256, 256]] {
+        assert_eq!(open_with(boots), Err(Refusal::NonCanonical), "{boots:?}");
+    }
+    for boots in [&[2, 3, 256][..], &[1, 2, 256], &[2, 256, 257]] {
+        assert_eq!(open_with(boots), Err(Refusal::Malformed), "{boots:?}");
+    }
+}
+
+#[test]
 fn seal_refuses_boot_ids_open_would_refuse() {
     let device = KeySigner::from_seed([5; 32]);
     let seal_with = |boot_ids: Vec<u32>, bs: &[SealedBlock]| {
@@ -331,8 +360,24 @@ fn seal_refuses_boot_ids_open_would_refuse() {
         encoded: vec![2],
     }];
     assert_eq!(seal_with(vec![1], &unreadable), Err(Refusal::Malformed));
-    // Every boot listed, in any order: sealed, and `open` agrees.
-    let signed = seal_with(vec![3, 1], &two_boots).unwrap();
+    // Out of order, or repeated: a second encoding of the set.
+    for boots in [vec![3, 1], vec![1, 1, 3], vec![1, 3, 3]] {
+        assert_eq!(
+            seal_with(boots, &two_boots),
+            Err(Refusal::NonCanonical),
+            "seal"
+        );
+    }
+    // A boot no block uses, wherever it is listed.
+    for boots in [vec![1, 2, 3], vec![0, 1, 3], vec![1, 3, 4]] {
+        assert_eq!(
+            seal_with(boots, &two_boots),
+            Err(Refusal::Malformed),
+            "seal"
+        );
+    }
+    // Exactly the boots used, ascending: sealed, and `open` agrees.
+    let signed = seal_with(vec![1, 3], &two_boots).unwrap();
     assert_eq!(
         open(&signed, &device.public_key()).unwrap().blocks,
         two_boots
@@ -569,7 +614,7 @@ fn anchor(mono_ms: u64, utc_ms: u64, valid: bool) -> TimeAnchor {
     }
 }
 
-/// Seal `bs` as consecutive blocks of one frame listing boots 1 to 3, and open it.
+/// Seal `bs` as consecutive blocks of one frame listing their boots, and open it.
 fn opened(bs: &[Block]) -> Frame {
     let device = KeySigner::from_seed([5; 32]);
     let mut seq = 100;
@@ -588,7 +633,9 @@ fn opened(bs: &[Block]) -> Frame {
         })
         .collect();
     let mut h = header(Compression::None);
-    h.boot_ids = vec![1, 2, 3];
+    h.boot_ids = bs.iter().map(|b| b.boot_id).collect();
+    h.boot_ids.sort_unstable();
+    h.boot_ids.dedup();
     open(&seal(&h, &sealed, &device).unwrap(), &device.public_key()).unwrap()
 }
 

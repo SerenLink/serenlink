@@ -59,6 +59,42 @@ fn an_identity_certificate_opens_for_its_host_and_scope() {
 }
 
 #[test]
+fn hostnames_and_scope_are_strictly_ascending_for_decoder_and_encoder() {
+    let k = secret(1);
+    let list = |l: &[&str]| l.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+    // Bytewise over the UTF-8, not length first: "b" comes after "aa", "B" before "a", and a
+    // prefix before what it starts.
+    let ordered: [&[&str]; 4] = [&["aa", "b"], &["B", "a"], &["a", "a-b", "a.b"], &["z", "é"]];
+    let refused: [&[&str]; 5] = [
+        &["b", "aa"],
+        &["a", "B"],
+        &["a.b", "a"],
+        &["a", "a"],
+        &["a", "b", "b"],
+    ];
+    let with = |l: &[&str]| {
+        let mut hosts = identity(2, vec![]);
+        hosts.hostnames = list(l);
+        [hosts, identity(2, list(l))]
+    };
+    for cert in ordered.into_iter().flat_map(with) {
+        assert_eq!(
+            IdentityCert::from_payload(&cert.to_payload()),
+            Ok(cert.clone())
+        );
+        assert!(cert.sign(&[&k]).is_ok(), "{cert:?}");
+    }
+    for cert in refused.into_iter().flat_map(with) {
+        assert_eq!(
+            IdentityCert::from_payload(&cert.to_payload()),
+            Err(Refusal::NonCanonical),
+            "{cert:?}"
+        );
+        assert_eq!(cert.sign(&[&k]), Err(Refusal::NonCanonical), "{cert:?}");
+    }
+}
+
+#[test]
 fn an_unscoped_identity_serves_any_hardware() {
     let k = secret(1);
     let signed = identity(2, vec![]).sign(&[&k]).unwrap();

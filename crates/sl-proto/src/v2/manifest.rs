@@ -1,7 +1,8 @@
 //! Release manifests (spec 1.5): what to install, for which hardware, speaking which protocol
 //! versions, signed by release keys holding the role for its kind. A device refuses a
 //! manifest for other hardware, and a stale one when it knows the time. A tables or config
-//! manifest without `fresh_until` is malformed, and so is one for an empty body.
+//! manifest without `fresh_until` is malformed, and so is one for an empty body. The protocol
+//! versions are a set: strictly ascending, or the manifest is `NonCanonical`.
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -100,6 +101,9 @@ impl Manifest {
             .iter()
             .map(|v| u32::try_from(cbor::as_u64(v)?).map_err(|_| Refusal::Malformed))
             .collect::<Result<Vec<_>, _>>()?;
+        if !cbor::ascending(protocol_versions.iter()) {
+            return Err(Refusal::NonCanonical);
+        }
         let fresh_until_ms = match m.get(7) {
             Some(v) => Some(cbor::as_u64(v)?),
             None => None,
@@ -123,10 +127,14 @@ impl Manifest {
     }
 
     /// No signer at all is `Malformed` (see [`signed::seal_multi`]), and so is an empty
-    /// `protocol_versions`: the encoder refuses what [`Manifest::from_payload`] refuses.
+    /// `protocol_versions`; versions out of order or repeated are `NonCanonical`: the encoder
+    /// refuses what [`Manifest::from_payload`] refuses, and sorts nothing.
     pub fn sign(&self, signers: &[&ReleaseSecret]) -> Result<Vec<u8>, Refusal> {
         if self.protocol_versions.is_empty() {
             return Err(Refusal::Malformed);
+        }
+        if !cbor::ascending(self.protocol_versions.iter()) {
+            return Err(Refusal::NonCanonical);
         }
         signed::seal_multi(Kind::ReleaseManifest, self.to_payload(), signers)
     }

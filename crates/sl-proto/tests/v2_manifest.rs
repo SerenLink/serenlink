@@ -253,6 +253,27 @@ fn protocol_versions_are_capped_at_16() {
 }
 
 #[test]
+fn protocol_versions_are_strictly_ascending_for_decoder_and_encoder() {
+    let key = secret(1);
+    let mut m = firmware(b"image");
+    // By value: 3 comes before 256, whatever their bytes.
+    for versions in [vec![2, 3], vec![3, 256], vec![0, u32::MAX]] {
+        m.protocol_versions = versions;
+        assert_eq!(Manifest::from_payload(&m.to_payload()), Ok(m.clone()));
+        assert!(m.sign(&[&key]).is_ok());
+    }
+    for versions in [vec![3, 2], vec![256, 3], vec![2, 2], vec![2, 3, 3]] {
+        m.protocol_versions = versions;
+        assert_eq!(
+            Manifest::from_payload(&m.to_payload()),
+            Err(Refusal::NonCanonical),
+            "{m:?}"
+        );
+        assert_eq!(m.sign(&[&key]), Err(Refusal::NonCanonical), "{m:?}");
+    }
+}
+
+#[test]
 fn an_empty_protocol_versions_is_refused_by_decoder_and_encoder() {
     assert_eq!(
         Manifest::from_payload(&with(6, Value::Array(vec![]))),
