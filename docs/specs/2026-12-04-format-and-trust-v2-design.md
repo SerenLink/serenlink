@@ -290,28 +290,36 @@ Session messages stay protobuf (`sl-proto/src/wire.rs`); field tags remain the c
 ### 3.1 Blocks: codec v2, sealed every 5 s per class
 
 A block holds, as today: boot id, table version, defines, time anchors, gaps and columns, plus a
-base time (monotonic ms). Encoding:
+base time (monotonic ms) and logbook entries. Its bytes are laid out under "Layout" below.
+Encoding:
 
 | Value type | Encoding |
 |---|---|
 | Timestamps | offset from the block base, as a series |
 | F64, F32 | if the signal's define has a decimal `scale`: scaled to an integer, as a series; otherwise raw (XOR with the previous value) |
 | I64, counters | a series |
-| Bool | bitmap |
-| Enum | bit packed |
-| Position | lat and lon e7, each a series |
+| Bool | bitmap: a bit-packed run of 0 (false) and 1 (true) |
+| Enum | a bit-packed run |
+| Position | lat and lon e7: a series of every latitude, then one of every longitude |
 | Blob | length-prefixed, at most 16 KiB (the size of an artifact chunk, `MAX_CHUNK`); a longer one is refused, by the encoder and the decoder |
 
-A **series** is the first value as a zigzag varint, then the deltas between neighbours, zigzagged
-and bit packed; an empty one writes nothing. Writing the first value apart keeps a position far
-from zero from widening every delta. Varints must be in their shortest form; one of more than 64
-bits, or longer than ten bytes, is no number and is malformed.
+A **varint** is an unsigned LEB128: seven bits a byte, least significant group first, the top bit
+set on every byte but the last. It must be in its shortest form; one of more than 64 bits, or longer
+than ten bytes, is no number and is malformed. **Zigzag** makes a signed 64-bit integer unsigned:
+`v` becomes `(v << 1) ^ (v >> 63)`, the second shift arithmetic, so 0, -1, 1, -2 become 0, 1, 2, 3.
+
+A **series** of signed 64-bit integers is the first value as a zigzag varint, then the deltas
+between neighbours, each less the one before, zigzagged, as one bit-packed run; an empty one writes
+nothing, and one value is followed by an empty run. Deltas and their sums wrap modulo 2^64, as
+two's complement. Writing the first value apart keeps a position far from zero from widening every
+delta.
 
 A **bit-packed** run is one width byte, then the values least significant bit first at that
 width, zero-padded to a whole byte. The width must be the smallest that holds the largest value
 (0 when every value is 0, and so for an empty run), so a run has exactly one encoding; a wider
 width, or padding that is not zero, is refused as non-canonical (section 7), and a width over 64
-as malformed.
+as malformed. The first value starts at the least significant bit of the first byte, and a run at
+width 0 is its width byte alone.
 
 A **column** holds samples of one signal (its `local_id`) of one value type, written at one scale
 or raw. A column with the same value type and scale, as written, as its signal's previous column
@@ -343,6 +351,73 @@ A block does not contradict itself. Each of these is malformed, and the encoder 
 - a gap whose lost class is not a class id (0 to 2), whether or not it lost records;
 - a gap from the block's own boot whose start is later than its end. A start in another boot is on
   that boot's clock, which does not compare with the block's, so such a gap may have either order.
+
+**Layout.** A block is these fields, one after the other, with nothing between or after them
+(the CDDL's `frame`, key 10, says how a frame puts its blocks one after the other):
+
+| Field | Written as |
+|---|---|
+| version | one byte, 2; any other is an unknown codec (section 7) |
+| boot id, table version | u32 each |
+| base | u64, monotonic ms |
+| defines, anchors, gaps, entries, columns | five sections in this order, each a count, then that many of the items below; an empty section is its count, 0 |
+
+In these tables **u64** is a varint, **u32** a varint below 2^32 (malformed otherwise), **byte** one
+byte, and **text** a length in bytes as a u64, then that many bytes of UTF-8 (malformed otherwise). A
+**count** is a u64. A count of columns, or a length, over the bytes left in the block is malformed.
+Defines, anchors, gaps, entries and samples are the block's **records**: their counts, added up as
+they are read, may not pass the count the frame gives the block (section 3.3; malformed).
+
+| Item | Its fields, in order |
+|---|---|
+| Define | `local_id` u32; `stable_key` u64, 0 for none; path, text; source NAME u64, 0 for unknown; value type, byte; unit, text; signal kind, byte; `scale`, byte; `heartbeat_ms` u32 |
+| Anchor | monotonic ms u64; UTC ms u64; source, byte; quality, byte, any value; flags, byte |
+| Gap | reason, byte; lost class, byte; `from_boot` u32; `from_mono_ms` u64, on that boot's clock; `to_mono_ms` u64, on the block's; first lost sequence number u64; lost records u64 |
+| Entry | monotonic ms u64; UTC ms u64; entry kind, byte; text of at most 1,024 bytes; number of attachments u64, at most 8; each attachment, 32 bytes |
+| Column | `local_id` u32; value type, byte; count of samples; scale flag, byte; if the flag is 1, scale, byte; the times; the values |
+
+| Enum | Its values; any other is malformed |
+|---|---|
+| Value type | 1 F32, 2 F64, 3 I64, 4 Bool, 5 Enum, 6 Position, 7 Blob |
+| Signal kind | 0 linear, 1 wrapping angle, 2 signed angle, 3 enum, 4 bitfield, 5 counter |
+| Anchor source | 1 GNSS, 2 NMEA 2000, 3 NMEA 0183, 4 NTP, 5 server, 6 RTC |
+| Gap reason | 1 power off, 2 buffer evicted, 3 source silent, 4 over-quota drop, 5 update reboot, 6 corrupt, 7 quarantined, 8 hardware swap |
+| Lost class | 0 to 2, as a frame's class |
+| Entry kind | 1 note, 2 service, 3 crew, 4 laid-up start, 5 laid-up end, 6 incident |
+
+- **Anchor flags.** Bit 0 (the least significant): the anchor is valid. Bits 1 and 2: the leap
+  second, 0 none, 1 inserted, 2 deleted; 3 is malformed, and so is any higher bit set.
+- **Scale bytes.** A scale is a signed byte in two's complement. A define's is always there: `0x80`
+  is no scale. A column's is there only when its scale flag is 1; the flag is 0 for a column written
+  raw, and any other flag is malformed. A column's scale is malformed where a define's would be, on
+  a value type other than F32 or F64 or beyond ±18, and there `0x80` is no exception.
+- **Times.** One series of the samples' times, each as its offset from the base: a time is the base
+  plus its offset, modulo 2^64, as an unsigned 64-bit number.
+- **Values.** As many as the times, by value type as in the first table. A raw F32 or F64 is its
+  IEEE 754 bit pattern XORed with that of the column's previous sample (zero for the first), in 4 or
+  8 bytes, little-endian. A Bool value over 1, or an Enum value of 2^32 or more, is malformed.
+  Positions are degrees times 10^7; a coordinate outside a signed 32-bit integer is malformed. A
+  Blob is its length as a u64, then its bytes. In a column of no samples only Bool and Enum write
+  anything: an empty run.
+
+**Scaling.** At scale `s`, with `p` = 10^|s|, a value `x` is `q` = `x · p` units when `s` ≤ 0 and
+`x / p` when `s` > 0, rounded to an integer, halves away from zero. Units `u` stand for `u / p`
+when `s` ≤ 0 and `u · p` when `s` > 0. Each is one IEEE 754 binary64 operation, rounded to nearest,
+ties to even (`p` is exact); an F32 is widened to binary64 first, and rounded back to the nearest F32
+(ties to even) last. A value fits when it and `q` are finite, `q` before rounding is within ±9·10^15
+(where every integer is a binary64), and its units encode back to themselves: what they stand for, as a
+value of the column's type, gives the same units again. A decoder refuses units that do not as
+non-canonical, since the encoder writes such a column raw: an F32 may not hold units above 2^24
+exactly, and no units beyond ±9·10^15 pass.
+
+**Which refusal.** A decoder reads a block front to back, and the first rule broken, each checked as
+soon as what it is about has been read, gives the refusal. A varint is held to its shortest form
+before its range. A bit-packed run cut short is malformed before its width and padding are looked
+at, but an empty run's width byte is enough to refuse it. A column's `local_id` is held to the order
+of columns, and its value type to the define, before the next field is read; its scale completes the
+comparison with the previous column. Its times are read whole and held to their order before its
+values are read. Its values are read whole before their range or their units are checked, both
+series of a Position included; a Blob's length is checked as it is read.
 
 The codec study (`8-codec-study.md`) measured decimal scaling at −12 % on P1; delta-of-delta was
 not worth it and is not used.
