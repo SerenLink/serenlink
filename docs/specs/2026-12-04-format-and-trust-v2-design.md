@@ -242,12 +242,12 @@ SHA-256 of SerenLink's first trust store, published out of band (on the public e
 and the website, and given to insurers with the verifier), never taken from the evidence; it then
 follows each successor in turn.
 
-**Release manifest** (cap 10 KiB): kind, version, hardware id, size, SHA-256 of the body, the
+**Release manifest** (cap 32 KiB, was 10 KiB; a threshold above 1 needs several hybrid signatures of about 7.9 KB each): kind, version, hardware id, size, SHA-256 of the body, the
 protocol versions the firmware speaks, `fresh_until` for tables and config. A version not above
 the installed one is refused (anti-rollback). A trust-store artifact is capped at the trust
 store's 33 KiB.
 
-**Server identity certificate** (cap 10 KiB, was 1 KiB): identity public key, hostnames (up to
+**Server identity certificate** (cap 32 KiB, was 10 KiB, and 1 KiB before; the same reason as the manifest's): identity public key, hostnames (up to
 8), serial, scope (the hardware ids it may serve; none means any). A scoped identity cannot
 vouch for a device certificate whose hardware id is outside its scope. Fleets are not part of the
 scope in format 2; if they come, it is as an optional payload key omitted when empty, so

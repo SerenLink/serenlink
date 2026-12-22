@@ -387,3 +387,32 @@ fn a_manifest_sealed_as_another_kind_is_refused() {
         Err(Refusal::WrongContentType)
     );
 }
+
+#[test]
+fn a_threshold_of_two_is_met_by_two_release_keys() {
+    let (a, b) = (secret(1), secret(2));
+    let mut s = store_with(&a, Roles::ALL);
+    s.release_keys.push(b.public(Roles::ALL));
+    s.thresholds.firmware = 2;
+    let m = firmware(b"image");
+    let signed = m.sign(&[&a, &b]).unwrap();
+    // Two hybrid signatures are about 16 KB: over the old 10 KiB cap, inside 32 KiB.
+    assert!(signed.len() > 10 * 1024 && signed.len() <= 32 * 1024);
+    assert_eq!(
+        Manifest::open(&signed, &s, "pi-linux-arm64", None, None),
+        Ok(m)
+    );
+}
+
+#[test]
+fn a_manifest_one_byte_over_32_kib_is_too_large() {
+    use sl_proto::v2::manifest::MAX_MANIFEST_BYTES;
+    assert_eq!(MAX_MANIFEST_BYTES, 32 * 1024);
+    let k = secret(1);
+    let s = store_with(&k, Roles::ALL);
+    let over = vec![0u8; MAX_MANIFEST_BYTES + 1];
+    assert_eq!(
+        Manifest::open(&over, &s, "pi-linux-arm64", None, None),
+        Err(Refusal::TooLarge)
+    );
+}

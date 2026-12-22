@@ -13,7 +13,7 @@ use super::release::{ReleaseSecret, Roles};
 use super::signed::{self, Kind};
 use super::trust::TrustStore;
 
-pub const MAX_IDENTITY_CERT_BYTES: usize = 10 * 1024;
+pub const MAX_IDENTITY_CERT_BYTES: usize = 32 * 1024;
 pub const MAX_HOSTNAMES: usize = 8;
 pub const MAX_HOSTNAME_LEN: usize = 253;
 pub const MAX_HARDWARE_IDS: usize = 16;

@@ -16,7 +16,7 @@ use super::signed::{self, Kind};
 use super::trust::TrustStore;
 use crate::artifact::ArtifactKind;
 
-pub const MAX_MANIFEST_BYTES: usize = 10 * 1024;
+pub const MAX_MANIFEST_BYTES: usize = 32 * 1024;
 pub const MAX_HARDWARE_ID_LEN: usize = 64;
 pub const MAX_PROTOCOL_VERSIONS: usize = 16;
 

@@ -46,7 +46,7 @@ ROLE_TRUST, ROLE_IDENTITY, ROLE_LOG = 1, 16, 32
 MAX_PATH, MAX_KEYS = 64, 6
 MAX_FLOOR_STEPS = 32  # steps of the device floor (spec 1.5)
 MAX_IDENTITY_FLOOR_STEPS = 32  # timed steps of the identity floor (spec 1.5)
-MAX_TRUST_STORE, MAX_IDENTITY_CERT, MAX_DEVICE_CERT = 33 * 1024, 10 * 1024, 1024
+MAX_TRUST_STORE, MAX_IDENTITY_CERT, MAX_DEVICE_CERT = 33 * 1024, 32 * 1024, 1024
 MAX_BLOCKS = 256 * 1024
 MAX_FRAME = MAX_BLOCKS + 8 * 1024  # a whole signed frame, as the Rust side caps it (MAX_FRAME_BYTES)
 MAX_DEPTH = 16  # levels of nesting in a payload (spec 1.2)
@@ -823,7 +823,7 @@ def main(d, pin):
     log_keys = [k for k in keys if k["roles"] == ROLE_LOG]
 
     signed_identity = read("identity-cert.cose")
-    need(len(signed_identity) <= MAX_IDENTITY_CERT, "identity certificate over 10 KiB")
+    need(len(signed_identity) <= MAX_IDENTITY_CERT, "identity certificate over 32 KiB")
     identity = payload_map(open_sign(signed_identity, "identity-cert", keys, ROLE_IDENTITY, store[4][5]), "identity certificate", (1, 2, 3, 4))
     bstr(identity[1], "identity key", 32)
     for host in array(identity[2], "hostnames", 1, 8):

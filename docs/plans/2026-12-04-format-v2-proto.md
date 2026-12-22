@@ -27,7 +27,7 @@
 - **Commits:** one per task, message style `sl-proto: <what>`; **no `Co-Authored-By` or `Claude-Session` trailers** (a hook refuses them).
 - **v1 is untouched.** All new code lives under `crates/sl-proto/src/v2/`; tests under `crates/sl-proto/tests/v2_*.rs`.
 - Constants, exactly: `FORMAT = 2`; header label `FORMAT_LABEL = -65_538` (private use); SLH-DSA-SHA2-128s COSE algorithm `-65_537` (private use, until draft-ietf-cose-sphincs-plus becomes an RFC); Ed25519 is `coset::iana::Algorithm::Ed25519` (−19, RFC 9864), never the polymorphic `EdDSA`.
-- Caps, exactly: trust store 32 KiB, release manifest 10 KiB, identity certificate 10 KiB, device certificate 1 KiB, frame blocks 256 KiB before compression.
+- Caps, exactly: trust store 32 KiB, release manifest 32 KiB, identity certificate 32 KiB, device certificate 1 KiB, frame blocks 256 KiB before compression.
 - Private-use COSE labels, exactly: `-65_537` SLH-DSA algorithm, `-65_538` `format`, `-65_539` checkpoint tree size, `-65_540` checkpoint time (ms), `-65_541` registration time (ms) of a frame or device certificate. RFC 9942 labels: `394` receipts, `395` vds (value 1 = RFC9162_SHA256), `396` vdp, `-1` inclusion proofs.
 - COSE objects are always tagged (COSE_Sign 98, COSE_Sign1 18): `TaggedCborSerializable::{from_tagged_slice, to_tagged_vec}`, never the untagged forms. *Amended 2026-12-15 (#71):* received objects are parsed with `signed::from_tagged` (Task 4), which bounds their nesting before coset sees them, never `from_tagged_slice`; encoding stays `to_tagged_vec`.
 - Every signed object's unprotected header is empty as signed, a COSE_Sign's per-signer headers included; only a transparent statement (a frame or device certificate as evidence) carries receipts and registration time there, and a protected header must be in deterministic order as received.
@@ -2110,6 +2110,8 @@ git commit -m "sl-proto: v2 trust store with roles, thresholds, freshness and lo
 
 > **Amended 2026-12-18 (#143, owner's decision).** An empty `protocol_versions` is `Malformed`: `from_payload` refuses it after the cap check, and `Manifest::sign` refuses it too (the encoder refuses what the decoder refuses; `to_payload` stays the raw field writer, as for the other fields). The CDDL key 6 is `[1*16 u32]`. Spec §4.2 and §7 say so, and that comparing the list with the versions the server speaks is the device's install step (`sl-core`, plan 2), since `sl-proto` does not know them. The code below does not include the check; `manifest.rs` in the repository is the reference. The test is `an_empty_protocol_versions_is_refused_by_decoder_and_encoder` in `v2_manifest.rs`. The Python verifier reads evidence, not release manifests, so it has nothing to change; no committed vector changes.
 
+> **Amended 2026-12-22 (#41, owner's decision of 2026-12-15).** `MAX_MANIFEST_BYTES` is `32 * 1024`, not 10 KiB: one hybrid signature (about 7.9 KB) fitted but two did not, so a firmware, tables or config threshold above 1 could never be met. The code below still says `10 * 1024`; `manifest.rs` is the reference. A trust-store artifact is still capped at the trust store's own cap (`max_body`). The tests are `a_threshold_of_two_is_met_by_two_release_keys` and `a_manifest_one_byte_over_32_kib_is_too_large` in `v2_manifest.rs`.
+
 - [ ] **Step 1: Write the failing test**
 
 Create `crates/sl-proto/tests/v2_manifest.rs`:
@@ -2404,6 +2406,8 @@ git commit -m "sl-proto: v2 release manifests with hardware id, protocol version
 > **Amended 2026-12-17 (#111, owner's decision).** `IdentityCert::sign` returns `Result<Vec<u8>, Refusal>`, `seal_multi`'s result (Task 4's #111 amendment): an empty signer list is `Malformed`. The code below returns `Vec<u8>`, and its tests take the bytes without unwrapping; `identity.rs` in the repository is the reference, and `v2_certs.rs` unwraps them.
 
 > **Amended 2026-12-18 (#122, owner's decision).** `IdentityCert::open` refuses an identity the trust store revokes from any time. The new `IdentityCert::open_at(signed_cert, store, hostname, hardware_id, registered_ms: Option<u64>)` passes the device certificate's proven registration time to `identity_ok` (Task 5's #122 amendment), and `open` is `open_at` with `None`. The test is `an_identity_below_the_floor_stands_for_certificates_registered_before_its_from_ms` in `v2_certs.rs`.
+
+> **Amended 2026-12-22 (#41, owner's decision of 2026-12-15).** `MAX_IDENTITY_CERT_BYTES` is `32 * 1024`, not 10 KiB, as the manifest's cap (Task 6): the cap applies to the whole COSE_Sign, so two hybrid signers (about 16 KB) could never meet an identity threshold of 2. The code below still says `10 * 1024`; `identity.rs` is the reference. The tests are `an_identity_threshold_of_two_is_met_by_two_release_keys` and `an_identity_certificate_one_byte_over_32_kib_is_too_large` in `v2_certs.rs`.
 
 - [ ] **Step 1: Write the failing test**
 
@@ -6412,6 +6416,8 @@ It is written from the spec, not from the Rust: COSE Sig_structure (RFC 9052 §4
 > **Amended 2026-12-18 (#114, owner's decision).** The verifier follows Task 2's #114 amendment. `canonical` decodes with cbor2's `semantic_decoders` set to `Opaque`, which keeps every tag but 2 and 3 as a `CBORTag` over its content, so the bytes are checked against a re-encoding that writes the tag as read: cbor2 left to itself refused `0(1)` and `4(0)`, and decoded `1(1)` to a datetime and `55799(0)` to its content, which do not re-encode to their bytes. `deterministic` refuses `undefined` and any simple value but false, true and null; a NaN other than `f97e00` was already refused, as cbor2's canonical mode writes every NaN so. The docstring's known difference on tags cbor2 decodes itself is gone. The tests are in `IgnoredValues` in `tools/test_verify_evidence.py`, the same values as Task 2's.
 
 > **Amended 2026-12-18 (#122, owner's decision).** The verifier follows Task 5's #122 amendment.
+
+> **Amended 2026-12-22 (#41, owner's decision of 2026-12-15).** The verifier's cap for an identity certificate is 32 KiB, not 10 KiB (`MAX_IDENTITY_CERT` in `tools/verify_evidence.py`, and the refusal text), as Task 7's amendment of the same date. The code above still says 10 KiB; the repository's verifier is the reference.
 >
 > - `parse_store` takes the optional key 11, the identity floor: a list of 1 to `MAX_IDENTITY_FLOOR_STEPS` (= 32) steps `[serial, from_ms]`, parsed by `parse_floor`, which key 10 now shares. It refuses an empty floor, a first step not above `min_identity_serial` or from 0, and steps not strictly ascending.
 > - `identity_steps` gives `[[min_identity_serial, 0]] ++ identity_floor`.
