@@ -146,3 +146,28 @@ fn a_device_certificate_is_small_and_bound_to_its_issuer() {
         Err(Refusal::BadSignature)
     );
 }
+
+#[test]
+fn an_identity_threshold_of_two_is_met_by_two_release_keys() {
+    let (a, b) = (secret(1), secret(2));
+    let mut store = store_with(&a);
+    store.release_keys.push(b.public(Roles::ALL));
+    store.thresholds.identity = 2;
+    let cert = identity(2, vec![]);
+    let signed = cert.sign(&[&a, &b]).unwrap();
+    // Two hybrid signatures are about 16 KB: over the old 10 KiB cap, inside 32 KiB.
+    assert!(signed.len() > 10 * 1024 && signed.len() <= 32 * 1024);
+    assert_eq!(IdentityCert::open(&signed, &store, None, None), Ok(cert));
+}
+
+#[test]
+fn an_identity_certificate_one_byte_over_32_kib_is_too_large() {
+    use sl_proto::v2::identity::MAX_IDENTITY_CERT_BYTES;
+    assert_eq!(MAX_IDENTITY_CERT_BYTES, 32 * 1024);
+    let store = store_with(&secret(1));
+    let over = vec![0u8; MAX_IDENTITY_CERT_BYTES + 1];
+    assert_eq!(
+        IdentityCert::open(&over, &store, None, None),
+        Err(Refusal::TooLarge)
+    );
+}
