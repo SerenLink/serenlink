@@ -433,14 +433,31 @@ fn hand_sealed(bs: &[SealedBlock], device: &KeySigner) -> Vec<u8> {
 
 /// As `hand_sealed`, with the header listing `boot_ids`.
 fn hand_sealed_with(bs: &[SealedBlock], boot_ids: &[u32], device: &KeySigner) -> Vec<u8> {
+    hand_sealed_packed(bs, boot_ids, Compression::None, body_of(bs), device)
+}
+
+/// The blocks as a frame carries them, before compression.
+fn body_of(bs: &[SealedBlock]) -> Vec<u8> {
     let mut body = Vec::new();
-    let mut chain = [0; 32];
     for b in bs {
         sl_proto::varint::put_u64(&mut body, u64::from(b.count));
         sl_proto::varint::put_u64(&mut body, b.encoded.len() as u64);
         body.extend_from_slice(&b.encoded);
-        chain = chain_hash(&chain, b.first_seq, b.count, &block_hash(&b.encoded));
     }
+    body
+}
+
+/// A signed frame whose header is that of `bs`, carrying `packed` as its blocks.
+fn hand_sealed_packed(
+    bs: &[SealedBlock],
+    boot_ids: &[u32],
+    compression: Compression,
+    packed: Vec<u8>,
+    device: &KeySigner,
+) -> Vec<u8> {
+    let chain = bs.iter().fold([0; 32], |chain, b| {
+        chain_hash(&chain, b.first_seq, b.count, &block_hash(&b.encoded))
+    });
     let last = bs.last().unwrap();
     let payload = cbor::encode(&map(vec![
         (1, bytes(&[7; 16])),
@@ -450,16 +467,89 @@ fn hand_sealed_with(bs: &[SealedBlock], boot_ids: &[u32], device: &KeySigner) ->
         (5, uint(last.first_seq + u64::from(last.count))),
         (6, bytes(&[0; 32])),
         (7, bytes(&chain)),
-        (8, uint(0)),
+        (8, uint(compression as u64)),
         (
             9,
             sl_proto::v2::coset::cbor::value::Value::Array(
                 boot_ids.iter().map(|b| uint(u64::from(*b))).collect(),
             ),
         ),
-        (10, bytes(&body)),
+        (10, bytes(&packed)),
     ]));
     seal_one(Kind::Frame, payload, device)
+}
+
+/// Spec 3.3: compressed blocks are exactly one zstd frame. libzstd's one-call decompression
+/// takes any number of frames, skippable ones and (as built here) pre-1.0 ones included.
+#[cfg(feature = "zstd")]
+#[test]
+fn compressed_blocks_are_exactly_one_zstd_frame() {
+    use sl_proto::compress::compress;
+    use sl_proto::v2::frame::MAX_FRAME_BLOCKS_BYTES;
+
+    let device = KeySigner::from_seed([5; 32]);
+    let bs = blocks(2, 100);
+    let body = body_of(&bs);
+    let opened = |packed: Vec<u8>| {
+        let signed = hand_sealed_packed(&bs, &[1], Compression::Zstd, packed, &device);
+        open(&signed, &device.public_key()).map(|f| f.blocks)
+    };
+    let zstd = |data: &[u8]| compress(Compression::Zstd, data).unwrap();
+    let skippable = |magic: u32, data: &[u8]| {
+        let mut f = magic.to_le_bytes().to_vec();
+        f.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        f.extend_from_slice(data);
+        f
+    };
+    let one = zstd(&body);
+    assert_eq!(opened(one.clone()), Ok(bs.clone()));
+
+    let half = body.len() / 2;
+    // A zstd v0.7 frame: its magic, a one-byte header stating no size, a window byte, one raw
+    // block (type 1, then a big-endian size) and the end mark (type 3).
+    let mut legacy = vec![0x27, 0xb5, 0x2f, 0xfd, 0x00, 0x38];
+    legacy.extend_from_slice(&[0x40, (body.len() >> 8) as u8, body.len() as u8]);
+    legacy.extend_from_slice(&body);
+    legacy.extend_from_slice(&[0xc0, 0, 0]);
+    for (name, packed) in [
+        (
+            "two frames",
+            [zstd(&body[..half]), zstd(&body[half..])].concat(),
+        ),
+        ("an empty second frame", [one.clone(), zstd(&[])].concat()),
+        ("an empty first frame", [zstd(&[]), one.clone()].concat()),
+        (
+            "a skippable frame before",
+            [skippable(0x184D_2A50, b"note"), one.clone()].concat(),
+        ),
+        (
+            "an empty skippable frame before",
+            [skippable(0x184D_2A5F, b""), one.clone()].concat(),
+        ),
+        (
+            "a skippable frame after",
+            [one.clone(), skippable(0x184D_2A50, b"note")].concat(),
+        ),
+        ("a skippable frame alone", skippable(0x184D_2A50, &body)),
+        ("one trailing byte", [&one[..], &[0]].concat()),
+        ("trailing bytes", [&one[..], b"trailing"].concat()),
+        ("a cut frame", one[..one.len() - 1].to_vec()),
+        ("no frame", vec![]),
+        // One raw frame header (no size, 128 KiB window), a compressed block of three 0xff.
+        (
+            "a corrupt block",
+            vec![
+                0x28, 0xb5, 0x2f, 0xfd, 0, 0x38, 0x1d, 0, 0, 0xff, 0xff, 0xff,
+            ],
+        ),
+        ("a pre-1.0 frame", legacy),
+    ] {
+        assert_eq!(opened(packed), Err(Refusal::Malformed), "{name}");
+    }
+    // One frame that decompresses past the blocks' cap is over a size cap, as uncompressed
+    // blocks are.
+    let over = vec![0; MAX_FRAME_BLOCKS_BYTES + 1];
+    assert_eq!(opened(zstd(&over)), Err(Refusal::TooLarge));
 }
 
 /// One block of `n` equal samples: a packed run, a few bytes for any `n`.

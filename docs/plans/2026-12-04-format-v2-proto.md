@@ -3863,6 +3863,8 @@ git commit -m "sl-proto: block codec v2 with bit packing, decimal scaling, heart
 
 > **Amended 2026-12-22 (#145, G10, owner's decision of 2026-12-18).** A header's boot ids are a set (spec 1.5, 3.3): `open` and `seal` refuse ids not strictly ascending as `NonCanonical`, where the #62 amendment above let `seal` take them in any order, and a listed boot id that no block uses as `Malformed`. `seal` does not sort them. The tests are `a_frames_boot_ids_are_strictly_ascending_and_all_used` and `seal_refuses_boot_ids_open_would_refuse`.
 
+> **Amended 2026-12-22 (#145, G13, owner's decision of 2026-12-18).** Compressed blocks are exactly one zstd frame (spec 3.3). `open` reads them with `compress::decompress_one`, new and crate-internal, not `decompress`: libzstd's one-call decompression takes any number of frames, skips skippable ones, and as the `zstd` crate builds it reads the formats from before 1.0. A second, skippable or older frame, trailing bytes, and a cut or corrupt frame (reported as `TooLarge` before) are `Malformed`; output over the cap, or a stated size over it, is `TooLarge`. `decompress` keeps v1's behaviour: v1's recorder uses it. The test is `compressed_blocks_are_exactly_one_zstd_frame`.
+
 - [ ] **Step 1: Write the failing test**
 
 Create `crates/sl-proto/tests/v2_frame.rs`:
@@ -6013,6 +6015,8 @@ Check from Python: `tools/verify_evidence.py sl-proto/vectors $(cat sl-proto/vec
 
 > **Amended 2026-12-22 (#145, G10, owner's decision of 2026-12-18).** A CDDL comment states the rule for the lists that act as sets (hostnames, scope, protocol versions, boot ids), which CDDL cannot. No committed vector changes: each holds at most one entry per list.
 
+> **Amended 2026-12-22 (#145, G13, owner's decision of 2026-12-18).** A CDDL comment on the frame's key 10 says compressed blocks are exactly one zstd frame.
+
 Create `crates/sl-proto/cddl/check.sh`:
 
 ```bash
@@ -6486,6 +6490,8 @@ It is written from the spec, not from the Rust: COSE Sig_structure (RFC 9052 §4
 > **Amended 2026-12-22 (#140).** The verifier accepts, under an ignored key, a map whose keys Python counts as equal though CBOR does not (1 and `true`, 0 and `false`, 1 and 1.0), as spec 1.2 and Task 2's `decode` do: cbor2 put such a map in a dict, which dropped an entry, so it was refused as not deterministic. `read` now decodes arrays, maps and tags from the bytes and leaves cbor2 the integers, strings, bignums, floats and simple values; a map no dict can hold becomes `Pairs`, which is not a `dict`, so it is accepted as an ignored value and never read as one of the format's own maps. `Opaque` (the #114 amendment above) is gone, as `read` keeps every tag as read. Keys out of order or repeated are refused as before. The tests are `test_a_map_whose_keys_python_counts_as_equal`, `test_such_a_map_still_has_its_keys_in_order_and_once_each` and `test_such_a_map_never_passes_for_a_map_the_format_reads` in `IgnoredValues`.
 
 > **Amended 2026-12-22 (#145, G10, owner's decision of 2026-12-18).** The verifier refuses hostnames, a scope or boot ids not strictly ascending ("not in deterministic encoding: … not strictly ascending") and a boot id no block uses. It reads no release manifest. The checks on the two payloads move from `main` into `parse_identity` and `parse_frame`, so the tests (`OrderedSets`, `test_a_listed_boot_no_block_uses`) can reach them without signing.
+
+> **Amended 2026-12-22 (#145, G13, owner's decision of 2026-12-18).** The verifier already refused anything after a zstd frame; it now checks the frame's magic number first, so a skippable frame before it is refused for what it is, and its docstring no longer lists the rule as a known difference. The test is `test_zstd_is_exactly_one_frame`, the same cases as Task 10's.
 
 - [ ] **Step 1: Write the verifier**
 

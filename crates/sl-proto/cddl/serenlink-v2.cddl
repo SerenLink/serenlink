@@ -141,7 +141,8 @@ frame = {
   7 => bstr .size 32,               ; chain hash after the last block
   8 => 0..1,                        ; compression: none, zstd
   9 => [1*16 u32],                  ; boot ids covered, a set as above; exactly the blocks' boots
-  10 => bstr .ne h'',               ; blocks: (varint count, varint length, block)*, at least one
+  10 => bstr .ne h'',               ; blocks: (varint count, varint length, block)*, at least one;
+                                    ; compressed, exactly one zstd frame (spec section 3.3)
   extensions
 }
 

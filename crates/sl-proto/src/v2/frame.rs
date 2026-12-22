@@ -5,6 +5,9 @@
 //! recomputes the chain from the blocks, so one signature covers content, order and
 //! continuity, and the blocks' time anchors carry the timeline.
 //!
+//! Compressed blocks are exactly one zstd frame: a second or a skippable frame, or any trailing
+//! byte, is `Malformed`.
+//!
 //! v2 hashes are full SHA-256 with a domain prefix: the device owner chooses what is hashed,
 //! so continuity across frames must not rest on a truncated hash.
 use alloc::vec;
@@ -21,7 +24,7 @@ use super::refusal::Refusal;
 use super::signed::{self, Kind};
 use super::trust::TrustStore;
 use crate::auth::Signer;
-use crate::compress::{Compression, compress, decompress};
+use crate::compress::{Compression, compress, decompress_one};
 use crate::error::DecodeError;
 use crate::ids::Class;
 use crate::record::Gap;
@@ -276,7 +279,7 @@ pub fn open(signed_frame: &[u8], device_public: &[u8; 32]) -> Result<Frame, Refu
         return Err(Refusal::NonCanonical);
     }
     let body =
-        decompress(compression, m.bytes(10)?, MAX_FRAME_BLOCKS_BYTES).map_err(|e| match e {
+        decompress_one(compression, m.bytes(10)?, MAX_FRAME_BLOCKS_BYTES).map_err(|e| match e {
             DecodeError::Unsupported => Refusal::Unsupported,
             DecodeError::BadLength => Refusal::TooLarge,
             _ => Refusal::Malformed,
