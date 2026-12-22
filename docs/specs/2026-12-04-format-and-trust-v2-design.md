@@ -373,7 +373,10 @@ Frame header fields: device id, epoch, class, first and end sequence, the chain 
 first block and after the last, compression id, the boot ids covered (1 to 16, each below 2^32, strictly ascending).
 
 - **Compression** is applied to the concatenated blocks: zstd on Linux and in the plugin; none on
-  the appliance until ruzstd is measured on the board.
+  the appliance until ruzstd is measured on the board. Compressed blocks are exactly one zstd frame
+  (RFC 8878, magic number `0xFD2FB528`): a second frame, an empty one included, a skippable frame,
+  or any byte before or after the frame is refused as malformed. The frame's own content is not
+  held to one encoding, since a compressor's level and version may change it.
 - **Durability does not wait for the frame.** Each block is written and synced to the durable log
   when it seals, every 5 s, with its CRC and chain hash, as now. A power cut loses at most 5 s.
   Blocks sealed but not yet framed are framed and signed at the next frame close after reboot;
@@ -613,7 +616,8 @@ size cap (section 3.5), or an anchor that is not a later checkpoint
 consistent with the evidence's: the evidence is refused, with the reason.
 
 **Frames.** Bad device signature, broken chain, a block whose record count or boot does not match
-the header, a boot id in the header that no block uses, unknown codec or compression id: the server
+the header, a boot id in the header that no block uses, compressed blocks that are not exactly one
+zstd frame (section 3.3), refused as malformed, unknown codec or compression id: the server
 quarantines the frame as today and does not acknowledge it. The server never guesses at a format
 it does not know.
 

@@ -12,7 +12,6 @@ from the evidence itself.
 Written from the spec, not the Rust. Known differences:
 - Ed25519 here is `cryptography`'s verify, which is not the strict verification the Rust side
   uses, so it can accept a few signatures Rust refuses.
-- A zstd payload must be a single zstd frame; SerenLink writes one, a longer stream is refused.
 - Blocks are decoded and held to the header (spec 3.3), but much of the block codec is not in
   the spec (#132) and follows crates/sl-proto/src/v2/block.rs: the byte layout (field order,
   enum values, anchor flags), a define's no-scale byte 0x80, a column's own scale flag and scale
@@ -788,8 +787,11 @@ def decode_block(buf, records):
 
 
 def unzstd(data):
-    """One zstd frame, of at most MAX_BLOCKS bytes. python-zstandard trusts a content size the
-    frame header states over max_output_size, so that size is held to the cap first."""
+    """Spec 3.3: exactly one zstd frame, of at most MAX_BLOCKS bytes decompressed, with nothing
+    before or after it. The magic number is checked first, since libzstd skips a skippable frame.
+    python-zstandard trusts a content size the frame header states over max_output_size, so that
+    size is held to the cap first."""
+    need(data[:4] == zstandard.FRAME_HEADER, "bad zstd payload: not a zstd frame")
     try:
         size = zstandard.get_frame_parameters(data).content_size
         need(size == zstandard.CONTENTSIZE_UNKNOWN or size <= MAX_BLOCKS, "zstd frame over 256 KiB")

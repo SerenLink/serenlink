@@ -411,9 +411,37 @@ class Chain(unittest.TestCase):
     def test_no_blocks(self):
         raises(self, "empty", ve.check_blocks, frame(b""))
 
-    def test_zstd_trailing_data(self):
-        z = zstandard.ZstdCompressor().compress(b"\x01\x01x")
-        raises(self, "bad zstd payload", ve.check_blocks, frame(z + b"\x00", compression=1))
+    def test_zstd_is_exactly_one_frame(self):
+        """Spec 3.3, the cases of compressed_blocks_are_exactly_one_zstd_frame in v2_frame.rs."""
+        def skippable(magic, data):
+            return struct.pack("<II", magic, len(data)) + data
+        f = chained((1, ONE), (1, ONE))
+        body, z = f[10], zstandard.ZstdCompressor(level=1).compress
+        one, half = z(body), len(body) // 2
+        f[8], f[10] = 1, one
+        self.assertEqual(len(ve.check_blocks(f)), 2)
+        # A zstd v0.7 frame: window byte, one raw block with a big-endian size, the end mark.
+        legacy = b"\x27\xb5\x2f\xfd\x00\x38\x40" + len(body).to_bytes(2, "big") + body + b"\xc0\x00\x00"
+        not_a_frame, unused = "not a zstd frame", "unused data"
+        for name, packed, why in (
+            ("two frames", z(body[:half]) + z(body[half:]), unused),
+            ("an empty second frame", one + z(b""), unused),
+            ("a skippable frame before", skippable(0x184D2A50, b"note") + one, not_a_frame),
+            ("an empty skippable frame before", skippable(0x184D2A5F, b"") + one, not_a_frame),
+            ("a skippable frame after", one + skippable(0x184D2A50, b"note"), unused),
+            ("a skippable frame alone", skippable(0x184D2A50, body), not_a_frame),
+            ("one trailing byte", one + b"\x00", unused),
+            ("trailing bytes", one + b"trailing", unused),
+            ("a cut frame", one[:-1], "bad zstd payload"),
+            ("a corrupt block", b"\x28\xb5\x2f\xfd\x00\x38\x1d\x00\x00\xff\xff\xff", "bad zstd payload"),
+            ("a pre-1.0 frame", legacy, not_a_frame),
+        ):
+            with self.subTest(name):
+                raises(self, "bad zstd payload", ve.check_blocks, {**f, 10: packed})
+                raises(self, why, ve.check_blocks, {**f, 10: packed})
+
+        # python-zstandard stops at a frame that states it is empty, and never sees the next.
+        raises(self, "frame blocks empty", ve.check_blocks, {**f, 10: z(b"") + one})
 
     def test_zstd_output_over_256_kib(self):
         # A frame header stating its content size: python-zstandard would allocate it whole,
