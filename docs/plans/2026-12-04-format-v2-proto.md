@@ -3879,6 +3879,8 @@ git commit -m "sl-proto: block codec v2 with bit packing, decimal scaling, heart
 
 > **Amended 2026-12-22 (#132, G15).** `a_frame_refuses_a_block_for_the_reason_the_spec_gives` gains Task 9's new refusals of the same date: samples out of time order are `NonCanonical`, and two defines of one local id, a lost class of 3, a gap that ends before it starts and a column of another type than its define are `Malformed`. `block_refusal` is unchanged.
 
+> **Amended 2026-12-22 (#66, owner's decisions of 2026-12-22).** Spec 3.5 states the rule `Anchors::to_utc` and `summarise` already implement for a sample's UTC time, the data's UTC range and the samples with none, and spec 3.3 that `open` refuses as malformed a block given a record count of 0 or of 2^32 or more. Text only; no code changed.
+
 - [ ] **Step 1: Write the failing test**
 
 Create `crates/sl-proto/tests/v2_frame.rs`:
@@ -4778,6 +4780,8 @@ git commit -m "sl-proto: RFC 9162 Merkle tree with inclusion and consistency pro
 > **Amended 2026-12-22 (#144, G18).** An anchor's consistency path holds up to 65 hashes, as `verify_consistency` allows (Task 11's #55 amendment), not 64: `hashes` takes its bound, `MAX_PROOF_HASHES` for an inclusion path and `MAX_CONSISTENCY_HASHES` here; a 66th is `Malformed`. `MAX_ANCHOR_BYTES` still holds one: both checkpoints and 65 hashes leave room for four time-stamp tokens of 13 KiB. The code below does not include it; the test is `an_anchors_consistency_path_holds_up_to_65_hashes` in `v2_evidence.rs`.
 
 > **Amended 2026-12-22 (#144, G19).** Leaf 0 is the genesis entry's: `open_receipt` refuses an inclusion proof whose leaf index is 0 as `Malformed`, since evidence carries receipts for frames and device certificates only, and spec 3.5 and 7 say so. Before, a certificate at leaf 0 passed. `receipt` still writes such a receipt (#147). The code below does not include it; the test is `a_frame_or_certificate_at_leaf_0_is_refused` in `v2_evidence.rs`.
+
+> **Amended 2026-12-22 (#66, owner's decisions of 2026-12-22).** Spec 3.5 states the lag as `Evidence::lag_ms` already gives it: signed, and none without a UTC range or when it does not fit an `i64`. Text only; no code changed.
 
 - [ ] **Step 1: Extend the test helpers**
 
@@ -6512,6 +6516,15 @@ It is written from the spec, not from the Rust: COSE Sig_structure (RFC 9052 §4
 > **Amended 2026-12-22 (#145, G14).** The verifier's messages make Task 10's distinction: "not in deterministic encoding: …" (`one_encoding`) for a second encoding in a block, its framing or an ordered set, "unsupported block version N" and "unsupported compression id N", and anything else is malformed. The test is `Reasons`, the same cases as Task 10's but for column order, which the verifier does not check yet (#135).
 
 > **Amended 2026-12-22 (#135, #132 and #48).** The verifier refuses a block column with a lower `local_id` than the column before it as "not in deterministic encoding", right after reading it and before the rest of the column's header, as Task 9's #121 amendment has the Rust do. It holds blocks to Task 9's #132 rules, each at the same point as the Rust: two defines of one local id, a lost class over 2, a gap within the block's boot that ends before it starts and a column of another type than its define are malformed, and a column's samples out of time order are "not in deterministic encoding". Spec 3.1 now states the byte layout, so the docstring no longer lists the block codec as a known difference. The tests are `test_columns_in_local_id_order`, `test_a_columns_order_is_refused_before_the_rest_of_its_header_is_read`, `test_one_define_for_a_local_id`, `test_a_gaps_lost_class_is_a_class_id`, `test_a_gap_within_the_blocks_boot_does_not_end_before_it_starts`, `test_a_column_has_its_defines_value_type` and `test_a_columns_samples_in_time_order` in `Blocks`, and new cases in `Reasons`.
+
+> **Amended 2026-12-22 (#66, owner's decisions of 2026-12-22).** The verifier reports the data facts of spec 3.5, "What a verifier reports", from the blocks `check_blocks` decodes, so its docstring no longer lists them as a known difference.
+>
+> - `summarise` dates each sample by the rule spec 3.5 now states and gives the UTC range, the samples with no UTC time, the gaps and the logbook entries; `lag_ms` gives the lag, `None` without a range or outside a signed 64-bit integer.
+> - `data_lines` writes them, and `main` prints the whole report at once, after the last check. Step 2's expected output is therefore no longer five fact lines but the lines `trust store`, `device`, `hardware`, `key`, `frame`, `registered`, `anchor`, one `token` per time-stamp token, `data`, `unanchored`, `lag`, `gaps`, one `gap` each, `entries`, one `entry` each with an `attachment` line per hash, `limits` (nothing prevents a live false feed into a software-key device), then `OK`. The committed evidence has no anchor, gap or entry: no UTC range, 9 of 9 samples with no UTC time, no lag.
+> - Times print in ms and, up to the year 9999, as UTC.
+> - Text the device chose (an entry's text, the hardware id) goes through `quoted`, and a refusal's reason through `printable`: line ends, control characters, ANSI escapes, bidirectional and other characters that do not print are escaped. A refusal could name a signer's algorithm given as text, line ends included, and so print a line of the evidence's choosing after `REFUSED`.
+>
+> The tests are `Summary` (the rule and the lag, worked out by hand, and the block vector), `Report`, and in `Vectors` `test_vectors_verify`, `test_without_an_anchor` and `test_a_refusal_cannot_forge_a_line`.
 
 - [ ] **Step 1: Write the verifier**
 
