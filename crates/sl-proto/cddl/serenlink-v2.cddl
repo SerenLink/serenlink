@@ -154,7 +154,7 @@ device-cert-entry = [2, object-hash: bstr .size 32, registered-ms: uint,
 
 inclusion-proof = [                 ; RFC 9942 section 5.2
   tree-size: uint,
-  leaf-index: uint,
+  leaf-index: uint,                 ; 0 is genesis: refused for a frame or device certificate
   inclusion-path: [1*64 bstr .size 32],
 ]
 

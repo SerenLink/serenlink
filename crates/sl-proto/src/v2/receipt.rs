@@ -328,7 +328,7 @@ fn hashes(v: &Value, most: usize) -> Result<Vec<Hash>, Refusal> {
         .collect()
 }
 
-/// Open a receipt for `entry`: the checkpoint, the leaf index, the key id and the half used.
+/// Open a receipt for `entry`, a frame's or a device certificate's: the checkpoint, the leaf index, the key id and the half used.
 fn open_receipt(
     bytes_: &[u8],
     entry: &LogEntry,
@@ -362,6 +362,10 @@ fn open_receipt(
         return Err(Refusal::Malformed);
     };
     let (size, index) = (cbor::as_u64(size)?, cbor::as_u64(index)?);
+    // Leaf 0 is the genesis entry's, and evidence carries no receipt for that (spec 3.5).
+    if index == 0 {
+        return Err(Refusal::Malformed);
+    }
     let path = hashes(path, MAX_PROOF_HASHES)?;
     if path.is_empty() {
         return Err(Refusal::Malformed);

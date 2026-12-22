@@ -825,6 +825,7 @@ def receipts_for(statement, entry, log_keys):
         need(set(labels(ru, "receipt header")) == {VDP}, "receipt header")
         need(set(labels(ru[VDP], "receipt proofs")) == {-1}, "receipt proofs")
         size, index, path = array(canonical(array(ru[VDP][-1], "inclusion proofs", 1, 1)[0]), "inclusion proof", 3, 3)
+        need(uint(index, "leaf index") != 0, "leaf 0 is the genesis entry's")
         leaf = hashlib.sha256(b"\x00" + deterministic(entry(signed, registered))).digest()
         root = inclusion_root(leaf, index, size, path)
         k, alg, cp = open_checkpoint_sig(rp, rsig, root, log_keys)

@@ -710,3 +710,32 @@ fn an_anchors_consistency_path_holds_up_to_65_hashes() {
     let a = anchor(&signed, &proof[..64], &tokens());
     assert_eq!(opened(&a), Err(Refusal::BrokenChain));
 }
+
+#[test]
+fn a_frame_or_certificate_at_leaf_0_is_refused() {
+    // Spec 3.5: index 0 is the genesis entry's. A log without one, both orders.
+    let w = world();
+    let f = signed_frame(&w, 100, 2);
+    let entries = [
+        cert_entry(&w).to_bytes(),
+        frame_entry(&w, &f, registered(0)).to_bytes(),
+    ];
+    let opened = |first: usize, genesis: bool| {
+        let mut tree = MemTree::new();
+        if genesis {
+            tree.push(&LogEntry::genesis(T0).to_bytes());
+        }
+        tree.push(&entries[first]);
+        tree.push(&entries[1 - first]);
+        let cp = checkpoint(&tree);
+        let shift = u64::from(genesis);
+        let at = |i: usize| receipts(&w.log, &cp, &tree, (i ^ first) as u64 + shift, &BOTH);
+        let c = attach(&w.device_cert, CERT_MS, &at(0)).unwrap();
+        let f = attach(&f, registered(0), &at(1)).unwrap();
+        verify_evidence(&f, &c, &w.identity_cert, None, &w.store).err()
+    };
+    assert_eq!(opened(0, true), None);
+    assert_eq!(opened(0, false), Some(Refusal::Malformed), "certificate");
+    // At leaf 0 a frame has no room for its certificate before it either.
+    assert_eq!(opened(1, false), Some(Refusal::Malformed), "frame");
+}
