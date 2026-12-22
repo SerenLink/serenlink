@@ -18,7 +18,7 @@ use sl_proto::v2::receipt::{
 use sl_proto::v2::refusal::Refusal;
 use sl_proto::v2::release::{ReleaseSecret, Roles};
 use sl_proto::v2::signed::FORMAT_LABEL;
-use sl_proto::v2::trust::{FloorStep, TrustStore};
+use sl_proto::v2::trust::{FloorStep, IdentityRevocation, TrustStore};
 
 const T0: u64 = 1_796_000_000_000;
 const CERT_MS: u64 = T0 + 500;
@@ -134,6 +134,23 @@ fn an_identity_floor_counts_from_the_device_certificates_registration() {
     assert!(CERT_MS + 1 < registered(2));
     assert_eq!(
         verify_evidence(&f, &c, &w.identity_cert, None, &floored(CERT_MS)).err(),
+        Some(Refusal::Revoked)
+    );
+}
+
+#[test]
+fn a_listed_identity_revocation_counts_from_the_device_certificates_registration() {
+    // As the identity floor does: the identity, serial 2, is listed from `from_ms`.
+    let w = world();
+    let (frames, tree) = log_of_frames(&w, registered);
+    let (f, c) = bundle(&w, &w.log, &frames, &tree, 2, registered(2), &BOTH);
+    let listed = |from_ms| TrustStore {
+        revoked_identity_serials: vec![IdentityRevocation { serial: 2, from_ms }],
+        ..w.store.clone()
+    };
+    assert!(verify_evidence(&f, &c, &w.identity_cert, None, &listed(CERT_MS + 1)).is_ok());
+    assert_eq!(
+        verify_evidence(&f, &c, &w.identity_cert, None, &listed(CERT_MS)).err(),
         Some(Refusal::Revoked)
     );
 }

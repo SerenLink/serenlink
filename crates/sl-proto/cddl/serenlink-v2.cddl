@@ -31,7 +31,7 @@ trust-store = {
   3 => [1*6 release-key],           ; release keys and log keys
   4 => thresholds,
   5 => uint,                        ; min_identity_serial, revoked whatever the time
-  6 => [0*64 uint],                 ; revoked identity certificate serials
+  6 => [0*64 identity-revocation],
   7 => u32,                         ; min_full_version
   ? 8 => bstr .size (1..2048),      ; appliance TLS root, DER
   9 => [0*256 device-revocation],
@@ -39,6 +39,10 @@ trust-store = {
   ? 11 => [1*32 identity-floor-step], ; identity floor above 5; absent: none
   extensions
 }
+
+; Device certificates the identity signed that were registered before from-ms keep their
+; standing.
+identity-revocation = [serial: uint, from-ms: uint]
 
 ; Device certificates have their own serial space. Frames registered before
 ; from-ms keep their standing.
@@ -53,7 +57,7 @@ device-revocation = [serial: uint, from-ms: uint]
 ; year compacts revocations for 32 years before two must merge. CDDL cannot state
 ; it, but a store refuses (spec 1.5) steps not strictly ascending in both serial and
 ; from-ms, a listed device revocation its own floor covers (revoked by the floor from
-; its from-ms or earlier), and a revoked identity serial below min_identity_serial.
+; its from-ms or earlier).
 device-floor-step = [serial: uint .ge 1, from-ms: uint]
 
 ; The identity floor is [[min_identity_serial, 0]] ++ these steps, read as the device
@@ -61,7 +65,8 @@ device-floor-step = [serial: uint .ge 1, from-ms: uint]
 ; above it, and the time compared is its device certificate's registration. CDDL cannot
 ; state it, but a store refuses (spec 1.5) a first step not above min_identity_serial,
 ; and steps not strictly ascending in both serial and from-ms; so every step is from
-; 1 ms at least.
+; 1 ms at least. It also refuses a listed identity revocation this floor covers, the
+; minimum's step included: any below min_identity_serial.
 identity-floor-step = [serial: uint .ge 1, from-ms: uint .ge 1]
 
 release-key = {

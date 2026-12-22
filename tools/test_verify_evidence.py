@@ -1203,7 +1203,13 @@ class Store(unittest.TestCase):
         self.refuses(store([key(n) for n in range(1, 8)]), "release keys")
 
     def test_over_cap(self):
-        self.refuses(store([key(1)], extra={1000: bytes(33 * 1024)}), "33 KiB")
+        # Padded under an ignored key to the cap exactly, then one byte over.
+        self.assertEqual(ve.MAX_TRUST_STORE, 34 * 1024)
+        overhead = len(store([key(1)], extra={1000: bytes(34_000)})) - 34_000
+        at_cap = store([key(1)], extra={1000: bytes(34 * 1024 - overhead)})
+        self.assertEqual(len(at_cap), 34 * 1024)
+        ve.parse_store(at_cap)
+        self.refuses(store([key(1)], extra={1000: bytes(34 * 1024 - overhead + 1)}), "34 KiB")
 
     def test_window_backwards(self):
         k = key(2, 32)
@@ -1224,10 +1230,21 @@ class Store(unittest.TestCase):
                 self.refuses(store([key(1), {**key(2, 2), **window}]), "only a log key")
 
     def test_revoked_identities_out_of_order_or_repeated(self):
-        for serials in ([9, 7], [7, 7], [3, 9, 7]):
-            with self.subTest(serials=serials):
-                self.refuses(store([key(1)], extra={6: serials}), "revoked identities not strictly ascending")
-        ve.parse_store(store([key(1)], extra={6: [3, 7, 9]}))
+        for listed in ([[9, 1], [7, 2]], [[7, 1], [7, 2]], [[7, 1], [7, 1]], [[3, 1], [9, 2], [7, 3]]):
+            with self.subTest(listed=listed):
+                self.refuses(store([key(1)], extra={6: listed}), "revoked identities not strictly ascending")
+        ve.parse_store(store([key(1)], extra={6: [[3, 3], [7, 2], [9, 1]]}))
+
+    def test_revoked_identities_over_the_cap(self):
+        ve.parse_store(store([key(1)], extra={6: [[i, 1] for i in range(1, 65)]}))
+        self.refuses(store([key(1)], extra={6: [[i, 1] for i in range(1, 66)]}), "revoked identities")
+
+    def test_revoked_identities_not_a_list_of_pairs_of_uints(self):
+        # [7] is the bare serial this list once held.
+        for value in (7, [7, 1], [7], [[7]], [[7, 1, 2]], [[-1, 1]], [[7, -1]], [[True, 1]], [[7, True]],
+                      [[1 << 64, 1]], [[7, 1 << 64]]):
+            with self.subTest(value=value):
+                self.refuses(store([key(1)], extra={6: value}), "identit")
 
     def test_revoked_devices_out_of_order_or_repeated(self):
         for devices in ([[9, 1], [7, 2]], [[7, 1], [7, 2]], [[7, 1], [7, 1]]):
@@ -1264,8 +1281,16 @@ class Store(unittest.TestCase):
 
     def test_a_revocation_the_store_already_covers(self):
         # Listing what the store's own minimum or floor revokes is a second encoding of it.
-        self.refuses(store([key(1)], extra={5: 5, 6: [3, 7]}), "revoked identity below min_identity_serial")
-        ve.parse_store(store([key(1)], extra={5: 5, 6: [5, 7]}))
+        for listed in ([[3, 0], [7, 1]], [[3, 9000], [7, 1]], [[4, 1], [7, 1]]):
+            with self.subTest(listed=listed):
+                self.refuses(store([key(1)], extra={5: 5, 6: listed}), "covered by the identity floor")
+        ve.parse_store(store([key(1)], extra={5: 5, 6: [[5, 0], [7, 1]]}))
+        # A timed step of the identity floor covers a listed identity from its own time on.
+        floor = [[7, 3000], [9, 6000]]
+        for listed in ([5, 3000], [6, 4000], [7, 6000], [8, 7000]):
+            with self.subTest(listed=listed):
+                self.refuses(store([key(1)], extra={5: 5, 6: [listed], 11: floor}), "covered by the identity floor")
+        ve.parse_store(store([key(1)], extra={5: 5, 6: [[6, 2999], [7, 5999], [9, 9000]], 11: floor}))
         for floor, devices in (([[8, 5000]], [[7, 5000]]), ([[8, 5000]], [[7, 6000]]), ([[8, 5000]], [[3, 9000], [8, 1]]),
                                ([[5, 3000], [9, 6000]], [[4, 3000]]), ([[5, 3000], [9, 6000]], [[5, 6000]]),
                                ([[5, 3000], [9, 6000]], [[8, 7000]])):
@@ -1307,9 +1332,9 @@ class Store(unittest.TestCase):
                 self.refuses(store([key(1)], extra={11: value}), "identity floor")
 
 
-def parsed(version=2, min_identity=1, identities=(7,), devices=((7, 5000),), floor=(), identity_floor=()):
+def parsed(version=2, min_identity=1, identities=((7, 5000),), devices=((7, 5000),), floor=(), identity_floor=()):
     """A parsed store; `floor` and `identity_floor` hold the floors' (serial, from_ms) steps."""
-    extra = {1: version, 5: min_identity, 6: list(identities), 9: [list(d) for d in devices]}
+    extra = {1: version, 5: min_identity, 6: [list(i) for i in identities], 9: [list(d) for d in devices]}
     if floor:
         extra[10] = [list(step) for step in floor]
     if identity_floor:
@@ -1337,10 +1362,24 @@ class Successor(unittest.TestCase):
         raises(self, "min_identity_serial falls", ve.check_successor, current, parsed(min_identity=4, identities=()))
         ve.check_successor(current, parsed(min_identity=5, identities=()))
 
-    def test_a_revoked_serial_dropped_at_or_above_the_new_minimum(self):
-        for minimum in (1, 7):
-            with self.subTest(minimum=minimum):
-                self.refuses(parsed(min_identity=minimum, identities=()), "drops a revoked identity")
+    def test_an_identity_revocation_dropped_or_moved_later(self):
+        for identities in ((), ((8, 1),), ((7, 5001),)):
+            with self.subTest(identities=identities):
+                self.refuses(parsed(identities=identities), "drops or delays an identity revocation")
+        # Revoking more, or from earlier, is growth.
+        ve.check_successor(self.current, parsed(identities=((3, 9), (7, 4000))))
+
+    def test_an_identity_revocation_leaves_only_when_the_new_floor_covers_it(self):
+        # Identity 7 is revoked from 5,000 ms; dropping it un-revokes it unless the successor's
+        # minimum, or a timed step from that time or earlier, covers it.
+        for minimum, floor in ((1, ()), (7, ()), (1, ((7, 1),)), (1, ((8, 5001),)),
+                               (1, ((7, 1000), (9, 6000))), (7, ((8, 5001),))):
+            with self.subTest(minimum=minimum, floor=floor):
+                self.refuses(parsed(min_identity=minimum, identities=(), identity_floor=floor),
+                             "drops or delays an identity revocation")
+        for minimum, floor in ((8, ()), (1, ((8, 5000),)), (1, ((8, 1000),)), (1, ((5, 1000), (8, 5000)))):
+            with self.subTest(minimum=minimum, floor=floor):
+                ve.check_successor(self.current, parsed(min_identity=minimum, identities=(), identity_floor=floor))
 
     def test_a_device_revocation_dropped_or_moved_later(self):
         for devices in ((), ((8, 1),), ((7, 5001),)):
@@ -1409,7 +1448,8 @@ class Successor(unittest.TestCase):
 
     def test_the_identity_floor_check_is_pointwise(self):
         # As for devices: check_successor checks the identity floor only at the top serial of
-        # each old step, the minimum's at time 0 included; the rule is pointwise.
+        # each old step, the minimum's at time 0 included; the rule is pointwise. Each old listed
+        # identity is still revoked, by the new floor or list, no later.
         rng = random.Random(122)
 
         def identity():
@@ -1418,7 +1458,12 @@ class Successor(unittest.TestCase):
             for _ in range(rng.randrange(5)):
                 serial, from_ms = serial + rng.randrange(1, 4), from_ms + rng.randrange(1, 4)
                 steps.append([serial, from_ms])
-            return {5: minimum, 6: [], 9: [], **({11: steps} if steps else {})}
+            listed = sorted([serial, rng.randrange(16)] for serial in rng.sample(range(16), rng.randrange(4)))
+            return {5: minimum, 6: listed, 9: [], **({11: steps} if steps else {})}
+
+        def revoked_from(s, serial):
+            times = (ve.floor_from(ve.identity_steps(s), serial), dict((i, t) for i, t in s[6]).get(serial))
+            return min((t for t in times if t is not None), default=None)
 
         def no_later(new, old):
             return old is None or (new is not None and new <= old)
@@ -1427,7 +1472,8 @@ class Successor(unittest.TestCase):
             old, new = {1: 1, **identity()}, {1: 2, **identity()}
             top = max(serial for serial, _ in ve.identity_steps(old) + ve.identity_steps(new) + [[0, 0]])
             pointwise = all(no_later(ve.floor_from(ve.identity_steps(new), s), ve.floor_from(ve.identity_steps(old), s))
-                            for s in range(top + 2))
+                            for s in range(top + 2)) \
+                and all(no_later(revoked_from(new, s), t) for s, t in old[6])
             try:
                 ve.check_successor(old, new)
                 grows = True
@@ -1504,8 +1550,8 @@ class Device(unittest.TestCase):
 
 
 class Identity(unittest.TestCase):
-    """Spec 1.5: an identity below min_identity_serial or listed is revoked whatever the time;
-    one a timed step reaches stands only for device certificates registered before its from_ms."""
+    """Spec 1.5: an identity below min_identity_serial is revoked whatever the time; one a timed
+    step reaches, or listed, stands only for device certificates registered before its from_ms."""
 
     def test_each_serial_from_the_first_step_above_it(self):
         s = parsed(identities=(), identity_floor=((5, 3000), (9, 6000)))
@@ -1519,24 +1565,30 @@ class Identity(unittest.TestCase):
         self.assertTrue(ve.identity_ok(s, 9, 10**12))
 
     def test_listed(self):
-        s = parsed(identities=(3, 9), identity_floor=((5, 3000),))
-        self.assertFalse(ve.identity_ok(s, 3, 0))
-        self.assertFalse(ve.identity_ok(s, 9, 0))
+        # Inside a step's range, where only an earlier time may be listed, or above the floor.
+        s = parsed(identities=((3, 1000), (9, 7000), (10, 0)), identity_floor=((5, 3000),))
+        for serial, from_ms in ((3, 1000), (9, 7000)):
+            self.assertTrue(ve.identity_ok(s, serial, from_ms - 1))
+            self.assertFalse(ve.identity_ok(s, serial, from_ms))
+        self.assertFalse(ve.identity_ok(s, 10, 0))
+        self.assertTrue(ve.identity_ok(s, 11, 10**12))
 
 
 class IdentityFloor(unittest.TestCase):
     """The committed evidence (identity serial 2, its device certificate registered at
     1796000000500 ms and the frame at 1796000001000 ms) through `main`, under its store with an
-    identity floor added: the floor counts from the certificate's registration, not the frame's."""
+    identity floor, or a listed identity, added: either counts from the certificate's registration,
+    not the frame's."""
 
     CERT_REGISTERED = 1796000000500
 
-    def verify(self, *steps):
+    def verify(self, *steps, listed=()):
         original = ve.pinned_store
 
         def floored(d, pin):
             s, keys = original(d, pin)
-            return {**s, 11: [list(step) for step in steps]}, keys
+            floor = {11: [list(step) for step in steps]} if steps else {}
+            return {**s, **floor, 6: [list(i) for i in listed]}, keys
 
         with mock.patch.object(ve, "pinned_store", floored), contextlib.redirect_stdout(io.StringIO()) as out:
             ve.main(VECTORS, PIN)
@@ -1552,6 +1604,14 @@ class IdentityFloor(unittest.TestCase):
         for steps in (((3, self.CERT_REGISTERED + 1),), ((3, 1796000001000),), ((2, 1), (4, self.CERT_REGISTERED + 1))):
             with self.subTest(steps=steps):
                 self.assertTrue(self.verify(*steps).endswith("OK\n"))
+
+    def test_listed_from_the_certificates_registration(self):
+        for from_ms in (self.CERT_REGISTERED, self.CERT_REGISTERED - 1, 0):
+            with self.subTest(from_ms=from_ms):
+                raises(self, "identity certificate revoked", lambda: self.verify(listed=((2, from_ms),)))
+        for from_ms in (self.CERT_REGISTERED + 1, 1796000001000):
+            with self.subTest(from_ms=from_ms):
+                self.assertTrue(self.verify(listed=((2, from_ms),)).endswith("OK\n"))
 
 
 class Floor(unittest.TestCase):

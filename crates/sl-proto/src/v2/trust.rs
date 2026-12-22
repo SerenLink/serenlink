@@ -14,7 +14,7 @@
 //! of 0, an empty floor, a device floor step at serial 0, an identity floor whose first step
 //! is not above `min_identity_serial` or is from 0, floor steps not strictly ascending in both
 //! serial and `from_ms`, revocation lists not strictly ascending by serial, and a listed
-//! revocation that `min_identity_serial` or the device floor already makes are
+//! revocation that the identity floor (its minimum included) or the device floor already makes are
 //! `NonCanonical`. Only a log key carries a validity window, since windows bind only log-key
 //! checkpoints: on another key one would look binding and not be.
 //!
@@ -29,13 +29,14 @@
 //! `identity_floor` (key 11) holds the timed steps above it. Its time is compared with the
 //! receipted registration time of the device certificate the identity signed, so certificates
 //! registered before keep their standing, and so do their devices' later frames (ADR 0018).
-//! A listed identity revocation has no time: it revokes whatever the time.
+//! A listed identity revocation takes effect from its `from_ms`, compared with the same
+//! registration time (ADR 0023).
 //!
 //! Revocation only grows from a store to its successor (`accept_successor`): every serial the
 //! current identity floor (its minimum included) or device floor revokes, the successor's
-//! revokes from the same time or earlier, so `min_identity_serial` never falls; a serial
-//! leaves `revoked_identity_serials` only once it is below the successor's minimum; and a
-//! device revocation is never moved later nor dropped unless the successor's floor covers it.
+//! revokes from the same time or earlier, so `min_identity_serial` never falls; and a listed
+//! revocation, of an identity or a device, is never moved later nor dropped unless the
+//! successor's floor of its kind covers it.
 //! Raising the minimum, or adding floor steps, is how a store makes room in its capped lists.
 //! Since a floor's time never falls as the serial rises, the check need only look at the top
 //! serial of each current step's range.
@@ -51,13 +52,13 @@ use super::release::{ReleaseKey, ReleaseSecret, Roles};
 use super::signed::{self, Kind};
 
 /// Three hybrid signatures (about 8 KB each) and a full payload fit.
-pub const MAX_TRUST_STORE_BYTES: usize = 33 * 1024;
+pub const MAX_TRUST_STORE_BYTES: usize = 34 * 1024;
 /// Release keys and log keys together.
 pub const MAX_RELEASE_KEYS: usize = 6;
 pub const MAX_REVOKED_IDENTITIES: usize = 64;
 pub const MAX_REVOKED_DEVICES: usize = 256;
 /// Steps of the device floor. One step a year compacts revocations for 32 years before two
-/// steps must merge; a full floor is about 600 bytes of the store's 33 KiB.
+/// steps must merge; a full floor is about 600 bytes of the store's 34 KiB.
 pub const MAX_FLOOR_STEPS: usize = 32;
 /// Steps of the identity floor, above `min_identity_serial`.
 pub const MAX_IDENTITY_FLOOR_STEPS: usize = 32;
@@ -94,6 +95,15 @@ impl Thresholds {
     }
 }
 
+/// A revoked identity certificate. Device certificates it signed that were registered before
+/// `from_ms` keep their standing, and so do their devices' later frames; later ones are
+/// refused. Without a proven registration time every revocation applies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IdentityRevocation {
+    pub serial: u64,
+    pub from_ms: u64,
+}
+
 /// A revoked device certificate. Frames registered before `from_ms` keep their standing;
 /// later ones are refused. Without a proven registration time every revocation applies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -124,7 +134,9 @@ pub struct TrustStore {
     /// serial above the minimum and the first `from_ms` at least 1. No steps (empty) is
     /// written by leaving the field out.
     pub identity_floor: Vec<FloorStep>,
-    pub revoked_identity_serials: Vec<u64>,
+    /// Strictly ascending by serial, none that the identity floor already revokes from the same
+    /// time or earlier.
+    pub revoked_identity_serials: Vec<IdentityRevocation>,
     pub min_full_version: u32,
     pub appliance_tls_root: Option<Vec<u8>>,
     /// Device certificates (signed by the identity key) have their own serial space. Steps
@@ -175,7 +187,7 @@ impl TrustStore {
                 Value::Array(
                     self.revoked_identity_serials
                         .iter()
-                        .map(|s| uint(*s))
+                        .map(|r| Value::Array(vec![uint(r.serial), uint(r.from_ms)]))
                         .collect(),
                 ),
             ),
@@ -287,25 +299,18 @@ impl TrustStore {
             config: threshold(4, Roles::CONFIG)?,
             identity: threshold(5, Roles::IDENTITY)?,
         };
-        let revoked_identity_serials = m
-            .array(6)?
-            .iter()
-            .map(cbor::as_u64)
-            .collect::<Result<Vec<_>, _>>()?;
-        if revoked_identity_serials.len() > MAX_REVOKED_IDENTITIES {
+        let identities = m.array(6)?;
+        if identities.len() > MAX_REVOKED_IDENTITIES {
             return Err(Refusal::TooLarge);
         }
-        if !cbor::ascending(revoked_identity_serials.iter().copied()) {
+        let revoked_identity_serials = identities
+            .iter()
+            .map(|r| serial_from(r).map(|(serial, from_ms)| IdentityRevocation { serial, from_ms }))
+            .collect::<Result<Vec<_>, _>>()?;
+        if !cbor::ascending(revoked_identity_serials.iter().map(|r| r.serial)) {
             return Err(Refusal::NonCanonical);
         }
         let min_identity_serial = m.u64(5)?;
-        // A serial below the minimum is revoked already: listing it is a second encoding.
-        if revoked_identity_serials
-            .iter()
-            .any(|s| *s < min_identity_serial)
-        {
-            return Err(Refusal::NonCanonical);
-        }
         let appliance_tls_root = match m.get(8) {
             Some(v) => {
                 let root = cbor::as_bytes(v)?;
@@ -325,13 +330,7 @@ impl TrustStore {
         }
         let revoked_devices = devices
             .iter()
-            .map(|r| match cbor::as_array(r)? {
-                [serial, from] => Ok(DeviceRevocation {
-                    serial: cbor::as_u64(serial)?,
-                    from_ms: cbor::as_u64(from)?,
-                }),
-                _ => Err(Refusal::Malformed),
-            })
+            .map(|r| serial_from(r).map(|(serial, from_ms)| DeviceRevocation { serial, from_ms }))
             .collect::<Result<Vec<_>, _>>()?;
         if !cbor::ascending(revoked_devices.iter().map(|r| r.serial)) {
             return Err(Refusal::NonCanonical);
@@ -351,7 +350,14 @@ impl TrustStore {
         {
             return Err(Refusal::NonCanonical);
         }
-        // Neither may a revocation the floor already makes be listed.
+        // Neither may a revocation that the floor of its kind already makes be listed; below the
+        // minimum, the identity floor revokes from 0.
+        if revoked_identity_serials.iter().any(|r| {
+            r.serial < min_identity_serial
+                || floor_from(&identity_floor, r.serial).is_some_and(|t| t <= r.from_ms)
+        }) {
+            return Err(Refusal::NonCanonical);
+        }
         if revoked_devices
             .iter()
             .any(|r| floor_from(&device_floor, r.serial).is_some_and(|t| t <= r.from_ms))
@@ -444,9 +450,12 @@ impl TrustStore {
                 next.identity_floor_from(top).is_some_and(|t| t <= f.from_ms)
             })
         })
-            && self.revoked_identity_serials.iter().all(|s| {
-                *s < next.min_identity_serial
-                    || next.revoked_identity_serials.binary_search(s).is_ok()
+            && self.revoked_identity_serials.iter().all(|r| {
+                next.identity_floor_covers(r)
+                    || next
+                        .revoked_identity_serials
+                        .binary_search_by_key(&r.serial, |n| n.serial)
+                        .is_ok_and(|i| next.revoked_identity_serials[i].from_ms <= r.from_ms)
             })
             // `floor_from` never falls as the serial rises, so over each current step's range
             // the successor's is latest at the range's top serial (none below serial 0).
@@ -474,11 +483,15 @@ impl TrustStore {
 
     /// Whether an identity certificate stands for a device certificate registered at
     /// `registered_ms`; `None` (no proven time) means any revocation of the serial applies,
-    /// the identity floor's included. A listed identity is revoked whatever the time.
+    /// the identity floor's included.
     pub fn identity_ok(&self, serial: u64, registered_ms: Option<u64>) -> bool {
-        self.identity_floor_from(serial)
-            .is_none_or(|from_ms| registered_ms.is_some_and(|t| t < from_ms))
-            && !self.revoked_identity_serials.contains(&serial)
+        let before = |from_ms| registered_ms.is_some_and(|t| t < from_ms);
+        self.identity_floor_from(serial).is_none_or(before)
+            && self
+                .revoked_identity_serials
+                .iter()
+                .filter(|r| r.serial == serial)
+                .all(|r| before(r.from_ms))
     }
 
     /// The time from which the identity floor revokes `serial`: 0 below `min_identity_serial`,
@@ -488,6 +501,13 @@ impl TrustStore {
         self.identity_steps()
             .find(|f| serial < f.serial)
             .map(|f| f.from_ms)
+    }
+
+    /// Whether the identity floor, its minimum included, already revokes what `r` revokes: the
+    /// same certificate, from the same time or earlier.
+    pub fn identity_floor_covers(&self, r: &IdentityRevocation) -> bool {
+        self.identity_floor_from(r.serial)
+            .is_some_and(|t| t <= r.from_ms)
     }
 
     /// `[[min_identity_serial, 0]] ++ identity_floor`, the minimum's step left out at 0.
@@ -536,6 +556,14 @@ fn floor_from(steps: &[FloorStep], serial: u64) -> Option<u64> {
     steps.iter().find(|f| serial < f.serial).map(|f| f.from_ms)
 }
 
+/// A `[serial, from_ms]` pair: a floor step or a listed revocation.
+fn serial_from(v: &Value) -> Result<(u64, u64), Refusal> {
+    match cbor::as_array(v)? {
+        [serial, from] => Ok((cbor::as_u64(serial)?, cbor::as_u64(from)?)),
+        _ => Err(Refusal::Malformed),
+    }
+}
+
 /// A floor's steps from key `v`, at most `cap`; none when the key is absent.
 fn floor_steps(v: Option<&Value>, cap: usize) -> Result<Vec<FloorStep>, Refusal> {
     let Some(v) = v else {
@@ -551,13 +579,7 @@ fn floor_steps(v: Option<&Value>, cap: usize) -> Result<Vec<FloorStep>, Refusal>
     }
     steps
         .iter()
-        .map(|step| match cbor::as_array(step)? {
-            [serial, from] => Ok(FloorStep {
-                serial: cbor::as_u64(serial)?,
-                from_ms: cbor::as_u64(from)?,
-            }),
-            _ => Err(Refusal::Malformed),
-        })
+        .map(|step| serial_from(step).map(|(serial, from_ms)| FloorStep { serial, from_ms }))
         .collect()
 }
 
@@ -622,6 +644,34 @@ mod tests {
         }
     }
 
+    /// Whether `new`'s identity floor revokes every serial `old`'s does, from the same time or
+    /// earlier, checked serial by serial up to one past the highest step.
+    fn identity_floor_pointwise(old: &TrustStore, new: &TrustStore) -> bool {
+        let top = old
+            .identity_steps()
+            .chain(new.identity_steps())
+            .map(|f| f.serial)
+            .max()
+            .unwrap_or(0);
+        (0..=top + 1).all(|s| match old.identity_floor_from(s) {
+            None => true,
+            Some(t) => new.identity_floor_from(s).is_some_and(|n| n <= t),
+        })
+    }
+
+    /// The earliest time `store` revokes identity `serial` from, by its floor or its list.
+    fn identity_revoked_from(store: &TrustStore, serial: u64) -> Option<u64> {
+        let listed = store
+            .revoked_identity_serials
+            .iter()
+            .find(|r| r.serial == serial)
+            .map(|r| r.from_ms);
+        [store.identity_floor_from(serial), listed]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+
     fn store(device_floor: Vec<FloorStep>, revoked_devices: Vec<DeviceRevocation>) -> TrustStore {
         TrustStore {
             version: 1,
@@ -683,16 +733,33 @@ mod tests {
         #[test]
         fn the_identity_floor_check_is_pointwise(old in identity(), new in identity()) {
             let (old, new) = (identity_store(old), identity_store(new));
-            let top = old
-                .identity_steps()
-                .chain(new.identity_steps())
-                .map(|f| f.serial)
-                .max()
-                .unwrap_or(0);
-            let pointwise = (0..=top + 1).all(|s| match old.identity_floor_from(s) {
-                None => true,
-                Some(t) => new.identity_floor_from(s).is_some_and(|n| n <= t),
-            });
+            prop_assert_eq!(
+                old.revocation_grows_to(&new),
+                identity_floor_pointwise(&old, &new)
+            );
+        }
+
+        /// With listed identity revocations too, as for devices below.
+        #[test]
+        fn an_identity_revocation_leaves_only_where_it_is_revoked_as_early(
+            old_floor in identity(),
+            new_floor in identity(),
+            old_list in revocations(),
+            new_list in revocations(),
+        ) {
+            let listed = |floor, list: Vec<DeviceRevocation>| TrustStore {
+                revoked_identity_serials: list
+                    .into_iter()
+                    .map(|r| IdentityRevocation { serial: r.serial, from_ms: r.from_ms })
+                    .collect(),
+                ..identity_store(floor)
+            };
+            let (old, new) = (listed(old_floor, old_list), listed(new_floor, new_list));
+            let pointwise = identity_floor_pointwise(&old, &new)
+                && old
+                    .revoked_identity_serials
+                    .iter()
+                    .all(|r| identity_revoked_from(&new, r.serial).is_some_and(|t| t <= r.from_ms));
             prop_assert_eq!(old.revocation_grows_to(&new), pointwise);
         }
 

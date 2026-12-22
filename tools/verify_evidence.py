@@ -42,7 +42,7 @@ MAX_PATH, MAX_KEYS = 64, 6
 MAX_CONSISTENCY_PATH = MAX_PATH + 1  # RFC 9162 2.1.4.2: sizes 2^63 + 1 to 2^64 - 1 need it
 MAX_FLOOR_STEPS = 32  # steps of the device floor (spec 1.5)
 MAX_IDENTITY_FLOOR_STEPS = 32  # timed steps of the identity floor (spec 1.5)
-MAX_TRUST_STORE, MAX_IDENTITY_CERT, MAX_DEVICE_CERT = 33 * 1024, 32 * 1024, 1024
+MAX_TRUST_STORE, MAX_IDENTITY_CERT, MAX_DEVICE_CERT = 34 * 1024, 32 * 1024, 1024
 MAX_BLOCKS = 256 * 1024
 MAX_FRAME = MAX_BLOCKS + 8 * 1024  # a whole signed frame, as the Rust side caps it (MAX_FRAME_BYTES)
 MAX_RECEIPT, MAX_ANCHOR = 16 * 1024, 64 * 1024  # spec 3.5; a signed checkpoint is held to a receipt's cap
@@ -353,8 +353,8 @@ def parse_store(signed):
     its role. One encoding: no explicit valid_from of 0, no empty floor, no device floor step at
     serial 0, no identity floor whose first step is not above min_identity_serial or is from 0,
     floor steps strictly ascending in serial and in from_ms, revocation lists strictly
-    ascending, and none listing what min_identity_serial or the device floor revokes."""
-    need(len(signed) <= MAX_TRUST_STORE, "trust store over 33 KiB")
+    ascending, and none listing what the identity floor or the device floor revokes."""
+    need(len(signed) <= MAX_TRUST_STORE, "trust store over 34 KiB")
     s = payload_map(untag(signed, 98)[2], "trust store", (1, 2, 3, 4, 5, 6, 7, 9), (8, 10, 11))
     uint(s[1], "version")
     uint(s[2], "fresh_until")
@@ -380,10 +380,11 @@ def parse_store(signed):
         holders = sum(1 for k in keys if k["roles"] & (1 << (i - 1)))
         need(1 <= uint(s[4][i], "threshold") <= holders, "threshold not between 1 and its role's keys")
     uint(s[5], "min_identity_serial")
-    for serial in array(s[6], "revoked identities", 0, 64):
+    for revoked in array(s[6], "revoked identities", 0, 64):
+        serial, from_ms = array(revoked, "identity revocation", 2, 2)
         uint(serial, "revoked identity serial")
-    need(ascending(s[6]), "revoked identities not strictly ascending")
-    need(all(serial >= s[5] for serial in s[6]), "a revoked identity below min_identity_serial is a second encoding")
+        uint(from_ms, "identity revoked from")
+    need(ascending([serial for serial, _ in s[6]]), "revoked identities not strictly ascending by serial")
     uint(s[7], "min_full_version", U32)
     if 8 in s:
         need(1 <= len(bstr(s[8], "appliance TLS root")) <= 2048, "appliance TLS root size")
@@ -401,6 +402,8 @@ def parse_store(signed):
         floor = parse_floor(s[11], "identity floor", MAX_IDENTITY_FLOOR_STEPS)
         need(floor[0][0] > s[5], "an identity floor step not above min_identity_serial is a second encoding")
         need(floor[0][1] != 0, "an identity floor step from 0 is min_identity_serial written another way")
+    need(not any(covers(identity_steps(s), *revoked) for revoked in s[6]),
+         "a revoked identity covered by the identity floor is a second encoding")
     return s, keys
 
 
@@ -418,7 +421,7 @@ def parse_floor(value, what, cap):
 
 
 def floor_from(floor, serial):
-    """Spec 1.5: the time the device floor revokes `serial` from, the from_ms of the first
+    """Spec 1.5: the time `floor` revokes `serial` from, the from_ms of the first
     step whose serial is above it; None above the last step, or with no floor."""
     return next((from_ms for step, from_ms in floor or () if serial < step), None)
 
@@ -430,18 +433,17 @@ def identity_steps(store):
 
 
 def covers(floor, serial, from_ms):
-    """Whether the device floor already revokes `serial` from `from_ms` or earlier."""
+    """Whether `floor` already revokes `serial` from `from_ms` or earlier."""
     t = floor_from(floor, serial)
     return t is not None and t <= from_ms
 
 
 def check_successor(store, new):
     """Spec 1.5: a successor is newer, and revocation only grows: min_identity_serial never
-    falls and a serial leaves the revoked list only below the new minimum; every serial the
-    identity floor or the device floor revokes, the new floor revokes from the same time or
-    earlier; and a device
-    revocation is never moved later nor dropped unless the new floor covers it. Both stores
-    have been through parse_store."""
+    falls; every serial the identity floor or the device floor revokes, the new floor revokes
+    from the same time or earlier; and a listed revocation, of an identity or a device, is never
+    moved later nor dropped unless the new floor of its kind covers it. Both stores have been
+    through parse_store."""
     need(new[1] > store[1], "successor store is not newer")
     need(new[5] >= store[5], "successor store: min_identity_serial falls")
     # Each old step of the identity floor, the minimum's at time 0 included, as for devices.
@@ -449,8 +451,10 @@ def check_successor(store, new):
     need(all((t := floor_from(new_steps, serial - 1)) is not None and t <= from_ms
              for serial, from_ms in identity_steps(store)),
          "successor store: the identity floor falls or moves later")
-    need(all(serial < new[5] or serial in new[6] for serial in store[6]),
-         "successor store drops a revoked identity serial")
+    identities = {serial: from_ms for serial, from_ms in new[6]}
+    need(all(covers(new_steps, serial, from_ms) or (serial in identities and identities[serial] <= from_ms)
+             for serial, from_ms in store[6]),
+         "successor store drops or delays an identity revocation")
     floor, new_floor = store.get(10, ()), new.get(10)
     # floor_from never falls as the serial rises: over each old step's range the new floor is
     # latest at the range's top serial.
@@ -463,10 +467,12 @@ def check_successor(store, new):
 
 
 def identity_ok(store, serial, registered):
-    """Spec 1.5: an identity the identity floor reaches stands only for device certificates
-    registered before its step's from_ms (never below min_identity_serial); a listed one never."""
+    """Spec 1.5: an identity the identity floor reaches, or listed, stands only for device
+    certificates registered before the step's or the revocation's from_ms (never below
+    min_identity_serial)."""
     t = floor_from(identity_steps(store), serial)
-    return (t is None or registered < t) and serial not in store[6]
+    return (t is None or registered < t) and \
+        all(registered < from_ms for s, from_ms in store[6] if s == serial)
 
 
 def device_ok(store, serial, registered):
@@ -1078,7 +1084,8 @@ def main(d, pin):
 
     signed_cert, cert_ms, cert_cp, cert_index = receipts_for(read("device-cert.evidence.cose"), cert_entry, log_keys)
     device = device_cert(signed_cert)
-    # The identity floor counts from the device certificate's registration (ADR 0018).
+    # The identity floor and a listed identity revocation count from the device certificate's
+    # registration (ADR 0018, ADR 0023).
     need(identity_ok(store, identity[3], cert_ms), "identity certificate revoked")
     need(not identity[4] or device[3] in identity[4], "device hardware outside the identity's scope")
 

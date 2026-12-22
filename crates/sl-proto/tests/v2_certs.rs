@@ -6,7 +6,7 @@ use sl_proto::v2::device_cert::{DeviceCert, MAX_DEVICE_CERT_BYTES};
 use sl_proto::v2::identity::IdentityCert;
 use sl_proto::v2::refusal::Refusal;
 use sl_proto::v2::release::{ReleaseSecret, Roles};
-use sl_proto::v2::trust::{FloorStep, Thresholds, TrustStore};
+use sl_proto::v2::trust::{FloorStep, IdentityRevocation, Thresholds, TrustStore};
 
 fn store_with(key: &ReleaseSecret) -> TrustStore {
     TrustStore {
@@ -16,7 +16,10 @@ fn store_with(key: &ReleaseSecret) -> TrustStore {
         thresholds: Thresholds::ONE,
         min_identity_serial: 1,
         identity_floor: vec![],
-        revoked_identity_serials: vec![4],
+        revoked_identity_serials: vec![IdentityRevocation {
+            serial: 4,
+            from_ms: 5_000,
+        }],
         min_full_version: 2,
         appliance_tls_root: None,
         device_floor: vec![],
@@ -112,6 +115,24 @@ fn a_revoked_identity_is_refused() {
 }
 
 #[test]
+fn a_listed_identity_stands_for_certificates_registered_before_its_from_ms() {
+    // Identity 4 is listed from 5,000 ms.
+    let k = secret(1);
+    let signed = identity(4, vec![]).sign(&[&k]).unwrap();
+    assert_eq!(
+        IdentityCert::open_at(&signed, &store_with(&k), None, None, Some(4_999)),
+        Ok(identity(4, vec![]))
+    );
+    for registered_ms in [Some(5_000), None] {
+        assert_eq!(
+            IdentityCert::open_at(&signed, &store_with(&k), None, None, registered_ms),
+            Err(Refusal::Revoked),
+            "{registered_ms:?}"
+        );
+    }
+}
+
+#[test]
 fn an_identity_below_the_floor_stands_for_certificates_registered_before_its_from_ms() {
     // Identities 1 to 2 are revoked from 3,000 ms: a device certificate registered before
     // keeps its standing; one registered then or later, or at no proven time, does not.
@@ -139,15 +160,12 @@ fn an_identity_below_the_floor_stands_for_certificates_registered_before_its_fro
         IdentityCert::open(&signed, &store, None, None),
         Err(Refusal::Revoked)
     );
-    // Below the minimum, or listed: refused whatever the time.
-    for serial in [0, 4] {
-        let signed = identity(serial, vec![]).sign(&[&k]).unwrap();
-        assert_eq!(
-            IdentityCert::open_at(&signed, &store, None, None, Some(0)),
-            Err(Refusal::Revoked),
-            "serial {serial}"
-        );
-    }
+    // Below the minimum: refused whatever the time.
+    let signed = identity(0, vec![]).sign(&[&k]).unwrap();
+    assert_eq!(
+        IdentityCert::open_at(&signed, &store, None, None, Some(0)),
+        Err(Refusal::Revoked)
+    );
 }
 
 #[test]
