@@ -21,7 +21,6 @@ Written from the spec, not the Rust. Known differences:
   themselves and stay within 9e15. As in the Rust, a column's scale is not checked against its
   signal's define, which may differ or be absent (#48). The data facts of "What a verifier
   reports" are not reported yet.
-- The Rust side's own size limits on receipts, statements and anchors are not applied.
 - RFC 3161 tokens are listed, not verified.
 - The trust store chain is the one DIR holds: a successor left out is not noticed, so the
   version used is printed, to be checked against SerenLink's published stores.
@@ -49,6 +48,8 @@ MAX_IDENTITY_FLOOR_STEPS = 32  # timed steps of the identity floor (spec 1.5)
 MAX_TRUST_STORE, MAX_IDENTITY_CERT, MAX_DEVICE_CERT = 33 * 1024, 32 * 1024, 1024
 MAX_BLOCKS = 256 * 1024
 MAX_FRAME = MAX_BLOCKS + 8 * 1024  # a whole signed frame, as the Rust side caps it (MAX_FRAME_BYTES)
+MAX_RECEIPT, MAX_ANCHOR = 16 * 1024, 64 * 1024  # spec 3.5; a signed checkpoint is held to a receipt's cap
+MAX_STATEMENT = MAX_FRAME + 2 * (MAX_RECEIPT + 8) + 64  # a frame or device certificate with its receipts
 MAX_DEPTH = 16  # levels of nesting in a payload (spec 1.2), and in any other CBOR read here
 U32, U64 = 1 << 32, 1 << 64
 CONTENT = {
@@ -811,12 +812,14 @@ def open_checkpoint_sig(protected, sig, root, log_keys):
 
 def receipts_for(statement, entry, log_keys):
     """Receipts in a transparent statement: exactly both halves of one log key, Ed25519 first, one checkpoint."""
+    need(len(statement) <= MAX_STATEMENT, f"statement over {MAX_STATEMENT:,} bytes")
     protected, unprotected, payload, sig = untag(statement, 18)
     need(set(labels(unprotected, "statement header")) == {RECEIPTS, REGISTERED_MS}, "statement header incomplete")
     registered = uint(unprotected[REGISTERED_MS], "registration time")
     signed = deterministic(cbor2.CBORTag(18, [protected, {}, payload, sig]))
     halves, seen = [], set()
     for receipt in array(unprotected[RECEIPTS], "receipts", 2, 2):
+        need(len(bstr(receipt, "receipt")) <= MAX_RECEIPT, "receipt over 16 KiB")
         rp, ru, rpayload, rsig = untag(receipt, 18)
         need(rpayload is None, "receipt payload not detached")
         need(set(labels(ru, "receipt header")) == {VDP}, "receipt header")
@@ -833,6 +836,27 @@ def receipts_for(statement, entry, log_keys):
     cp, index = seen.pop()
     need(registered <= cp[1], "registered after its checkpoint")
     return signed, registered, cp, index
+
+
+def open_anchor(data, cp, log_keys):
+    """Spec 3.5: the daily checkpoint signed by both halves of one log key, consistent with the
+    evidence's checkpoint `cp` and no earlier, and two to four time-stamp tokens over it, which
+    are not verified here. Returns the checkpoint and the tokens."""
+    need(len(data) <= MAX_ANCHOR, "anchor over 64 KiB")
+    a = payload_map(data, "anchor", (1, 2, 3))
+    sigs = []
+    for signed in array(a[1], "anchor checkpoints", 2, 2):
+        need(len(bstr(signed, "anchor checkpoint")) <= MAX_RECEIPT, "anchor checkpoint over 16 KiB")
+        p, u, root, sig = untag(signed, 18)
+        need(u == {}, "anchor checkpoint header not empty")
+        sigs.append(open_checkpoint_sig(p, sig, root, log_keys))
+    need(sigs[0][0] == sigs[1][0] and sigs[0][2] == sigs[1][2] and [sigs[0][1], sigs[1][1]] == [ED25519, SLH_DSA], "anchor halves disagree")
+    tokens = array(a[3], "time-stamp tokens", 2, 4)
+    for t in tokens:
+        bstr(t, "time-stamp token")
+    size, ms, root = sigs[0][2]
+    need(ms >= cp[1] and consistent(cp[0], cp[2], size, root, proof_path(a[2], 0)), "anchor not consistent with the evidence")
+    return sigs[0][2], tokens
 
 
 def main(d, pin):
@@ -898,18 +922,7 @@ def main(d, pin):
 
     anchored = "none: times are SerenLink's claim"
     if (d / "anchor.cbor").exists():
-        a = payload_map(read("anchor.cbor"), "anchor", (1, 2, 3))
-        sigs = []
-        for signed in array(a[1], "anchor checkpoints", 2, 2):
-            p, u, root, sig = untag(signed, 18)
-            need(u == {}, "anchor checkpoint header not empty")
-            sigs.append(open_checkpoint_sig(p, sig, root, log_keys))
-        need(sigs[0][0] == sigs[1][0] and sigs[0][2] == sigs[1][2] and [sigs[0][1], sigs[1][1]] == [ED25519, SLH_DSA], "anchor halves disagree")
-        tokens = array(a[3], "time-stamp tokens", 2, 4)
-        for t in tokens:
-            bstr(t, "time-stamp token")
-        size, ms, root = sigs[0][2]
-        need(ms >= cp[1] and consistent(cp[0], cp[2], size, root, proof_path(a[2], 0)), "anchor not consistent with the evidence")
+        (size, ms, _), tokens = open_anchor(read("anchor.cbor"), cp, log_keys)
         anchored = f"checkpoint {size} at {ms} ms; {len(tokens)} RFC 3161 token(s), not verified here"
 
     print(f"trust store  version {store[1]}")

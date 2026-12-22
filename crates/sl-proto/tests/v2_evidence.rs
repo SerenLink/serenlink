@@ -12,8 +12,8 @@ use sl_proto::v2::frame;
 use sl_proto::v2::identity::IdentityCert;
 use sl_proto::v2::merkle::{MemTree, verify_consistency};
 use sl_proto::v2::receipt::{
-    CHECKPOINT_MS_LABEL, Checkpoint, KeyProtection, LogEntry, TREE_SIZE_LABEL, anchor, attach,
-    receipt, verify_evidence,
+    CHECKPOINT_MS_LABEL, Checkpoint, KeyProtection, LogEntry, MAX_ANCHOR_BYTES, MAX_RECEIPT_BYTES,
+    MAX_STATEMENT_BYTES, TREE_SIZE_LABEL, anchor, attach, receipt, verify_evidence,
 };
 use sl_proto::v2::refusal::Refusal;
 use sl_proto::v2::release::{ReleaseSecret, Roles};
@@ -611,5 +611,35 @@ fn a_statement_nested_beyond_the_bound_is_malformed() {
             Some(refusal),
             "{depth}"
         );
+    }
+}
+
+#[test]
+fn receipts_statements_and_anchors_are_capped() {
+    // Spec 3.5 names these sizes, and so does tools/verify_evidence.py.
+    assert_eq!(MAX_RECEIPT_BYTES, 16 * 1024);
+    assert_eq!(MAX_STATEMENT_BYTES, 303_184);
+    assert_eq!(MAX_ANCHOR_BYTES, 64 * 1024);
+    let w = world();
+    let (frames, tree) = log_of_frames(&w, registered);
+    let (f, c) = bundle(&w, &w.log, &frames, &tree, 2, registered(2), &BOTH);
+    let opened = |f: &[u8], c: &[u8], a: Option<&[u8]>| {
+        verify_evidence(f, c, &w.identity_cert, a, &w.store).err()
+    };
+    // At its cap each is read, and refused as the zeros it is; a byte over, for its size.
+    for (over, refusal) in [(0, Refusal::Malformed), (1, Refusal::TooLarge)] {
+        let r = vec![vec![0; MAX_RECEIPT_BYTES + over]; 2];
+        let padded = attach(&frames[2], registered(2), &r).unwrap();
+        assert_eq!(opened(&padded, &c, None), Some(refusal), "receipt");
+        let statement = vec![0; MAX_STATEMENT_BYTES + over];
+        assert_eq!(opened(&statement, &c, None), Some(refusal), "frame");
+        assert_eq!(opened(&f, &statement, None), Some(refusal), "certificate");
+        let a = anchor(&vec![vec![0; MAX_RECEIPT_BYTES + over]; 2], &[], &tokens());
+        assert_eq!(opened(&f, &c, Some(&a)), Some(refusal), "checkpoint");
+    }
+    // An anchor of zeros is one item with others after it.
+    for (over, refusal) in [(0, Refusal::NonCanonical), (1, Refusal::TooLarge)] {
+        let a = vec![0; MAX_ANCHOR_BYTES + over];
+        assert_eq!(opened(&f, &c, Some(&a)), Some(refusal), "anchor");
     }
 }

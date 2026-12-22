@@ -442,6 +442,10 @@ receipted, and against SerenLink only once anchored and the anchor's time-stamps
   pinned root and, once anchored, the **anchor**: the daily checkpoint signed by both halves, Ed25519 first and SLH-DSA second (as in a receipt), a
   consistency proof from the evidence's checkpoint to it, and two to four RFC 3161 tokens over
   SHA-256 of `[tree_size, checkpoint_ms, root]`.
+- **Sizes.** A receipt, or a signed checkpoint, is at most 16 KiB; a frame or device certificate
+  with its receipts and time in its unprotected header at most 303,184 bytes (a 264 KiB frame, two
+  receipts of 16 KiB with 8 bytes each around them, and 64 bytes); an anchor at most 64 KiB. A
+  verifier refuses a larger one as over a size cap.
 - **Time ordering.** `registered_ms` is no later than the checkpoint's time, and the checkpoint
   no later than the anchor's. A checkpoint outside its log key's validity window is refused.
 - **Continuity.** Frames of one class verify as a run when each frame's `chain_before` is the
@@ -590,7 +594,8 @@ trust store or holding another role, a checkpoint outside its log key's window, 
 a hybrid log key, a receipt pair or an anchor's checkpoints with the SLH-DSA half before the Ed25519 half (section 3.5), a registration after its checkpoint, a device certificate not receipted under
 the same checkpoint before the frame, an identity revoked (listed, or by the identity floor) at or
 before the device certificate's registration, a device revoked (listed, or below the store's
-`device_floor`) at or before the registration, or an anchor that is not a later checkpoint
+`device_floor`) at or before the registration, a receipt, checkpoint, statement or anchor over its
+size cap (section 3.5), or an anchor that is not a later checkpoint
 consistent with the evidence's: the evidence is refused, with the reason.
 
 **Frames.** Bad device signature, broken chain, a block whose record count or boot does not match
