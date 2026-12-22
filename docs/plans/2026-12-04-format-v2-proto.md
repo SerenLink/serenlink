@@ -338,6 +338,8 @@ git commit -m "sl-proto: v2 module with refusal codes, COSE algorithm ids and ke
 
 > **Amended 2026-12-18 (#114, owner's decision).** Spec 1.2 narrows what a value under an ignored key may be: well-formed, deterministic CBOR of the generic data model, with no `undefined`, no simple value but false, true and null, tags other than 2 and 3 opaque (their content not checked against the tag), and a NaN only as `f97e00`. `read` refuses `undefined` as `Malformed`, as it already refused the other simple values (ciborium read `undefined` as null, so it was refused only as `NonCanonical`, by re-encoding); `deterministic` refuses a NaN other than the one `f97e00` reads as (`CANONICAL_NAN`) as `NonCanonical`, since ciborium writes a NaN's payload and sign back as read. Tags were already opaque. The tests are `undefined_is_malformed`, `a_simple_value_other_than_false_true_or_null_is_malformed`, `a_tag_other_than_2_or_3_is_opaque` and `a_nan_is_deterministic_only_as_f97e00` in `v2_cbor.rs`; `read_decodes_as_ciborium_does` now expects `read` to refuse an item holding `undefined` (`holds_undefined`). Spec 7 lists the `undefined` and simple value refusal, and the NaN under deterministic encoding. The code below does not include it; `cbor.rs` in the repository is the reference.
 
+> **Amended 2026-12-22 (#146, G2).** The CDDL header comment states #114's rules for extension values (`any`): `undefined` and simple values other than false, true and null refused, a NaN only as `f97e00`, a bignum only over a byte string, any other tag opaque. Comments only; no code changed, and the spec's text (1.2, 7) is unchanged.
+
 - [ ] **Step 1: Write the failing test**
 
 Create `crates/sl-proto/tests/v2_cbor.rs`:
@@ -1594,6 +1596,8 @@ git commit -m "sl-proto: COSE envelope with crit, format and hybrid thresholds"
 
 > **Amended 2026-12-18 (#122, owner's decision).** `MAX_TRUST_STORE_BYTES` is 33 KiB (33,792), not 32 KiB (spec 1.5, ADR 0018), and the verifier's `MAX_TRUST_STORE` follows it. With both floors at 32 steps, a store with every list full is 33,277 bytes signed. `a_full_store_signed_by_three_keys_fits_the_cap` now fills the identity floor too.
 
+> **Amended 2026-12-22 (#146, owner's decisions of 2026-12-18).** Spec 1.5 and 7 now state what `TrustStore::from_payload` and the verifier already refuse: a key half shared by two entries, `roles` of 0 or with an unknown bit, a threshold of 0 or above the keys holding its role (so every role is held), and the count caps (6 keys, 64 revoked identities, 256 revoked devices, 32 floor steps, a TLS root of 1 to 2,048 bytes). A log key's validity window is optional; a key without one is unbounded, as the code and the CDDL have it, and spec 3.5 says so. Spec 1.3 says an SLH-DSA public key is a raw 32-byte string, not an AKP COSE_Key. Text only; no code changed.
+
 > **Amended 2026-12-22 (#139).** Spec 1.5 and 7 now state the rule `TrustStore::from_payload` already enforces: a key window whose `valid_until` is below its `valid_from` is `Malformed`. The verifier refuses it too ("key window ends before it starts"); the CDDL notes it in a comment. Text only; no code changed.
 
 - [ ] **Step 1: Write the failing test**
@@ -2114,6 +2118,8 @@ git commit -m "sl-proto: v2 trust store with roles, thresholds, freshness and lo
 
 > **Amended 2026-12-22 (#41, owner's decision of 2026-12-15).** `MAX_MANIFEST_BYTES` is `32 * 1024`, not 10 KiB: one hybrid signature (about 7.9 KB) fitted but two did not, so a firmware, tables or config threshold above 1 could never be met. The code below still says `10 * 1024`; `manifest.rs` is the reference. A trust-store artifact is still capped at the trust store's own cap (`max_body`). The tests are `a_threshold_of_two_is_met_by_two_release_keys` and `a_manifest_one_byte_over_32_kib_is_too_large` in `v2_manifest.rs`.
 
+> **Amended 2026-12-22 (#146, G23).** Spec 1.5 states the manifest's limits `from_payload` already enforces: a hardware id of 1 to 64 bytes, 1 to 16 protocol versions, a size of at least 1. Text only; no code changed.
+
 - [ ] **Step 1: Write the failing test**
 
 Create `crates/sl-proto/tests/v2_manifest.rs`:
@@ -2410,6 +2416,8 @@ git commit -m "sl-proto: v2 release manifests with hardware id, protocol version
 > **Amended 2026-12-18 (#122, owner's decision).** `IdentityCert::open` refuses an identity the trust store revokes from any time. The new `IdentityCert::open_at(signed_cert, store, hostname, hardware_id, registered_ms: Option<u64>)` passes the device certificate's proven registration time to `identity_ok` (Task 5's #122 amendment), and `open` is `open_at` with `None`. The test is `an_identity_below_the_floor_stands_for_certificates_registered_before_its_from_ms` in `v2_certs.rs`.
 
 > **Amended 2026-12-22 (#41, owner's decision of 2026-12-15).** `MAX_IDENTITY_CERT_BYTES` is `32 * 1024`, not 10 KiB, as the manifest's cap (Task 6): the cap applies to the whole COSE_Sign, so two hybrid signers (about 16 KB) could never meet an identity threshold of 2. The code below still says `10 * 1024`; `identity.rs` is the reference. The tests are `an_identity_threshold_of_two_is_met_by_two_release_keys` and `an_identity_certificate_one_byte_over_32_kib_is_too_large` in `v2_certs.rs`.
+
+> **Amended 2026-12-22 (#146, G23).** Spec 1.5 states the certificate limits the code already enforces: 1 to 8 hostnames of 1 to 253 bytes, a scope of up to 16 hardware ids of 1 to 64 bytes, and a device certificate's hardware id of 1 to 64 bytes. Text only; no code changed.
 
 - [ ] **Step 1: Write the failing test**
 
@@ -3843,6 +3851,8 @@ git commit -m "sl-proto: block codec v2 with bit packing, decimal scaling, heart
 
 > **Amended 2026-12-18 (#122, owner's decision).** `verify_chain_at` gains a sixth parameter, `cert_registered_ms: Option<u64>`, the device certificate's proven registration time. It opens the identity with `IdentityCert::open_at` at that time (Task 7's #122 amendment), and `verify_chain` passes `None` for both times. The frame's `registered_ms` still governs device revocations. `a_third_party_checks_frame_device_identity_and_store` in `v2_frame.rs` runs an identity under an identity floor step: a certificate registered before the step stands whatever the frame's time.
 
+> **Amended 2026-12-22 (#146, G23).** Spec 3.3 states the limits the code already enforces: 1 to 16 boot ids, and a signed frame of at most 264 KiB (`MAX_FRAME_BYTES`, the 256 KiB of blocks plus 8 KiB). Text only; no code changed.
+
 - [ ] **Step 1: Write the failing test**
 
 Create `crates/sl-proto/tests/v2_frame.rs`:
@@ -4732,6 +4742,8 @@ git commit -m "sl-proto: RFC 9162 Merkle tree with inclusion and consistency pro
 > **Amended 2026-12-17 (#111, owner's decision).** `IdentityCert::sign` returns a `Result` (Task 4's #111 amendment); the test helper `world` below takes its bytes without unwrapping, and `tests/common/mod.rs` in the repository unwraps them.
 
 > **Amended 2026-12-18 (#122, owner's decision).** `verify_evidence` passes the device certificate's receipted registration time to `verify_chain_at` (Task 10's #122 amendment), so the identity floor counts from it. The test is `an_identity_floor_counts_from_the_device_certificates_registration` in `v2_evidence.rs`.
+
+> **Amended 2026-12-22 (#146, G17 and G23).** Spec 3.5 states what `receipt.rs` already enforces: a receipt pair and an anchor's two checkpoints carry the Ed25519 half first and the SLH-DSA half second (the other order is `NonCanonical`), and an anchor holds two to four RFC 3161 tokens. Text only; no code changed.
 
 - [ ] **Step 1: Extend the test helpers**
 
@@ -5975,6 +5987,8 @@ Check from Python: `tools/verify_evidence.py sl-proto/vectors $(cat sl-proto/vec
 
 > **Amended 2026-12-18 (#95).** `check.sh` lists each vector's rule once, in an array `checks`, and before validating anything fails on a `vectors/*.cbor` file without a line there, or a line without its file, so a new vector cannot go unchecked. It runs under the flake's pinned nixpkgs, as CI's `cddl` job and AGENTS.md run it: `nix shell --inputs-from . nixpkgs#cddl -c crates/sl-proto/cddl/check.sh` replaces `nix-shell -p cddl --run ...` here, in Step 5 and in Task 16 Step 3, and the vectors README names that command. On a failure it sets the tool's `CDDL_UNUSED_OK` and drops Ruby's and Bundler's warnings about the gem environment, so only what the tool says of the vector is shown. The script below does not include it; `check.sh` in the repository is the reference.
 
+> **Amended 2026-12-22 (#139 and #146).** The CDDL comments state the trust-store refusals CDDL cannot express (a window ending before it starts, a log key without a window being unbounded, a shared half, thresholds outside 1 to the holders, count caps) and #114's rules for `any`. Comments only; the rules and the committed vectors are unchanged.
+
 Create `crates/sl-proto/cddl/check.sh`:
 
 ```bash
@@ -6420,6 +6434,8 @@ It is written from the spec, not from the Rust: COSE Sig_structure (RFC 9052 §4
 > **Amended 2026-12-18 (#122, owner's decision).** The verifier follows Task 5's #122 amendment.
 
 > **Amended 2026-12-22 (#41, owner's decision of 2026-12-15).** The verifier's cap for an identity certificate is 32 KiB, not 10 KiB (`MAX_IDENTITY_CERT` in `tools/verify_evidence.py`, and the refusal text), as Task 7's amendment of the same date. The code above still says 10 KiB; the repository's verifier is the reference.
+
+> **Amended 2026-12-22 (#146).** The verifier already enforces what spec 1.5, 3.3 and 3.5 now state (trust store refusals and caps, certificate limits, boot ids, the 264 KiB frame, receipt and checkpoint order, 2 to 4 tokens); it changed only for #41's 32 KiB identity cap. It does not read release manifests, so their limits are enforced in Rust only.
 >
 > - `parse_store` takes the optional key 11, the identity floor: a list of 1 to `MAX_IDENTITY_FLOOR_STEPS` (= 32) steps `[serial, from_ms]`, parsed by `parse_floor`, which key 10 now shares. It refuses an empty floor, a first step not above `min_identity_serial` or from 0, and steps not strictly ascending.
 > - `identity_steps` gives `[[min_identity_serial, 0]] ++ identity_floor`.

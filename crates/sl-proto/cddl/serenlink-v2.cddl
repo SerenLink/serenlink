@@ -7,6 +7,11 @@
 ; map counted, map keys included; a bignum (tag 2 or 3 over a byte string of at most
 ; 16 bytes) is an integer, not a level (spec section 1.2). CDDL cannot state the bound,
 ; so extension values (`any`) are held to it by the decoders.
+;
+; `any` is held by the decoders to the rest of spec section 1.2, which CDDL cannot state:
+; `undefined` and the simple values other than false, true and null are refused; a NaN is
+; deterministic only as f97e00; a bignum (tag 2 or 3) is only over a byte string; any
+; other tag is opaque, its content checked as any item, not against the tag.
 
 serenlink-v2 = trust-store / release-manifest / identity-cert / device-cert /
                frame / log-entry / inclusion-proof / checkpoint-protected / anchor
@@ -69,8 +74,13 @@ key-roles = (
   (3 => 32, ? 4 => uint .ge 1, ? 5 => uint) //
   (3 => 1..31)
 )
-; CDDL cannot state it, but a store refuses a window whose valid until is before its
-; valid from.
+; CDDL cannot state it, but a store refuses (spec 1.5) a window whose valid until is
+; before its valid from (malformed), and a log key may carry no window at all: a key
+; without one is unbounded.
+; Also stated in spec 1.5 and refused as malformed: a key half shared by two entries, and
+; a threshold below 1 or above the number of keys holding its role (every role must be
+; held); a store with more than 6 keys, 64 revoked identities, 256 revoked devices or
+; 32 steps in a floor is over a size cap.
 
 thresholds = {
   1 => threshold,                   ; trust
