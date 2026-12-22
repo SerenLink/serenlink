@@ -1606,6 +1606,8 @@ git commit -m "sl-proto: COSE envelope with crit, format and hybrid thresholds"
 
 > **Amended 2026-12-22 (#138, owner's decisions of 2026-12-22).** A listed identity revocation has a time, as a listed device revocation does (spec 1.5 and 7, ADR 0023). `revoked_identity_serials` (key 6) is `Vec<IdentityRevocation>`, written `[[serial, from_ms]]`; `trust` exports `IdentityRevocation { serial: u64, from_ms: u64 }` and `TrustStore::identity_floor_covers(&self, &IdentityRevocation) -> bool`. The committed vector holds the list empty, so it is unchanged. `identity_ok` refuses a listed serial for a device certificate registered at or after its `from_ms`, or with no proven time. `from_payload` refuses, as `NonCanonical`, a listed identity that the identity floor, its minimum included, covers, and anything but pairs of `uint`s as `Malformed`. `accept_successor` refuses, as `Malformed`, one dropped where the successor's identity floor does not cover it, or moved later. `MAX_TRUST_STORE_BYTES` is 34 KiB (34,816): a store with every list full is 33,917 bytes signed. This replaces what the #73, #109 and #122 amendments above say of key 6 and the cap, and the code below does not include it. New tests: `revoked_identities_not_a_list_of_pairs_of_uints_are_malformed`, `an_identity_revocation_is_never_dropped_nor_moved_later`, `an_identity_revocation_leaves_only_when_the_new_floor_covers_it` (in place of `a_revoked_identity_serial_leaves_only_below_the_new_minimum`), `a_store_one_byte_over_34_kib_is_too_large` and the unit property test `an_identity_revocation_leaves_only_where_it_is_revoked_as_early`.
 
+> **Amended 2026-12-22 (#147, G5).** `sign` refuses what a reader would: it runs `from_payload` on the payload and returns its refusal, then refuses, as `TooLarge`, a store over `MAX_TRUST_STORE_BYTES` once signed (`signed::capped`, `pub(crate)`). `to_payload` stays unchecked. Whether the signers meet a threshold is left to the reader. The code below does not include it; the tests are `sign_refuses_every_store_from_payload_refuses` and `a_store_signed_past_34_kib_is_refused_when_signing`.
+
 - [ ] **Step 1: Write the failing test**
 
 Create `crates/sl-proto/tests/v2_trust.rs`:
@@ -2128,6 +2130,8 @@ git commit -m "sl-proto: v2 trust store with roles, thresholds, freshness and lo
 
 > **Amended 2026-12-22 (#145, G10, owner's decision of 2026-12-18).** `protocol_versions` is a set (spec 1.5): strictly ascending by value, or `NonCanonical`, by `from_payload` and `Manifest::sign` alike; `sign` does not sort. The check is Task 5's `ascending`, now generic and in `cbor.rs`. The test is `protocol_versions_are_strictly_ascending_for_decoder_and_encoder`.
 
+> **Amended 2026-12-22 (#147, G9).** `Manifest::sign` refuses what a reader would, as `TrustStore::sign` does (Task 5's #147 amendment): whatever `from_payload` refuses, and, as `TooLarge`, a body over `max_body` or a manifest over `MAX_MANIFEST_BYTES` once signed. The code below does not include it; the rules' tests in `v2_manifest.rs` check `sign` too, and `a_manifest_signed_past_32_kib_is_refused_when_signing` the size.
+
 - [ ] **Step 1: Write the failing test**
 
 Create `crates/sl-proto/tests/v2_manifest.rs`:
@@ -2430,6 +2434,8 @@ git commit -m "sl-proto: v2 release manifests with hardware id, protocol version
 > **Amended 2026-12-22 (#146, G23).** Spec 1.5 states the certificate limits the code already enforces: 1 to 8 hostnames of 1 to 253 bytes, a scope of up to 16 hardware ids of 1 to 64 bytes, and a device certificate's hardware id of 1 to 64 bytes. Text only; no code changed.
 
 > **Amended 2026-12-22 (#145, G10, owner's decision of 2026-12-18).** An identity certificate's hostnames and its scope are sets (spec 1.5): each strictly ascending, bytewise over the UTF-8 and not length first, or `NonCanonical`, by `from_payload` and `IdentityCert::sign` alike; `sign` does not sort. The test is `hostnames_and_scope_are_strictly_ascending_for_decoder_and_encoder`.
+
+> **Amended 2026-12-22 (#147, G8).** `IdentityCert::sign` and `DeviceCert::sign` refuse what a reader would, as `TrustStore::sign` does (Task 5's #147 amendment), so `DeviceCert::sign` returns `Result<Vec<u8>, Refusal>`, not the `Vec<u8>` above. The code below, and the test helpers of Tasks 10 and 12, do not include it; the tests are `an_identity_certificates_limits_hold_for_decoder_and_encoder`, `an_identity_certificate_signed_past_32_kib_is_refused_when_signing` and `a_device_certificates_hardware_id_is_1_to_64_bytes_for_decoder_and_encoder`.
 
 - [ ] **Step 1: Write the failing test**
 
@@ -3885,6 +3891,8 @@ git commit -m "sl-proto: block codec v2 with bit packing, decimal scaling, heart
 
 > **Amended 2026-12-22 (#66, owner's decisions of 2026-12-22).** Spec 3.5 states the rule `Anchors::to_utc` and `summarise` already implement for a sample's UTC time, the data's UTC range and the samples with none, and spec 3.3 that `open` refuses as malformed a block given a record count of 0 or of 2^32 or more. Text only; no code changed.
 
+> **Amended 2026-12-22 (#147, G12).** `seal` decodes every block, bounded by its count, and refuses it as `open` does; a block whose count is not its records is `Malformed`. Both use one function, `checked_block`, and `block::boot_id` (#62 above) is gone. `MAX_FRAME_BYTES` is checked on the signed frame, not the payload. The code below does not include it; the tests are `seal_refuses_a_block_whose_count_is_not_its_records` and `a_frame_refuses_a_block_for_the_reason_the_spec_gives`, which now runs every case through `seal`.
+
 - [ ] **Step 1: Write the failing test**
 
 Create `crates/sl-proto/tests/v2_frame.rs`:
@@ -4788,6 +4796,8 @@ git commit -m "sl-proto: RFC 9162 Merkle tree with inclusion and consistency pro
 > **Amended 2026-12-22 (#144, G19).** Leaf 0 is the genesis entry's: `open_receipt` refuses an inclusion proof whose leaf index is 0 as `Malformed`, since evidence carries receipts for frames and device certificates only, and spec 3.5 and 7 say so. Before, a certificate at leaf 0 passed. `receipt` still writes such a receipt (#147). The code below does not include it; the test is `a_frame_or_certificate_at_leaf_0_is_refused` in `v2_evidence.rs`.
 
 > **Amended 2026-12-22 (#66, owner's decisions of 2026-12-22).** Spec 3.5 states the lag as `Evidence::lag_ms` already gives it: signed, and none without a UTC range or when it does not fit an `i64`. Text only; no code changed.
+
+> **Amended 2026-12-22 (#147, G25 and G19).** `attach` refuses one receipt alone as `ThresholdNotMet`, and a receipt or a statement over its cap as `TooLarge`. `anchor` returns `Result<Vec<u8>, Refusal>`, not the `Vec<u8>` above: it refuses, as `Malformed`, other than two checkpoints, more than `MAX_CONSISTENCY_HASHES` hashes and other than two to four tokens, and, as `TooLarge`, a checkpoint or an anchor over its cap. `receipt` refuses leaf 0 as `Malformed`, which the G19 amendment above left to this one, and a receipt over its cap as `TooLarge`. None of them opens a receipt or a checkpoint: that takes the log's entry and the trust store, so `verify_evidence` alone checks the halves' keys, order and signatures. The code below does not include it; the tests that need what these now refuse build it by hand (`hand_attached`, `hand_anchor`) in `v2_evidence.rs`.
 
 - [ ] **Step 1: Extend the test helpers**
 
