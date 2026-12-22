@@ -756,7 +756,8 @@ consistent with the evidence's: the evidence is refused, with the reason.
 
 **Frames.** Bad device signature, broken chain, a block whose record count or boot does not match
 the header, a boot id in the header that no block uses, compressed blocks that are not exactly one
-zstd frame (section 3.3), refused as malformed, unknown codec or compression id: the server
+zstd frame (section 3.3), refused as malformed, a zstd window over 8 MiB (section 3.3), refused as
+over a size cap, unknown codec or compression id: the server
 keeps the frame in quarantine exactly as received, raises an alert, and then acknowledges it, so
 that one bad frame never blocks the ones behind it (ADR 0021). A frame damaged on the way, which the upload message's own check
 shows, is neither kept nor acknowledged. A class whose quarantine is full is granted no credit. The server never guesses at a format it does not know. A block, or its framing, that is not in its one encoding is refused with the
