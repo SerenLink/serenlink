@@ -120,6 +120,8 @@ Compare with v2 by the command in the port notes.
 
 Expected: no output, or only the `..Default::default()` lines. Say in the PR what differed, without paths of the private repository.
 
+> **Amended 2026-12-22 (#160).** Compare file by file, `tests/` too, with both sides formatted at this repository's line width, and fail if `rustfmt` fails. Joined into one stream, the files put `//!` comments after items; `rustfmt` refuses that and prints nothing, so two different crates compare as equal.
+
 - [ ] **Step 5: Commit**
 
 ```bash
