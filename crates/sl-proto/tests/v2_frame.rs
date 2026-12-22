@@ -559,7 +559,7 @@ fn raw_block(columns: u8, bytes: &[&[u8]]) -> Vec<u8> {
 }
 
 /// Spec 7: what a block or its framing breaks says which refusal the frame gets. The same
-/// cases, but for column order (#135), are `Reasons` in tools/test_verify_evidence.py.
+/// cases are `Reasons` in tools/test_verify_evidence.py.
 #[test]
 fn a_frame_refuses_a_block_for_the_reason_the_spec_gives() {
     use Refusal::{Malformed, NonCanonical, Unsupported};
