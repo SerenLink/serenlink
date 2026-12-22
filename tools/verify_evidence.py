@@ -816,18 +816,23 @@ def decode_block(buf, records):
 def unzstd(data):
     """Spec 3.3: exactly one zstd frame, of at most MAX_BLOCKS bytes decompressed and a window of
     at most MAX_ZSTD_WINDOW, with nothing before or after it. The magic number is checked first,
-    since libzstd skips a skippable frame. The window is read from the header here (RFC 8878,
-    3.1.1.1), since python-zstandard has a limit of its own and cannot read every window a header
-    can state; a single-segment frame states none, its window being its content size.
-    python-zstandard trusts a content size the frame header states over max_output_size, so that
-    size is held to the cap first."""
+    since libzstd skips a skippable frame. The window and the content size are read from the header
+    here (RFC 8878, 3.1.1.1): python-zstandard has a window limit of its own and cannot read every
+    window a header can state, trusts a stated content size over max_output_size, and takes the
+    sizes 2^64 - 1 and 2^64 - 2 for "not stated" and "error". A single-segment frame has no window
+    byte: its window is its content size."""
     need(data[:4] == zstandard.FRAME_HEADER, "bad zstd payload: not a zstd frame")
-    if len(data) > 5 and not data[4] & 0x20:
+    descriptor = data[4] if len(data) > 4 else 0
+    single_segment = bool(descriptor & 0x20)
+    if len(data) > 5 and not single_segment:
         base = 1 << (10 + (data[5] >> 3))
         need(base + base // 8 * (data[5] & 7) <= MAX_ZSTD_WINDOW, "zstd window over 8 MiB")
+    at = 5 + (not single_segment) + (0, 1, 2, 4)[descriptor & 3]  # after the window and dictionary id
+    length = (int(single_segment), 2, 4, 8)[descriptor >> 6]
+    if len(data) >= at + length:  # a cut header is refused below
+        size = int.from_bytes(data[at:at + length], "little") + (256 if length == 2 else 0)
+        need(size <= MAX_BLOCKS, "zstd frame over 256 KiB")
     try:
-        size = zstandard.get_frame_parameters(data).content_size
-        need(size == zstandard.CONTENTSIZE_UNKNOWN or size <= MAX_BLOCKS, "zstd frame over 256 KiB")
         return zstandard.ZstdDecompressor().decompress(data, max_output_size=MAX_BLOCKS, allow_extra_data=False)
     except zstandard.ZstdError as e:
         raise Refused(f"bad zstd payload: {e}") from None

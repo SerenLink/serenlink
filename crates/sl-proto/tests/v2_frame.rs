@@ -553,8 +553,9 @@ fn compressed_blocks_are_exactly_one_zstd_frame() {
     assert_eq!(opened(zstd(&over)), Err(Refusal::TooLarge));
 }
 
-/// Spec 3.3: a zstd window is at most 8 MiB, and a larger one is over a size cap. Every window a
-/// frame header can state (RFC 8878, 3.1.1.1.2), past what libzstd supports included.
+/// Spec 3.3: a zstd window is at most 8 MiB, and a larger one is over a size cap. Every window
+/// byte a frame header can hold (RFC 8878, 3.1.1.1.2), past what libzstd supports included; the
+/// windows of single-segment frames are in `a_stated_content_size_over_the_cap_is_too_large`.
 #[cfg(feature = "zstd")]
 #[test]
 fn a_zstd_window_is_at_most_8_mib() {
@@ -617,6 +618,94 @@ fn a_zstd_window_is_at_most_8_mib() {
         opened(vec![0x28, 0xb5, 0x2f, 0xfd, 0]),
         Err(Refusal::Malformed)
     );
+}
+
+/// Spec 3.3: a content size over the blocks' cap is over a size cap, and in a single-segment frame
+/// it is the window too. 2^64 - 1 and 2^64 - 2 are sizes like any other, though libzstd's
+/// `ZSTD_getFrameContentSize` returns them for "not stated" and "error".
+#[cfg(feature = "zstd")]
+#[test]
+fn a_stated_content_size_over_the_cap_is_too_large() {
+    use sl_proto::v2::frame::MAX_FRAME_BLOCKS_BYTES;
+
+    const SINGLE_SEGMENT: u8 = 1 << 5;
+    let device = KeySigner::from_seed([5; 32]);
+    let bs = blocks(2, 100);
+    let body = body_of(&bs);
+    let opened = |packed: &[u8]| {
+        let signed = hand_sealed_packed(&bs, &[1], Compression::Zstd, packed.to_vec(), &device);
+        open(&signed, &device.public_key()).map(|f| f.blocks)
+    };
+    let last_block = [
+        &((body.len() as u32) << 3 | 1).to_le_bytes()[..3],
+        &body[..],
+    ]
+    .concat();
+    let cap = MAX_FRAME_BLOCKS_BYTES as u64;
+    for single in [0, SINGLE_SEGMENT] {
+        // A dictionary id field of 0, 1, 2 or 4 bytes; an id of 0 names no dictionary.
+        for (dict_flag, dict_len) in [(0u8, 0usize), (1, 1), (2, 2), (3, 4)] {
+            // The header: the magic, a descriptor, the window byte unless single-segment (8 MiB,
+            // the largest allowed), the dictionary id and the content size in `len` bytes.
+            let header = |size: u64, len: usize| {
+                let size_flag = match len {
+                    4 => 2 << 6,
+                    _ => 3 << 6,
+                };
+                let mut h = vec![0x28, 0xb5, 0x2f, 0xfd, size_flag | single | dict_flag];
+                if single == 0 {
+                    h.push(0x68);
+                }
+                h.extend_from_slice(&[0; 4][..dict_len]);
+                h.extend_from_slice(&size.to_le_bytes()[..len]);
+                h
+            };
+            let case = |size: u64| format!("size {size}, single {single}, dictionary {dict_len}");
+            for len in [4, 8] {
+                let size = body.len() as u64;
+                assert_eq!(
+                    opened(&[header(size, len), last_block.clone()].concat()),
+                    Ok(bs.clone()),
+                    "{}",
+                    case(size)
+                );
+                // At the cap, the size is only wrong for these blocks.
+                assert_eq!(
+                    opened(&[header(cap, len), last_block.clone()].concat()),
+                    Err(Refusal::Malformed),
+                    "{}",
+                    case(cap)
+                );
+                for size in [cap + 1, 9 << 20] {
+                    assert_eq!(
+                        opened(&[header(size, len), last_block.clone()].concat()),
+                        Err(Refusal::TooLarge),
+                        "{}",
+                        case(size)
+                    );
+                }
+            }
+            for size in [u64::MAX, u64::MAX - 1, u64::MAX - 2] {
+                let h = header(size, 8);
+                assert_eq!(
+                    opened(&[h.clone(), last_block.clone()].concat()),
+                    Err(Refusal::TooLarge),
+                    "{}",
+                    case(size)
+                );
+                // Said as soon as the header is whole; one cut anywhere in it is malformed.
+                assert_eq!(opened(&h), Err(Refusal::TooLarge), "{}", case(size));
+                for cut in 4..h.len() {
+                    assert_eq!(
+                        opened(&h[..cut]),
+                        Err(Refusal::Malformed),
+                        "{} cut at {cut}",
+                        case(size)
+                    );
+                }
+            }
+        }
+    }
 }
 
 /// The blocks below, by hand: version 2, boot 1, table 1, base 0, four empty sections, then
