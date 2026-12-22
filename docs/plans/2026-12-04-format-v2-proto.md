@@ -340,6 +340,8 @@ git commit -m "sl-proto: v2 module with refusal codes, COSE algorithm ids and ke
 
 > **Amended 2026-12-22 (#146, G2).** The CDDL header comment states #114's rules for extension values (`any`): `undefined` and simple values other than false, true and null refused, a NaN only as `f97e00`, a bignum only over a byte string, any other tag opaque. Comments only; no code changed, and the spec's text (1.2, 7) is unchanged.
 
+> **Amended 2026-12-22 (#140).** `decode` already accepts, under an ignored key, a map whose keys are equal as numbers but distinct as CBOR items (1 and `true`, 0 and `false`, 1 and 1.0), as spec 1.2 says; the test `a_map_of_keys_equal_as_numbers_is_accepted` in `v2_cbor.rs` now holds it to that, with the order and repeat refusals. No code changed; Task 15's verifier follows.
+
 - [ ] **Step 1: Write the failing test**
 
 Create `crates/sl-proto/tests/v2_cbor.rs`:
@@ -6472,6 +6474,8 @@ It is written from the spec, not from the Rust: COSE Sig_structure (RFC 9052 §4
 > **Amended 2026-12-22 (#144, G18).** An anchor's consistency path holds up to `MAX_CONSISTENCY_PATH` (65) hashes, not 64 as the #55 amendment above says. The test is `test_an_anchors_consistency_path_holds_up_to_65_hashes` in `Merkle`, the same proof as Task 12's.
 
 > **Amended 2026-12-22 (#144, G19).** `receipts_for` refuses a frame or device certificate at leaf 0 ("leaf 0 is the genesis entry's"). The test is `LeafZero`.
+
+> **Amended 2026-12-22 (#140).** The verifier accepts, under an ignored key, a map whose keys Python counts as equal though CBOR does not (1 and `true`, 0 and `false`, 1 and 1.0), as spec 1.2 and Task 2's `decode` do: cbor2 put such a map in a dict, which dropped an entry, so it was refused as not deterministic. `read` now decodes arrays, maps and tags from the bytes and leaves cbor2 the integers, strings, bignums, floats and simple values; a map no dict can hold becomes `Pairs`, which is not a `dict`, so it is accepted as an ignored value and never read as one of the format's own maps. `Opaque` (the #114 amendment above) is gone, as `read` keeps every tag as read. Keys out of order or repeated are refused as before. The tests are `test_a_map_whose_keys_python_counts_as_equal`, `test_such_a_map_still_has_its_keys_in_order_and_once_each` and `test_such_a_map_never_passes_for_a_map_the_format_reads` in `IgnoredValues`.
 
 - [ ] **Step 1: Write the verifier**
 
