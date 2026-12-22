@@ -27,7 +27,7 @@
 - **Commits:** one per task, message style `sl-proto: <what>`; **no `Co-Authored-By` or `Claude-Session` trailers** (a hook refuses them).
 - **v1 is untouched.** All new code lives under `crates/sl-proto/src/v2/`; tests under `crates/sl-proto/tests/v2_*.rs`.
 - Constants, exactly: `FORMAT = 2`; header label `FORMAT_LABEL = -65_538` (private use); SLH-DSA-SHA2-128s COSE algorithm `-65_537` (private use, until draft-ietf-cose-sphincs-plus becomes an RFC); Ed25519 is `coset::iana::Algorithm::Ed25519` (−19, RFC 9864), never the polymorphic `EdDSA`.
-- Caps, exactly: trust store 33 KiB, release manifest 32 KiB, identity certificate 32 KiB, device certificate 1 KiB, frame blocks 256 KiB before compression.
+- Caps, exactly: trust store 33 KiB, release manifest 32 KiB, identity certificate 32 KiB, device certificate 1 KiB, frame blocks 256 KiB before compression. *Amended 2026-12-22 (#144):* receipt and signed checkpoint 16 KiB, transparent statement 303,184 bytes, anchor 64 KiB, the values Task 12 always had.
 - Private-use COSE labels, exactly: `-65_537` SLH-DSA algorithm, `-65_538` `format`, `-65_539` checkpoint tree size, `-65_540` checkpoint time (ms), `-65_541` registration time (ms) of a frame or device certificate. RFC 9942 labels: `394` receipts, `395` vds (value 1 = RFC9162_SHA256), `396` vdp, `-1` inclusion proofs.
 - COSE objects are always tagged (COSE_Sign 98, COSE_Sign1 18): `TaggedCborSerializable::{from_tagged_slice, to_tagged_vec}`, never the untagged forms. *Amended 2026-12-15 (#71):* received objects are parsed with `signed::from_tagged` (Task 4), which bounds their nesting before coset sees them, never `from_tagged_slice`; encoding stays `to_tagged_vec`.
 - Every signed object's unprotected header is empty as signed, a COSE_Sign's per-signer headers included; only a transparent statement (a frame or device certificate as evidence) carries receipts and registration time there, and a protected header must be in deterministic order as received.
@@ -4747,6 +4747,8 @@ git commit -m "sl-proto: RFC 9162 Merkle tree with inclusion and consistency pro
 
 > **Amended 2026-12-22 (#146, G17 and G23).** Spec 3.5 states what `receipt.rs` already enforces: a receipt pair and an anchor's two checkpoints carry the Ed25519 half first and the SLH-DSA half second (the other order is `NonCanonical`), and an anchor holds two to four RFC 3161 tokens. Text only; no code changed.
 
+> **Amended 2026-12-22 (#144, G16, owner's decision of 2026-12-18).** Spec 3.5 and 7 now name the caps `receipt.rs` already enforces: `MAX_RECEIPT_BYTES` (16 KiB, for a signed checkpoint too), `MAX_STATEMENT_BYTES` (303,184 bytes) and `MAX_ANCHOR_BYTES` (64 KiB), over which the refusal is `TooLarge`. No code changed. The test is `receipts_statements_and_anchors_are_capped` in `v2_evidence.rs`.
+
 - [ ] **Step 1: Extend the test helpers**
 
 Replace `crates/sl-proto/tests/common/mod.rs` with:
@@ -6454,6 +6456,8 @@ It is written from the spec, not from the Rust: COSE Sig_structure (RFC 9052 §4
 > **Amended 2026-12-22 (#144, G1).** The verifier follows Task 4's #144 amendment. `body_header` checks `format` ("unsupported format N", or "format is not an integer") before the content type, `crit` and the other labels; `untag` runs it on every COSE object and `header` on the header it is given. The test is `test_another_format_is_refused_before_anything_else_in_the_header` in `BodyHeader`, the same headers as Task 4's.
 
 > **Amended 2026-12-22 (#144, G3).** What cbor2 cannot read (text not UTF-8, `false` in two bytes, a bignum over an integer) is `Refused`: `canonical` and `deterministic`, the only callers of `cbor2.loads` and `cbor2.dumps`, turn cbor2's errors into it, where only `main` did before. `canonical` runs `nesting` itself, so the bound of 16 levels holds for a whole COSE object, each protected header and an inclusion proof too, as Task 2's `cbor::read` holds them, not only for payloads and the anchor. Nothing accepted before is refused: the deepest COSE object the format defines is 5 levels. The tests are `OnlyRefused` and `test_a_whole_cose_object_and_each_header_is_bounded` in `Nesting`; the Rust side's are those of Task 4's and Task 12's #71 amendments.
+
+> **Amended 2026-12-22 (#144, G16, owner's decision of 2026-12-18).** The verifier enforces Task 12's caps before it reads anything: `MAX_RECEIPT` (an anchor's checkpoints included), `MAX_STATEMENT` and `MAX_ANCHOR`; the docstring's known difference on them is gone. The anchor's checks moved from `main` to `open_anchor`. The tests are in `Caps`.
 
 - [ ] **Step 1: Write the verifier**
 

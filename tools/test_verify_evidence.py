@@ -1158,7 +1158,7 @@ class Nesting(unittest.TestCase):
                 raises(self, "nested more than 16 levels", ve.untag, signed(14), tag)
                 raises(self, "nested more than 16 levels", ve.untag, signed(100_000), tag)
         ve.canonical(nested(16))
-        for n in (17, 100_000):
+        for n in (17, 10_000):  # within a receipt's size cap
             raises(self, "nested more than 16 levels", ve.header, nested(n), "frame")
             raises(self, "nested more than 16 levels", ve.open_sign, cose_sign([[nested(n), {}, b"s"]]), "trust-store", [], 1, 1)
             raises(self, "nested more than 16 levels", ve.receipts_for, receipted(proof=deep(n)), lambda *_: [], [])
@@ -1214,6 +1214,33 @@ class OnlyRefused(unittest.TestCase):
                 for f, *args in parsers:
                     with self.subTest(call=call, f=f.__name__), self.assertRaises(ve.Refused):
                         f(*args)
+
+
+class Caps(unittest.TestCase):
+    """Spec 3.5: a receipt (and a signed checkpoint) is at most 16 KiB, a statement 303,184 bytes
+    and an anchor 64 KiB, as v2_evidence.rs checks the Rust side: at the cap each is read."""
+
+    def test_sizes(self):
+        self.assertEqual((ve.MAX_RECEIPT, ve.MAX_STATEMENT, ve.MAX_ANCHOR), (16 * 1024, 303_184, 64 * 1024))
+
+    def test_receipt(self):
+        def statement_of(size):
+            return statement(protected(), {ve.RECEIPTS: [bytes(size)] * 2, ve.REGISTERED_MS: 1}, b"", b"")
+        raises(self, "not deterministic", ve.receipts_for, statement_of(ve.MAX_RECEIPT), None, [])
+        raises(self, "receipt over 16 KiB", ve.receipts_for, statement_of(ve.MAX_RECEIPT + 1), None, [])
+
+    def test_statement(self):
+        raises(self, "not deterministic", ve.receipts_for, bytes(ve.MAX_STATEMENT), None, [])
+        raises(self, "statement over 303,184 bytes", ve.receipts_for, bytes(ve.MAX_STATEMENT + 1), None, [])
+
+    def test_anchor(self):
+        raises(self, "not deterministic", ve.open_anchor, bytes(ve.MAX_ANCHOR), None, [])
+        raises(self, "anchor over 64 KiB", ve.open_anchor, bytes(ve.MAX_ANCHOR + 1), None, [])
+
+        def anchor_of(size):
+            return cbor2.dumps({1: [bytes(size)] * 2, 2: [], 3: [b"a", b"b"]})
+        raises(self, "not deterministic", ve.open_anchor, anchor_of(ve.MAX_RECEIPT), None, [])
+        raises(self, "checkpoint over 16 KiB", ve.open_anchor, anchor_of(ve.MAX_RECEIPT + 1), None, [])
 
 
 class Bignums(unittest.TestCase):
