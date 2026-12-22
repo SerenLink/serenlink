@@ -538,6 +538,35 @@ class Chain(unittest.TestCase):
         over(b"\x28\xb5\x2f\xfd\x00\x69")
         raises(self, "bad zstd payload", ve.check_blocks, {**f, 10: b"\x28\xb5\x2f\xfd\x00"})
 
+    def test_a_stated_content_size_over_the_cap_is_too_large(self):
+        """Spec 3.3, the cases of a_stated_content_size_over_the_cap_is_too_large in v2_frame.rs."""
+        f = chained((1, ONE), (1, ONE))
+        f[8], body = 1, f[10]
+        last_block = (len(body) << 3 | 1).to_bytes(3, "little") + body
+
+        def refused(why, packed):
+            raises(self, why, ve.check_blocks, {**f, 10: packed})
+        for single in (0, 0x20):
+            for dict_flag, dict_len in ((0, 0), (1, 1), (2, 2), (3, 4)):  # an id of 0 names no dictionary
+                def header(size, length):
+                    descriptor = {4: 0x80, 8: 0xC0}[length] | single | dict_flag
+                    window = b"" if single else b"\x68"  # 8 MiB, the largest allowed
+                    return b"\x28\xb5\x2f\xfd" + bytes([descriptor]) + window + bytes(dict_len) + size.to_bytes(length, "little")
+                with self.subTest(single=single, dict_len=dict_len):
+                    for length in (4, 8):
+                        self.assertEqual(len(ve.check_blocks({**f, 10: header(len(body), length) + last_block})), 2)
+                        # At the cap, the size is only wrong for these blocks.
+                        refused("bad zstd payload", header(ve.MAX_BLOCKS, length) + last_block)
+                        for size in (ve.MAX_BLOCKS + 1, 9 << 20):
+                            refused("zstd frame over 256 KiB", header(size, length) + last_block)
+                    for size in (2**64 - 1, 2**64 - 2, 2**64 - 3):
+                        h = header(size, 8)
+                        refused("zstd frame over 256 KiB", h + last_block)
+                        # Said as soon as the header is whole; one cut anywhere in it is malformed.
+                        refused("zstd frame over 256 KiB", h)
+                        for cut in range(4, len(h)):
+                            refused("bad zstd payload", h[:cut])
+
     def test_count_over_u32(self):
         blocks = bytes([0x80, 0x80, 0x80, 0x80, 0x10, 0x01]) + b"x"  # count 2^32
         raises(self, "block framing", ve.check_blocks, frame(blocks, end=1 << 32))
