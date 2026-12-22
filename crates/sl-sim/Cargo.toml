@@ -1,0 +1,18 @@
+[package]
+name = "sl-sim"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "SerenLink simulated boat and reference server"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+sl-proto = { workspace = true, features = ["std", "zstd"] }
+sl-core = { path = "../sl-core", features = ["zstd"] }
+sl-server-core = { workspace = true }
+prost = "0.13"
+sha2 = "0.10"
+
+[dev-dependencies]
+rand = { version = "0.8", features = ["small_rng"] }

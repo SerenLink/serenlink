@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/sl-proto", "crates/sl-core", "crates/sl-server-core"]
+members = ["crates/sl-proto", "crates/sl-core", "crates/sl-server-core", "crates/sl-sim"]
 exclude = ["crates/sl-proto/fuzz"]
 
 [workspace.package]
