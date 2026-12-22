@@ -1,9 +1,11 @@
 //! Block codec v2 (spec 3.1, ADR 0007). A block is sealed every 5 s per class. Integer
 //! sequences (times as offsets from the block's base, integers, positions, scaled floats) are
 //! written as a series: the first value as a zigzag varint, then the deltas, zigzagged and bit
-//! packed. A float column whose signal declares a decimal resolution (`scale`) is written as
-//! integers in units of 10^scale; if any value is not finite or out of range the column is
-//! written raw (XOR with the previous value, as v1). Varints must be in their shortest form,
+//! packed. A float column given a decimal `scale` is written as integers in units of
+//! 10^scale, or, if any value is not finite or does not fit, raw (XOR with the previous
+//! value, as v1). Each column says for itself how it is written; its signal's define holds the
+//! signal's scale, and the decoder does not compare the two. Spec 3.1 states the whole byte
+//! layout, which this file must match field for field. Varints must be in their shortest form,
 //! so a block has exactly one encoding. For the same reason columns are written in order of
 //! local id, each signal's in the order given (that order carries meaning), and a column is
 //! never written with the value type and scale of its signal's previous column: the encoder
