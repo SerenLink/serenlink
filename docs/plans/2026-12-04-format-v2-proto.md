@@ -1594,6 +1594,8 @@ git commit -m "sl-proto: COSE envelope with crit, format and hybrid thresholds"
 
 > **Amended 2026-12-18 (#122, owner's decision).** `MAX_TRUST_STORE_BYTES` is 33 KiB (33,792), not 32 KiB (spec 1.5, ADR 0018), and the verifier's `MAX_TRUST_STORE` follows it. With both floors at 32 steps, a store with every list full is 33,277 bytes signed. `a_full_store_signed_by_three_keys_fits_the_cap` now fills the identity floor too.
 
+> **Amended 2026-12-22 (#139).** Spec 1.5 and 7 now state the rule `TrustStore::from_payload` already enforces: a key window whose `valid_until` is below its `valid_from` is `Malformed`. The verifier refuses it too ("key window ends before it starts"); the CDDL notes it in a comment. Text only; no code changed.
+
 - [ ] **Step 1: Write the failing test**
 
 Create `crates/sl-proto/tests/v2_trust.rs`:
