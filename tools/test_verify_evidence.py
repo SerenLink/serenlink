@@ -15,7 +15,6 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from collections.abc import Mapping
 from unittest import mock
 from pathlib import Path
 
@@ -736,7 +735,7 @@ class Store(unittest.TestCase):
         for floor in ([[0, 5]], [[0, 5], [3, 6]]):
             with self.subTest(floor=floor):
                 self.refuses(store([key(1)], extra={10: floor}), "device floor step at serial 0")
-        self.assertEqual(ve.parse_store(store([key(1)], extra={10: [[1, 5]]}))[0][10], [[1, 5]])
+        self.assertEqual(ve.parse_store(store([key(1)], extra={10: [[1, 5]]}))[0][10], ((1, 5),))
 
     def test_device_floor_steps_not_ascending_in_serial_and_time(self):
         # A lower step whose from_ms is not earlier than a higher step's would revoke lower serials
@@ -782,7 +781,7 @@ class Store(unittest.TestCase):
                 for floor in ([[3, 0]], [[3, 0], [5, 6]]):
                     self.refuses(store([key(1)], extra={5: minimum, 11: floor}), "identity floor step from 0")
                 s = ve.parse_store(store([key(1)], extra={5: minimum, 11: [[minimum + 1, 1]]}))[0]
-                self.assertEqual(s[11], [[minimum + 1, 1]])
+                self.assertEqual(s[11], ((minimum + 1, 1),))
 
     def test_identity_floor_steps_not_ascending_in_serial_and_time(self):
         for floor in ([[5, 3000], [5, 6000]], [[5, 3000], [9, 3000]], [[5, 6000], [9, 3000]],
@@ -1315,12 +1314,46 @@ class IgnoredValues(unittest.TestCase):
                   "c1c101", "a1c08101f6", "d903e8f97e00"):
             with self.subTest(x=x):
                 m = ve.payload_map(nested(1, leaf=bytes.fromhex(x)), "x", (), (1000,))
-                self.assertIsInstance(m[1000], (cbor2.CBORTag, Mapping))
+                self.assertIsInstance(m[1000], (cbor2.CBORTag, dict))
                 self.assertEqual(ve.deterministic(m[1000]).hex(), x)
         # What the tag holds is still deterministic: 1(1.0 in four bytes), 0({1: 0, 0: 0}).
         for x in ("c1fa3f800000", "c0a201000000"):
             with self.subTest(x=x):
                 raises(self, "deterministic", ve.payload_map, nested(1, leaf=bytes.fromhex(x)), "x", ())
+
+    # Maps whose keys are distinct CBOR items but equal in Python, or that no dict can hold:
+    # {1: 0, true: 0}, {0: 0, false: 0}, {1: 0, 1.0: 0}, {0.0: 0, -0.0: 0}, {2^64: 0, 2.0^64: 0},
+    # {[1]: 0, [true]: 0}, {{1: 0}: 0, {true: 0}: 0}, {6({}): 0}, {1: 0, true: {0: 0, false: 0}}.
+    EQUAL_KEYS = ("a20100f500", "a20000f400", "a20100f93c0000", "a2f9000000f9800000", "a2c24901000000000000000000fa5f80000000",
+                  "a281010081f500", "a2a1010000a1f50000", "a1c6a000", "a20100f5a20000f400")
+
+    def test_a_map_whose_keys_python_counts_as_equal(self):
+        # v2_cbor.rs: a_map_of_keys_equal_as_numbers_is_accepted
+        for x in self.EQUAL_KEYS:
+            for wrapped in (x, "81" + x, "c6" + x, "a1" + x + "00"):
+                with self.subTest(x=wrapped):
+                    self.assertEqual(ve.payload_map(nested(1, leaf=bytes.fromhex(wrapped)), "x", ()).keys(), {1000})
+
+    def test_such_a_map_still_has_its_keys_in_order_and_once_each(self):
+        for x in ("a2f5000100", "a201000100", "a2f500f500", "a30100f500f500", "a30100f5000100"):
+            with self.subTest(x=x):
+                raises(self, "map keys not in deterministic order", ve.payload_map, nested(1, leaf=bytes.fromhex(x)), "x", ())
+
+    def test_such_a_map_never_passes_for_a_map_the_format_reads(self):
+        # {1: 5, true: 6} must not read as {1: 6}, as a dict of it would.
+        two = b"\xa2\x01\x05\xf5\x06"
+        raises(self, "map", ve.payload_map, two, "x", (1,))
+        raises(self, "map", ve.fields, ve.payload_map(nested(1, leaf=two), "x", (), (1000,))[1000], "x", (1,))
+        # The headers: {…, -65538: 2, true: 0} with a 1, and unprotected ones.
+        h = protected()
+        raises(self, "map", ve.header, b"\xa6" + h[1:] + b"\xf5\x00", "frame")
+        head = b"\xd2\x84" + cbor2.dumps(h)
+        raises(self, "unprotected header not empty", ve.open_sign1, head + two + b"\x40\x40", "frame", bytes(32))
+        raises(self, "map", ve.receipts_for, head + two + b"\x40\x40", None, [])
+        # As the payload of a COSE object, where a byte string belongs.
+        raises(self, "wrong key", ve.open_sign1, head + b"\xa0" + two + b"\x40", "frame", bytes(32))
+        with mock.patch.object(ve, "verify", return_value=False):
+            raises(self, "bad frame signature", ve.open_sign1, b"\xd2\x84" + cbor2.dumps(protected({4: ve.kid(bytes(32))})) + b"\xa0" + two + b"\x40", "frame", bytes(32))
 
     def test_a_nan_only_as_f97e00(self):
         ve.payload_map(nested(1, leaf=b"\xf9\x7e\x00"), "x", ())

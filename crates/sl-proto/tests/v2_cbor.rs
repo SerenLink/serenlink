@@ -393,3 +393,41 @@ fn a_nan_is_deterministic_only_as_f97e00() {
         );
     }
 }
+
+#[test]
+fn a_map_of_keys_equal_as_numbers_is_accepted() {
+    // Spec 1.2: under an ignored key, 1 and true, 0 and false, 1 and 1.0 are distinct keys, as
+    // their encodings are, whatever a verifier's language makes of them (#140).
+    let hex = |s: &str| -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    };
+    for x in [
+        "a20100f500",
+        "a20000f400",
+        "a20100f93c0000",
+        "a2f9000000f9800000",
+        "a2c24901000000000000000000fa5f80000000",
+        "a281010081f500",
+        "a2a1010000a1f50000",
+        "a1c6a000",
+        "a20100f5a20000f400",
+    ] {
+        assert!(decode(&extension(&hex(x)), 100, &[]).is_ok(), "{x}");
+    }
+    // Their order, and each key once, still hold.
+    for x in ["a2f5000100", "a201000100", "a2f500f500", "a30100f5000100"] {
+        assert_eq!(
+            decode(&extension(&hex(x)), 100, &[]).err(),
+            Some(Refusal::NonCanonical),
+            "{x}"
+        );
+    }
+    // And such a map is no payload: `true` is not a key the format reads.
+    assert_eq!(
+        decode(&hex("a20105f506"), 100, &[1]).err(),
+        Some(Refusal::Malformed)
+    );
+}

@@ -29,7 +29,6 @@ import hashlib
 import math
 import struct
 import sys
-from collections.abc import Mapping
 from pathlib import Path
 
 import cbor2
@@ -94,13 +93,13 @@ def same(x, value):
 
 
 def labels(m, what):
-    need(isinstance(m, Mapping) and all(type(k) in (int, str) for k in m), f"{what} is not a map of labels")
+    need(isinstance(m, dict) and all(type(k) in (int, str) for k in m), f"{what} is not a map of labels")
     return m
 
 
 def fields(m, what, required, optional=()):
     """A payload map: unsigned keys, the required ones present, others below 1000 refused."""
-    need(isinstance(m, Mapping), f"{what} is not a map")
+    need(isinstance(m, dict), f"{what} is not a map")
     for k in m:
         uint(k, f"{what} key")
         need(k in required or k in optional or k >= 1000, f"{what}: unknown critical key {k}")
@@ -133,39 +132,32 @@ def head(major, n):
             return bytes([major << 5 | ai]) + n.to_bytes(size, "big")
 
 
-class Opaque(Mapping):
-    """cbor2's semantic decoders, one for every tag but a bignum's (2 and 3): each keeps the tag
-    as read, over its content decoded as any other item (spec 1.2: tags other than 2 and 3 are
-    opaque). Left to itself, cbor2 refuses some tags over content they do not admit (`0(1)`),
-    and decodes others into what it cannot write back as read (`1(1)` a datetime, `55799(0)`
-    its content), so their bytes could not be checked against a re-encoding."""
+class Pairs:
+    """A map no dict can hold as read: Python counts some of its keys as equal though they are
+    distinct CBOR items (1, true and 1.0; 0 and false), or cannot hash one (a map, or a tag over
+    one). Only a value the format ignores may be one (spec 1.2): it is not a dict, so nothing
+    reads fields of it."""
 
-    def __getitem__(self, tag):
-        if tag in (2, 3):
-            raise KeyError(tag)
-        return lambda value, immutable: cbor2.CBORTag(tag, value)
+    def __init__(self, entries):
+        self.entries = entries
 
-    def __iter__(self):
-        return iter(())
-
-    def __len__(self):
-        return 0
+    def items(self):
+        return self.entries
 
 
 def deterministic(item):
     """The RFC 8949 §4.2.1 encoding of a decoded item. cbor2's canonical mode sorts map keys
     length-first (RFC 7049), so maps are written in the order read, their keys checked bytewise,
-    and tags are written here too. Maps inside tags decode as cbor2's frozendict, hence Mapping.
-    An ignored extension may hold any value of CBOR's generic data model (spec 1.2): not
+    and arrays and tags are written here too. An ignored extension may hold any value of CBOR's generic data model (spec 1.2): not
     `undefined` nor a simple value but false, true and null, and a NaN only as `f97e00`, which
     is how cbor2's canonical mode writes every NaN. The fields read are type-checked where they
     are used."""
     need(item is not cbor2.undefined, "undefined is not allowed")
     need(not isinstance(item, cbor2.CBORSimpleValue), "a simple value other than false, true and null")
-    if isinstance(item, Mapping):
-        keys = [deterministic(k) for k in item]
-        need(all(a < b for a, b in zip(keys, keys[1:])), "map keys not in deterministic order")
-        return head(5, len(item)) + b"".join(k + deterministic(v) for k, v in zip(keys, item.values()))
+    if isinstance(item, (dict, Pairs)):
+        entries = [(deterministic(k), deterministic(v)) for k, v in item.items()]
+        need(all(a < b for (a, _), (b, _) in zip(entries, entries[1:])), "map keys not in deterministic order")
+        return head(5, len(entries)) + b"".join(k + v for k, v in entries)
     if isinstance(item, (list, tuple)):
         return head(4, len(item)) + b"".join(deterministic(i) for i in item)
     if isinstance(item, cbor2.CBORTag):
@@ -191,9 +183,8 @@ def argument(data, pos):
 def nesting(data):
     """Spec 1.2: a payload nests at most MAX_DEPTH levels, a level being each array, map and tag
     held one inside another, map keys included; a bignum (tag 2 or 3 over a byte string of at
-    most 16 bytes) is an integer, not a level. Read from the bytes, before cbor2 decodes them:
-    cbor2 turns some tags into other types (a bignum of any size into an int, a date into a
-    datetime), which would hide levels."""
+    most 16 bytes) is an integer, not a level. It reads the bytes, so what is decoded after it is
+    whole, of definite lengths and shallow enough to recurse over."""
     todo, pos = [1], 0  # items left to read at each open level, the item itself at the bottom
     while todo:
         if not todo[-1]:
@@ -211,15 +202,51 @@ def nesting(data):
             need(len(todo) - 1 <= MAX_DEPTH, f"nested more than {MAX_DEPTH} levels deep")
 
 
+def read(data, pos):
+    """The item at `pos`, and the position after it, in data `nesting` has passed. cbor2 decodes
+    integers, strings, bignums, floats and simple values. Arrays, maps and tags are read here:
+    cbor2 would put a map in a dict, which keeps one of two keys Python counts as equal, and
+    would refuse some tags over content they do not admit (`0(1)`) or decode them into what it
+    cannot write back as read (`1(1)` a datetime, `55799(0)` its content). A tag other than a
+    bignum's (2 and 3) is opaque (spec 1.2): kept as read, over its content read as any other."""
+    major, n, end = argument(data, pos)
+    if major == 4:
+        items = []
+        for _ in range(n):
+            value, end = read(data, end)
+            items.append(value)
+        return tuple(items), end
+    if major == 5:
+        entries = []
+        for _ in range(n):
+            key, end = read(data, end)
+            value, end = read(data, end)
+            entries.append((key, value))
+        try:
+            held = dict(entries)
+        except (TypeError, RuntimeError):  # a key that cannot be hashed (cbor2's tag over one: RuntimeError)
+            return Pairs(entries), end
+        return held if len(held) == n else Pairs(entries), end
+    if major == 6 and n not in (2, 3):
+        value, end = read(data, end)
+        return cbor2.CBORTag(n, value), end
+    if major == 6:
+        content, n, end = argument(data, end)
+        need(content == 2, "malformed CBOR: a bignum over something other than a byte string")
+    if major in (2, 3, 6):
+        end += n
+    try:
+        return cbor2.loads(data[pos:end]), end
+    except cbor2.CBORError as e:
+        raise Refused(f"malformed CBOR: {e}") from None
+
+
 def canonical(data):
     """Decode, refusing anything that is not deterministic CBOR (sorted keys included) or nests
     too deep. Everything received is read here, so all of it is held to the bound, as the Rust
     side holds it: a whole COSE object, each protected header, a payload, an inclusion proof."""
     nesting(bstr(data, "encoded item"))
-    try:
-        item = cbor2.loads(data, semantic_decoders=Opaque())
-    except cbor2.CBORError as e:
-        raise Refused(f"malformed CBOR: {e}") from None
+    item, _ = read(data, 0)
     need(deterministic(item) == data, "not deterministic CBOR")
     return item
 
