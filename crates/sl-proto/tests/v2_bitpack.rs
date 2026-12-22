@@ -60,22 +60,25 @@ fn nonzero_padding_is_refused() {
     // width 1, one value 1, padding bits set.
     assert_eq!(
         unpack(&[1, 0b1111_1111], &mut 0, 1),
-        Err(DecodeError::Trailing)
+        Err(DecodeError::NonCanonical)
     );
 }
 
 #[test]
 fn a_wider_width_than_needed_is_refused() {
     // [1] packs at width 1, [0] at width 0: any wider width is another encoding.
-    assert_eq!(unpack(&[8, 0x01], &mut 0, 1), Err(DecodeError::BadTag(8)));
+    assert_eq!(
+        unpack(&[8, 0x01], &mut 0, 1),
+        Err(DecodeError::NonCanonical)
+    );
     assert_eq!(
         unpack(&[64, 0, 0, 0, 0, 0, 0, 0, 0], &mut 0, 1),
-        Err(DecodeError::BadTag(64))
+        Err(DecodeError::NonCanonical)
     );
 }
 
 #[test]
 fn an_empty_run_is_width_zero_only() {
     assert_eq!(round_trip(&[]), [0]);
-    assert_eq!(unpack(&[1], &mut 0, 0), Err(DecodeError::BadTag(1)));
+    assert_eq!(unpack(&[1], &mut 0, 0), Err(DecodeError::NonCanonical));
 }

@@ -552,6 +552,192 @@ fn compressed_blocks_are_exactly_one_zstd_frame() {
     assert_eq!(opened(zstd(&over)), Err(Refusal::TooLarge));
 }
 
+/// The blocks below, by hand: version 2, boot 1, table 1, base 0, four empty sections, then
+/// `columns` columns.
+fn raw_block(columns: u8, bytes: &[&[u8]]) -> Vec<u8> {
+    [&[2, 1, 1, 0, 0, 0, 0, 0, columns][..], &bytes.concat()].concat()
+}
+
+/// Spec 7: what a block or its framing breaks says which refusal the frame gets. The same
+/// cases, but for column order (#135), are `Reasons` in tools/test_verify_evidence.py.
+#[test]
+fn a_frame_refuses_a_block_for_the_reason_the_spec_gives() {
+    use Refusal::{Malformed, NonCanonical, Unsupported};
+    let device = KeySigner::from_seed([5; 32]);
+    let opened = |encoded: &[u8], count: u32, body: Option<Vec<u8>>| {
+        let bs = [SealedBlock {
+            first_seq: 100,
+            count,
+            encoded: encoded.to_vec(),
+        }];
+        let body = body.unwrap_or_else(|| body_of(&bs));
+        let signed = hand_sealed_packed(&bs, &[1], Compression::None, body, &device);
+        open(&signed, &device.public_key()).map(|_| ())
+    };
+    // A column: local id, value type, sample count, no scale, the times 0, 0, .. as a series
+    // (a zigzag varint, then a packed run), the values.
+    let i64_7: &[u8] = &[1, 3, 1, 0, 0, 0, 14, 0];
+    let bools: &[u8] = &[1, 4, 2, 0, 0, 0];
+    let one = raw_block(1, &[i64_7]);
+    assert_eq!(opened(&one, 1, None), Ok(()));
+    assert_eq!(opened(&raw_block(1, &[bools, &[1, 1]]), 2, None), Ok(()));
+    assert_eq!(
+        opened(&raw_block(2, &[i64_7, &[2], &i64_7[1..]]), 2, None),
+        Ok(())
+    );
+    let version = |v: u8| [&[v], &one[1..]].concat();
+    // 9e15 + 1 scaled units, one past the range the encoder scales.
+    let mut units = Vec::new();
+    sl_proto::varint::put_i64(&mut units, 9_000_000_000_000_001);
+    let mut over_u32 = Vec::new();
+    sl_proto::varint::put_u64(&mut over_u32, 1 << 32);
+    for (name, encoded, count, want) in [
+        ("version 0", version(0), 1, Unsupported),
+        ("version 1", version(1), 1, Unsupported),
+        ("version 3", version(3), 1, Unsupported),
+        (
+            "an overlong boot id",
+            [&[2, 0x81, 0], &one[2..]].concat(),
+            1,
+            NonCanonical,
+        ),
+        (
+            "an overlong value",
+            raw_block(1, &[&i64_7[..6], &[0x8e, 0, 0]]),
+            1,
+            NonCanonical,
+        ),
+        (
+            "an empty run at width 1",
+            raw_block(1, &[&i64_7[..7], &[1]]),
+            1,
+            NonCanonical,
+        ),
+        (
+            "a run at a wider width",
+            raw_block(1, &[bools, &[2, 1]]),
+            2,
+            NonCanonical,
+        ),
+        (
+            "a run of zeros at width 1",
+            raw_block(1, &[bools, &[1, 0]]),
+            2,
+            NonCanonical,
+        ),
+        (
+            "a run padded with ones",
+            raw_block(1, &[bools, &[1, 0x81]]),
+            2,
+            NonCanonical,
+        ),
+        (
+            "a lower local id",
+            raw_block(2, &[&[2], &i64_7[1..], i64_7]),
+            2,
+            NonCanonical,
+        ),
+        (
+            "a column written like its signal's previous one",
+            raw_block(2, &[i64_7, i64_7]),
+            2,
+            NonCanonical,
+        ),
+        (
+            "scaled units the encoder writes raw",
+            raw_block(1, &[&[1, 1, 1, 1, 0, 0, 0], &units, &[0]]),
+            1,
+            NonCanonical,
+        ),
+        ("a cut block", one[..one.len() - 1].to_vec(), 1, Malformed),
+        ("an empty block", vec![], 1, Malformed),
+        (
+            "a byte after the block",
+            [&one[..], &[0]].concat(),
+            1,
+            Malformed,
+        ),
+        (
+            "a boot id over u32",
+            [&[2], &over_u32[..], &one[2..]].concat(),
+            1,
+            Malformed,
+        ),
+        (
+            "a varint over u64",
+            raw_block(1, &[&i64_7[..6], &[0xff; 9], &[2, 0]]),
+            1,
+            Malformed,
+        ),
+        (
+            "a varint over ten bytes",
+            raw_block(1, &[&i64_7[..6], &[0x80; 10], &[0, 0]]),
+            1,
+            Malformed,
+        ),
+        (
+            "a width over 64",
+            raw_block(1, &[bools, &[65], &[0xff; 17]]),
+            2,
+            Malformed,
+        ),
+        (
+            "an empty run at width 65",
+            raw_block(1, &[&i64_7[..7], &[65]]),
+            1,
+            Malformed,
+        ),
+        (
+            "an unknown value type",
+            raw_block(1, &[&[1, 9], &i64_7[2..]]),
+            1,
+            Malformed,
+        ),
+        (
+            "a scale on an integer column",
+            raw_block(1, &[&[1, 3, 1, 1, 0, 0, 0, 14, 0]]),
+            1,
+            Malformed,
+        ),
+        ("a bool of 2", raw_block(1, &[bools, &[2, 2]]), 2, Malformed),
+        (
+            "more records than its count",
+            raw_block(1, &[bools, &[1, 1]]),
+            1,
+            Malformed,
+        ),
+    ] {
+        assert_eq!(opened(&encoded, count, None), Err(want), "{name}");
+        // `seal` reads as far as the boot id, and refuses there as `open` does.
+        if name.contains("version") || name.contains("boot id") || name == "an empty block" {
+            let b = SealedBlock {
+                first_seq: 100,
+                count,
+                encoded,
+            };
+            let sealed = seal(&header(Compression::None), &[b], &device);
+            assert_eq!(sealed, Err(want), "seal: {name}");
+        }
+    }
+    // The framing's own varints: a block's count and its length.
+    let len = one.len() as u8;
+    for (name, head, want) in [
+        ("an overlong count", &[0x81, 0, len][..], NonCanonical),
+        ("an overlong length", &[1, 0x80 | len, 0], NonCanonical),
+        ("a count of 0", &[0, len], Malformed),
+        ("a length past the end", &[1, len + 1], Malformed),
+    ] {
+        let body = [head, &one].concat();
+        assert_eq!(opened(&one, 1, Some(body)), Err(want), "{name}");
+    }
+    let body = [&over_u32[..], &[len], &one].concat();
+    assert_eq!(
+        opened(&one, 1, Some(body)),
+        Err(Malformed),
+        "a count over u32"
+    );
+}
+
 /// One block of `n` equal samples: a packed run, a few bytes for any `n`.
 fn equal_samples(n: u64, first_seq: u64) -> SealedBlock {
     let mut b = Block::new(1, 1, 0);

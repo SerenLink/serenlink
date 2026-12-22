@@ -66,6 +66,12 @@ def need(ok, why):
         raise Refused(why)
 
 
+def one_encoding(ok, why):
+    """Refuse what could be read but is a second encoding of it: spec 7's "not in deterministic
+    encoding", said so that it differs from the malformed."""
+    need(ok, f"not in deterministic encoding: {why}")
+
+
 def uint(x, what, below=U64):
     need(type(x) is int and 0 <= x < below, f"{what} is not an unsigned integer in range")
     return x
@@ -339,8 +345,7 @@ def ascending(items):
 def ordered_set(items, what):
     """Spec 1.5: a list that acts as a set is strictly ascending, numbers by value and text
     bytewise over its UTF-8, so it has one encoding."""
-    need(ascending([x.encode() if type(x) is str else x for x in items]),
-         f"not in deterministic encoding: {what} not strictly ascending")
+    one_encoding(ascending([x.encode() if type(x) is str else x for x in items]), f"{what} not strictly ascending")
     return items
 
 
@@ -563,7 +568,8 @@ def varint(buf, pos):
     value = shift = 0
     start = pos
     while True:
-        need(pos < len(buf) and shift < 64, "truncated or overlong varint")
+        need(pos < len(buf), "truncated varint")
+        need(shift < 64, "varint over 64 bits")
         b = buf[pos]
         pos += 1
         value |= (b & 0x7F) << shift
@@ -571,7 +577,7 @@ def varint(buf, pos):
             break
         shift += 7
     need(value < U64, "varint over 64 bits")
-    need(pos - start == max(1, (value.bit_length() + 6) // 7), "overlong varint")
+    one_encoding(pos - start == max(1, (value.bit_length() + 6) // 7), "overlong varint")
     return value, pos
 
 
@@ -629,7 +635,7 @@ def from_units(q, scale, value_type):
             x = struct.unpack("<f", struct.pack("<f", x))[0]
         except OverflowError:
             x = math.inf
-    need(to_units(x, scale) == q, "scaled units with a second encoding")
+    one_encoding(to_units(x, scale) == q, "scaled units with a second encoding")
     return x
 
 
@@ -694,7 +700,8 @@ class BlockReader:
     def unpack(self, n):
         """Spec 3.1: a bit-packed run, at the smallest width that holds its largest value."""
         width = self.u8()
-        need(width <= 64 and (n or not width), f"bad bit-packed width {width}")
+        need(width <= 64, f"bad bit-packed width {width}")
+        one_encoding(n or not width, f"an empty bit-packed run at width {width}")
         if not width:
             return [0] * n
         total = n * width
@@ -702,8 +709,8 @@ class BlockReader:
         mask = (1 << width) - 1
         values = [int.from_bytes(raw[i * width >> 3:((i + 1) * width + 7) >> 3], "little") >> (i * width & 7) & mask
                   for i in range(n)]
-        need(not total & 7 or not raw[-1] >> (total & 7), "bit-packed run padded with ones")
-        need(max(values).bit_length() == width, "bit-packed run wider than its values need")
+        one_encoding(not total & 7 or not raw[-1] >> (total & 7), "bit-packed run padded with ones")
+        one_encoding(max(values).bit_length() == width, "bit-packed run wider than its values need")
         return values
 
     def series(self, n):
@@ -749,7 +756,8 @@ def decode_block(buf, records):
     """Spec 3.1: a block holding at most `records` records, in its one encoding. Returns it as a
     dict; "records" is how many it holds (defines, anchors, gaps, entries and samples)."""
     r = BlockReader(buf, records)
-    need(r.u8() == BLOCK_VERSION, "block version is not 2")
+    version = r.u8()
+    need(version == BLOCK_VERSION, f"unsupported block version {version}")
     b = {"boot": r.u32(), "table": r.u32(), "base": r.u64(), "defines": [], "anchors": [], "gaps": [], "entries": [], "columns": []}
     for _ in range(r.records()):
         local_id, stable_key, path, source = r.u32(), r.u64(), r.string(), r.u64()
@@ -776,7 +784,7 @@ def decode_block(buf, records):
         local_id, value_type, n = r.u32(), r.one_of(VALUE_TYPES, "value type"), r.records()
         flag = r.one_of((0, 1), "column scale flag")
         scale = r.scale(value_type) if flag else None
-        need(previous.get(local_id) != (value_type, scale), "a column written like its signal's previous column")
+        one_encoding(previous.get(local_id) != (value_type, scale), "a column written like its signal's previous column")
         previous[local_id] = (value_type, scale)
         times = [(b["base"] + t) % U64 for t in r.series(n)]
         values = [from_units(q, scale, value_type) for q in r.series(n)] if flag else r.raw(value_type, n)
@@ -924,7 +932,7 @@ def parse_frame(payload):
     uint(f[5], "end sequence")
     bstr(f[6], "chain hash before", 32)
     bstr(f[7], "chain hash after", 32)
-    uint(f[8], "compression id", 2)
+    need(uint(f[8], "compression id") < 2, f"unsupported compression id {f[8]}")
     for boot in array(f[9], "boot ids", 1, 16):
         uint(boot, "boot id", U32)
     ordered_set(f[9], "boot ids")

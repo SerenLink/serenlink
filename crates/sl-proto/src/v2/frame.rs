@@ -106,8 +106,9 @@ pub struct Frame {
 /// the blocks; the values passed in are ignored. It refuses what `open` would refuse of the
 /// boot ids: as `NonCanonical`, ids not strictly ascending (it does not sort them); as
 /// `Malformed`, none listed, more than 16, a block whose boot is not listed, a listed boot no
-/// block uses, or a block that does not name its boot (a wrong version byte, truncated, an
-/// overlong varint or a boot id over `u32`).
+/// block uses. A block that does not name its boot is refused as `open` refuses it: another
+/// version byte is `Unsupported`, an overlong varint `NonCanonical`, and one truncated or with a
+/// boot id over `u32` `Malformed`.
 pub fn seal(
     header: &FrameHeader,
     blocks: &[SealedBlock],
@@ -144,7 +145,7 @@ pub fn seal(
     }
     let boots = blocks
         .iter()
-        .map(|b| boot_id(&b.encoded).map_err(|_| Refusal::Malformed))
+        .map(|b| boot_id(&b.encoded).map_err(block_refusal))
         .collect::<Result<Vec<_>, _>>()?;
     if boots.iter().any(|b| !header.boot_ids.contains(b)) || !all_used(&header.boot_ids, &boots) {
         return Err(Refusal::Malformed);
@@ -183,8 +184,19 @@ fn all_used(listed: &[u32], used: &[u32]) -> bool {
     listed.iter().all(|b| used.contains(b))
 }
 
+/// Why a frame is refused for an error in one of its blocks or their framing (spec 7): a block
+/// version this build does not read is a codec it does not carry, a second encoding of what
+/// could be read is `NonCanonical`, and anything else is `Malformed`.
+fn block_refusal(e: DecodeError) -> Refusal {
+    match e {
+        DecodeError::UnsupportedVersion(_) => Refusal::Unsupported,
+        DecodeError::NonCanonical => Refusal::NonCanonical,
+        _ => Refusal::Malformed,
+    }
+}
+
 fn varint(buf: &[u8], pos: &mut usize) -> Result<u64, Refusal> {
-    get_varint(buf, pos).map_err(|_| Refusal::Malformed)
+    get_varint(buf, pos).map_err(block_refusal)
 }
 
 /// A frame's valid anchors as (boot, mono, UTC), sorted by boot then mono. The sort is
@@ -310,7 +322,7 @@ pub fn open(signed_frame: &[u8], device_public: &[u8; 32]) -> Result<Frame, Refu
         pos = end;
         // The header's claims are checked against the blocks themselves: each block holds
         // exactly its count of records and belongs to a boot the header lists.
-        let block = Block::decode_bounded(&encoded, count).map_err(|_| Refusal::Malformed)?;
+        let block = Block::decode_bounded(&encoded, count).map_err(block_refusal)?;
         if block.record_count() != count || !header.boot_ids.contains(&block.boot_id) {
             return Err(Refusal::Malformed);
         }
