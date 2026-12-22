@@ -164,7 +164,8 @@ A class is **due** when it has unsent records and any of these holds:
   compare with this one's;
 - the next frame would be cut short by a size limit, the boot limit or missing sequences, so
   waiting would add nothing to it;
-- the session has just become active and the class has not sent since.
+- the class has not sent since the session became active, or has not yet sent everything its log
+  held at that moment.
 
 So a live device sends one frame per class a minute, and one that reconnects sends its backlog in
 full frames, then what is newest, without waiting. The session sends due classes in class order.
@@ -390,7 +391,8 @@ savepoints behind it; nothing here assumes them.
 - **The simulated boat** is `Device` over in-memory storage, with test keys and a test trust store,
   sending signed frames.
 - **Test trust objects** are generated from fixed seeds that say they are for tests. SLH-DSA
-  signing is slow, so a signed object is made once per process and cached by its content. Staging
+  signing is slow (over a second), and the test runner gives each test its own process, so a signed
+  object is made once and kept on disk under `target/`, by its content, never committed. Staging
   (slice B) gets its own test keys; no test key is ever used in production.
 - **The hunt** is ported with every profile except those that need the decoder or PostgreSQL.
   Additions:
