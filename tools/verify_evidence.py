@@ -779,13 +779,15 @@ def decode_block(buf, records):
         n = r.u64()
         need(n <= MAX_ATTACHMENTS, "more than 8 attachments")
         b["entries"].append((mono, utc, kind, text, [r.bytes(32) for _ in range(n)]))
-    previous = {}  # each signal's previous column, as written: its value type and scale
+    previous = None  # the previous column, as written: its local id, value type and scale
     for _ in range(r.count()):
-        local_id, value_type, n = r.u32(), r.one_of(VALUE_TYPES, "value type"), r.records()
+        local_id = r.u32()
+        one_encoding(previous is None or local_id >= previous[0], "a column with a lower local id than the previous column's")
+        value_type, n = r.one_of(VALUE_TYPES, "value type"), r.records()
         flag = r.one_of((0, 1), "column scale flag")
         scale = r.scale(value_type) if flag else None
-        one_encoding(previous.get(local_id) != (value_type, scale), "a column written like its signal's previous column")
-        previous[local_id] = (value_type, scale)
+        one_encoding(previous != (local_id, value_type, scale), "a column written like its signal's previous column")
+        previous = (local_id, value_type, scale)
         times = [(b["base"] + t) % U64 for t in r.series(n)]
         values = [from_units(q, scale, value_type) for q in r.series(n)] if flag else r.raw(value_type, n)
         b["columns"].append((local_id, value_type, scale, list(zip(times, values))))

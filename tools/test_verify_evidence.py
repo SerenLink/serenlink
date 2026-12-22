@@ -531,8 +531,7 @@ def reason(message):
 
 class Reasons(unittest.TestCase):
     """Spec 7: what a block or its framing breaks says which refusal the frame gets. The cases of
-    a_frame_refuses_a_block_for_the_reason_the_spec_gives in v2_frame.rs, but for column order,
-    which the verifier does not check yet (#135)."""
+    a_frame_refuses_a_block_for_the_reason_the_spec_gives in v2_frame.rs."""
 
     def refused(self, want, f):
         with self.assertRaises(ve.Refused) as e:
@@ -557,6 +556,7 @@ class Reasons(unittest.TestCase):
             ("a run at a wider width", raw(1, bools, b"\x02\x01"), 2, "NonCanonical"),
             ("a run of zeros at width 1", raw(1, bools, b"\x01\x00"), 2, "NonCanonical"),
             ("a run padded with ones", raw(1, bools, b"\x01\x81"), 2, "NonCanonical"),
+            ("a lower local id", raw(2, b"\x02", i64_7[1:], i64_7), 2, "NonCanonical"),
             ("a column written like its signal's previous one", raw(2, i64_7, i64_7), 2, "NonCanonical"),
             ("scaled units the encoder writes raw", raw(1, bytes([1, 1, 1, 1, 0, 0, 0]), uv(zz(9 * 10**15 + 1)), b"\x00"), 1, "NonCanonical"),
             ("a cut block", one[:-1], 1, "Malformed"),
@@ -771,13 +771,34 @@ class Blocks(unittest.TestCase):
 
     def test_a_column_written_like_its_signals_previous_column(self):
         self.refuses(block(ints(1, [1]), ints(1, [2])), "previous column")
-        self.refuses(block(ints(1, [1]), ints(2, [2]), ints(1, [3])), "previous column")
         self.refuses(block(scaled(1, [1]), scaled(1, [2])), "previous column")
         self.refuses(block(f64s(1, [0.5]), f64s(1, [1.5])), "previous column")
         # Another value type or scale stays apart: scale -2, raw, scale -2 is three columns.
         self.assertEqual(records(block(scaled(1, [1]), f64s(1, [0.5]), scaled(1, [2]))), 3)
         self.assertEqual(records(block(scaled(1, [1]), scaled(1, [2], -3))), 2)
         self.assertEqual(records(block(ints(1, [1]), column(1, ve.BOOL, packed([1]), 1))), 2)
+
+    def test_columns_in_local_id_order(self):
+        order = "not in deterministic encoding: a column with a lower local id"
+        self.assertEqual(records(block(ints(1, [1]), ints(2, [2]), ints(4, [3]))), 3)
+        self.assertEqual(records(block(ints(1, [1]), ints(2, [2]), column(2, ve.BOOL, packed([1]), 1))), 3)
+        self.refuses(block(ints(2, [1]), ints(1, [2])), order)
+        self.refuses(block(ints(1, [1]), ints(3, [2]), ints(2, [3])), order)
+        # Also written like its signal's previous column, but its local id is read first.
+        self.refuses(block(ints(1, [1]), ints(2, [2]), ints(1, [3])), order)
+
+    def test_a_columns_order_is_refused_before_the_rest_of_its_header_is_read(self):
+        order = "not in deterministic encoding: a column with a lower local id"
+        for name, late in (
+            ("an unknown value type", column(1, 0xFF, b"", 1)),
+            ("a bad scale flag", column(1, ve.I64, series([0]), 1, flag=2)),
+            ("an overlong count", uv(1) + bytes([ve.I64]) + b"\x81\x00"),
+            ("nothing after the local id", uv(1)),
+        ):
+            with self.subTest(name):
+                self.refuses(block(ints(2, [1]), late), order)
+        # More samples than the frame gives the block.
+        raises(self, order, ve.decode_block, block(ints(2, [1]), ints(1, [2, 3, 4])), 3)
 
     def test_records_are_held_to_the_frames_count_as_they_are_read(self):
         b = block(ints(1, [0] * 9), defines=[define()], anchors=[anchor()], gaps=[gap()], entries=[entry()])
