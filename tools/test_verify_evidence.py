@@ -522,6 +522,75 @@ class HeaderAgainstBlocks(unittest.TestCase):
         raises(self, "65,536 records", ve.check_blocks, chained(*[(1 << 15, b"x")] * 2, (1, b"x")))
 
 
+def reason(message):
+    """The refusal of spec 7, as the Rust names it, that a refused block's message stands for."""
+    if message.startswith("not in deterministic encoding: "):
+        return "NonCanonical"
+    return "Unsupported" if message.startswith("unsupported ") else "Malformed"
+
+
+class Reasons(unittest.TestCase):
+    """Spec 7: what a block or its framing breaks says which refusal the frame gets. The cases of
+    a_frame_refuses_a_block_for_the_reason_the_spec_gives in v2_frame.rs, but for column order,
+    which the verifier does not check yet (#135)."""
+
+    def refused(self, want, f):
+        with self.assertRaises(ve.Refused) as e:
+            ve.check_blocks(f)
+        self.assertEqual(reason(str(e.exception)), want, str(e.exception))
+
+    def test_blocks(self):
+        def raw(columns, *parts):
+            return bytes([2, 1, 1, 0, 0, 0, 0, 0, columns]) + b"".join(parts)
+        i64_7, bools = bytes([1, 3, 1, 0, 0, 0, 14, 0]), bytes([1, 4, 2, 0, 0, 0])
+        one = raw(1, i64_7)
+        ve.check_blocks(chained((1, one)))
+        ve.check_blocks(chained((2, raw(1, bools, b"\x01\x01"))))
+        ve.check_blocks(chained((2, raw(2, i64_7, b"\x02", i64_7[1:]))))
+        for name, encoded, count, want in (
+            ("version 0", b"\x00" + one[1:], 1, "Unsupported"),
+            ("version 1", b"\x01" + one[1:], 1, "Unsupported"),
+            ("version 3", b"\x03" + one[1:], 1, "Unsupported"),
+            ("an overlong boot id", b"\x02\x81\x00" + one[2:], 1, "NonCanonical"),
+            ("an overlong value", raw(1, i64_7[:6], b"\x8e\x00\x00"), 1, "NonCanonical"),
+            ("an empty run at width 1", raw(1, i64_7[:7], b"\x01"), 1, "NonCanonical"),
+            ("a run at a wider width", raw(1, bools, b"\x02\x01"), 2, "NonCanonical"),
+            ("a run of zeros at width 1", raw(1, bools, b"\x01\x00"), 2, "NonCanonical"),
+            ("a run padded with ones", raw(1, bools, b"\x01\x81"), 2, "NonCanonical"),
+            ("a column written like its signal's previous one", raw(2, i64_7, i64_7), 2, "NonCanonical"),
+            ("scaled units the encoder writes raw", raw(1, bytes([1, 1, 1, 1, 0, 0, 0]), uv(zz(9 * 10**15 + 1)), b"\x00"), 1, "NonCanonical"),
+            ("a cut block", one[:-1], 1, "Malformed"),
+            ("an empty block", b"", 1, "Malformed"),
+            ("a byte after the block", one + b"\x00", 1, "Malformed"),
+            ("a boot id over u32", b"\x02" + uv(1 << 32) + one[2:], 1, "Malformed"),
+            ("a varint over u64", raw(1, i64_7[:6], b"\xff" * 9, b"\x02\x00"), 1, "Malformed"),
+            ("a varint over ten bytes", raw(1, i64_7[:6], b"\x80" * 10, b"\x00\x00"), 1, "Malformed"),
+            ("a width over 64", raw(1, bools, b"\x41", b"\xff" * 17), 2, "Malformed"),
+            ("an empty run at width 65", raw(1, i64_7[:7], b"\x41"), 1, "Malformed"),
+            ("an unknown value type", raw(1, b"\x01\x09", i64_7[2:]), 1, "Malformed"),
+            ("a scale on an integer column", raw(1, bytes([1, 3, 1, 1, 0, 0, 0, 14, 0])), 1, "Malformed"),
+            ("a bool of 2", raw(1, bools, b"\x02\x02"), 2, "Malformed"),
+            ("more records than its count", raw(1, bools, b"\x01\x01"), 1, "Malformed"),
+        ):
+            with self.subTest(name):
+                self.refused(want, chained((count, encoded)))
+
+    def test_framing(self):
+        for name, head, want in (
+            ("an overlong count", b"\x81\x00" + uv(len(ONE)), "NonCanonical"),
+            ("an overlong length", bytes([1, 0x80 | len(ONE), 0]), "NonCanonical"),
+            ("a count of 0", b"\x00" + uv(len(ONE)), "Malformed"),
+            ("a length past the end", b"\x01" + uv(len(ONE) + 1), "Malformed"),
+            ("a count over u32", uv(1 << 32) + uv(len(ONE)), "Malformed"),
+        ):
+            with self.subTest(name):
+                self.refused(want, {**chained((1, ONE)), 10: head + ONE})
+
+    def test_an_unknown_compression_id(self):
+        payload = ve.canonical((VECTORS / "frame.payload.cbor").read_bytes())
+        raises(self, "unsupported compression id 2", ve.parse_frame, ve.deterministic({**payload, 8: 2}))
+
+
 class OrderedSets(unittest.TestCase):
     """Spec 1.5: a list that acts as a set is strictly ascending: numbers by value, text bytewise
     over its UTF-8 and not length first."""
@@ -610,7 +679,7 @@ class Blocks(unittest.TestCase):
         self.refuses(bools(packed([0, 0, 0], width=1)), "wider than its values need")
         self.refuses(bools(bytes([1, 0b1000_0101])), "padded with ones")
         self.refuses(bools(bytes([65]) + bytes(25)), "bit-packed width")
-        self.refuses(bools(b"\x01", n=0), "bit-packed width")  # an empty run is width 0
+        self.refuses(bools(b"\x01", n=0), "empty bit-packed run")
         self.assertEqual(records(bools(b"\x00", n=0)), 0)
         self.refuses(bools(packed([2, 0, 1])), "neither 0 nor 1")
 

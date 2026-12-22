@@ -5,7 +5,8 @@
 pub enum Refusal {
     /// Not the shape the format requires.
     Malformed,
-    /// Decodes, but re-encoding does not reproduce the bytes.
+    /// Decodes, but re-encoding does not reproduce the bytes: CBOR, or a frame's block, not in
+    /// its one encoding.
     NonCanonical,
     /// Over its size cap.
     TooLarge,
@@ -30,7 +31,7 @@ pub enum Refusal {
     Revoked,
     /// An identity certificate that does not name the host.
     WrongHost,
-    /// A compression or codec this build does not carry.
+    /// A compression or codec this build does not carry, a block version included.
     Unsupported,
     /// A frame from a device other than its certificate's.
     WrongDevice,

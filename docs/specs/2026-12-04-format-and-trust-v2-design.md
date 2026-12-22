@@ -304,12 +304,14 @@ base time (monotonic ms). Encoding:
 
 A **series** is the first value as a zigzag varint, then the deltas between neighbours, zigzagged
 and bit packed; an empty one writes nothing. Writing the first value apart keeps a position far
-from zero from widening every delta. Varints must be in their shortest form.
+from zero from widening every delta. Varints must be in their shortest form; one of more than 64
+bits, or longer than ten bytes, is no number and is malformed.
 
 A **bit-packed** run is one width byte, then the values least significant bit first at that
 width, zero-padded to a whole byte. The width must be the smallest that holds the largest value
 (0 when every value is 0, and so for an empty run), so a run has exactly one encoding; a wider
-width is refused.
+width, or padding that is not zero, is refused as non-canonical (section 7), and a width over 64
+as malformed.
 
 A **column** holds samples of one signal (its `local_id`) of one value type, written at one scale
 or raw. A column with the same value type and scale, as written, as its signal's previous column
@@ -599,10 +601,10 @@ its current trust and artifacts:
   receipts and time);
 - a protected header or payload not in deterministic encoding (a NaN other than `f97e00`
   included, section 1.2), or a varint not in its shortest form,
-  or a bit-packed run not at its smallest width, or a trust store not in its one encoding
-  (section 1.5), or a list that acts as a set (hostnames, scope, protocol versions, boot ids) not
-  strictly ascending (section 1.5), or a block column written like its signal's previous column, or with a lower
-  `local_id` than the column before it (section 3.1);
+  or a bit-packed run not at its smallest width or not padded with zeros, or a trust store not in
+  its one encoding (section 1.5), or a list that acts as a set (hostnames, scope, protocol
+  versions, boot ids) not strictly ascending (section 1.5), or a block column written like its
+  signal's previous column, or with a lower `local_id` than the column before it (section 3.1);
 - a trust store chain that does not start at the pinned root.
 
 **Receipts.** Inclusion proof that does not reach the signed root, leaf index not below tree
@@ -619,7 +621,10 @@ consistent with the evidence's: the evidence is refused, with the reason.
 the header, a boot id in the header that no block uses, compressed blocks that are not exactly one
 zstd frame (section 3.3), refused as malformed, unknown codec or compression id: the server
 quarantines the frame as today and does not acknowledge it. The server never guesses at a format
-it does not know.
+it does not know. A block, or its framing, that is not in its one encoding is refused with the
+reason of the list above (not in deterministic encoding); a block version other than 2 is an
+unknown codec, refused as unsupported, like an unknown compression id; any other block that does
+not decode is malformed.
 
 ## 8. Testing
 

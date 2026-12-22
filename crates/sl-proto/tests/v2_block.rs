@@ -180,7 +180,7 @@ fn limits_and_versions_are_enforced() {
     buf[0] = 1;
     assert_eq!(
         Block::decode_bounded(&buf, u32::MAX),
-        Err(DecodeError::BadTag(1))
+        Err(DecodeError::UnsupportedVersion(1))
     );
 }
 
@@ -213,7 +213,7 @@ fn an_overlong_varint_is_refused() {
     buf.splice(1..2, [0x81, 0x00]);
     assert_eq!(
         Block::decode_bounded(&buf, u32::MAX),
-        Err(DecodeError::Overflow)
+        Err(DecodeError::NonCanonical)
     );
 }
 
@@ -305,13 +305,13 @@ fn a_scaled_value_that_would_re_encode_differently_is_refused() {
     let f32_inexact = one_scaled_sample(ValueType::F32, 0, (1 << 24) + 1);
     assert_eq!(
         Block::decode_bounded(&f32_inexact, u32::MAX),
-        Err(DecodeError::Overflow)
+        Err(DecodeError::NonCanonical)
     );
     // Beyond the scaled range the encoder writes raw, so scaled units there are not canonical.
     let too_big = one_scaled_sample(ValueType::F64, 0, 9_000_000_000_000_001);
     assert_eq!(
         Block::decode_bounded(&too_big, u32::MAX),
-        Err(DecodeError::Overflow)
+        Err(DecodeError::NonCanonical)
     );
     let at_limit = one_scaled_sample(ValueType::F64, 0, 9_000_000_000_000_000);
     assert!(Block::decode_bounded(&at_limit, u32::MAX).is_ok());
@@ -394,7 +394,7 @@ fn decode_refuses_adjacent_columns_of_one_signal_type_and_scale() {
     buf[at] = 1;
     assert_eq!(
         Block::decode_bounded(&buf, u32::MAX),
-        Err(DecodeError::BadTag(ValueType::I64 as u8))
+        Err(DecodeError::NonCanonical)
     );
 }
 
@@ -582,7 +582,7 @@ fn decode_refuses_a_column_whose_local_id_is_lower_than_the_previous_columns() {
     ] {
         assert_eq!(
             Block::decode_bounded(&with_columns(&unordered), u32::MAX),
-            Err(DecodeError::Overflow)
+            Err(DecodeError::NonCanonical)
         );
     }
 }
@@ -599,11 +599,14 @@ fn a_column_out_of_order_is_refused_before_the_rest_of_its_header_is_read() {
     ));
     assert_eq!(one[1], ValueType::I64 as u8);
     let buf = with_columns(&[two.clone(), one.clone()]);
-    assert_eq!(Block::decode_bounded(&buf, 3), Err(DecodeError::Overflow));
+    assert_eq!(
+        Block::decode_bounded(&buf, 3),
+        Err(DecodeError::NonCanonical)
+    );
     one[1] = 0xff;
     assert_eq!(
         Block::decode_bounded(&with_columns(&[two, one]), u32::MAX),
-        Err(DecodeError::Overflow)
+        Err(DecodeError::NonCanonical)
     );
 }
 
@@ -1398,7 +1401,7 @@ proptest! {
         prop_assert_eq!(ordered.map(|b| b.columns.len()), Ok(2));
         prop_assert_eq!(
             Block::decode_bounded(&with_columns(&[hi, lo]), u32::MAX),
-            Err(DecodeError::Overflow)
+            Err(DecodeError::NonCanonical)
         );
     }
 

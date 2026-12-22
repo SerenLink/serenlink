@@ -266,12 +266,13 @@ pub(crate) fn boot_id(buf: &[u8]) -> Result<u32, DecodeError> {
     .boot()
 }
 
-/// A LEB128 varint in its shortest form only, so one block or frame has one encoding.
+/// A LEB128 varint in its shortest form only, so one block or frame has one encoding; any other
+/// is `NonCanonical`. One of more than 64 bits, or running past its tenth byte, is `Overflow`.
 pub(crate) fn get_varint(buf: &[u8], pos: &mut usize) -> Result<u64, DecodeError> {
     let start = *pos;
     let v = get_u64(buf, pos)?;
     if *pos - start != varint_len(v) {
-        return Err(DecodeError::Overflow);
+        return Err(DecodeError::NonCanonical);
     }
     Ok(v)
 }
@@ -571,9 +572,9 @@ impl Block {
         for _ in 0..r.count()? {
             let local_id = r.u32()?;
             // The encoder writes columns in order of local id: one lower than the previous
-            // column's is refused where it is read, as a number out of its range.
+            // column's is refused where it is read.
             if prev.is_some_and(|(id, _, _)| local_id < id) {
-                return Err(DecodeError::Overflow);
+                return Err(DecodeError::NonCanonical);
             }
             let value_type = r.value_type()?;
             let n = r.records()?;
@@ -591,7 +592,7 @@ impl Block {
             // The encoder would have written this column as part of its signal's previous one.
             let column = (local_id, value_type, scale);
             if prev.replace(column) == Some(column) {
-                return Err(DecodeError::BadTag(value_type as u8));
+                return Err(DecodeError::NonCanonical);
             }
             let base = block.base_mono_ms;
             let times: Vec<u64> = r
@@ -603,7 +604,7 @@ impl Block {
                 Some(s) => r
                     .series(n)?
                     .into_iter()
-                    .map(|q| from_units_exact(q, s, value_type).ok_or(DecodeError::Overflow))
+                    .map(|q| from_units_exact(q, s, value_type).ok_or(DecodeError::NonCanonical))
                     .collect::<Result<_, _>>()?,
                 None => decode_raw(&mut r, value_type, n)?,
             };
@@ -825,7 +826,7 @@ impl<'a> Reader<'a> {
     fn boot(&mut self) -> Result<u32, DecodeError> {
         let version = self.u8()?;
         if version != BLOCK_VERSION {
-            return Err(DecodeError::BadTag(version));
+            return Err(DecodeError::UnsupportedVersion(version));
         }
         self.u32()
     }

@@ -4,11 +4,17 @@
 pub enum DecodeError {
     /// Input ended before the value did.
     Truncated,
-    /// A number did not fit its type, or is one the one encoding rules out: a varint not in
-    /// its shortest form, a v2 block column's local id lower than the previous column's.
+    /// A number did not fit its type.
     Overflow,
-    /// An enum tag or version byte was not recognised.
+    /// An enum tag was not recognised, or a v1 version byte.
     BadTag(u8),
+    /// The version byte of a v2 block this build does not read.
+    UnsupportedVersion(u8),
+    /// A v2 value that could be read, but is not in its one encoding: a varint not in its
+    /// shortest form, a bit-packed run not at its smallest width or not padded with zeros,
+    /// scaled units that do not encode back to themselves, a block column with a lower local id
+    /// than the column before it, or written like its signal's previous column.
+    NonCanonical,
     /// A declared length or count cannot be satisfied by the input.
     BadLength,
     BadUtf8,
