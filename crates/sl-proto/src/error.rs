@@ -13,8 +13,13 @@ pub enum DecodeError {
     /// A v2 value that could be read, but is not in its one encoding: a varint not in its
     /// shortest form, a bit-packed run not at its smallest width or not padded with zeros,
     /// scaled units that do not encode back to themselves, a block column with a lower local id
-    /// than the column before it, or written like its signal's previous column.
+    /// than the column before it, or written like its signal's previous column, or its samples
+    /// out of time order.
     NonCanonical,
+    /// Parts of a v2 block that each read, but contradict each other: two defines of one local
+    /// id, a column whose value type is not its define's, or a gap within the block's boot that
+    /// ends before it starts.
+    Inconsistent,
     /// A declared length or count cannot be satisfied by the input.
     BadLength,
     BadUtf8,

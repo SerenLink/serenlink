@@ -105,6 +105,10 @@ proptest! {
         }
         let mut buf = Vec::new();
         b.encode(&mut buf).unwrap();
+        // Written in time order, samples of one time in the order pushed (spec 3.1).
+        for c in &mut b.columns {
+            c.samples.sort_by_key(|(t, _)| *t);
+        }
         prop_assert_eq!(Block::decode_bounded(&buf, u32::MAX).unwrap(), b);
     }
 

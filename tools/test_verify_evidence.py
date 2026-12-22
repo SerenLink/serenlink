@@ -334,7 +334,7 @@ def packed(values, width=None):
 def series(values):
     if not values:
         return b""
-    return uv(zz(values[0])) + packed([zz(b - a) for a, b in zip(values, values[1:])])
+    return uv(zz(values[0])) + packed([zz(ve.wrap64(b - a)) for a, b in zip(values, values[1:])])
 
 
 def column(local_id, value_type, body, n, scale=None, flag=None, times=None):
@@ -364,16 +364,16 @@ def section(*records):
     return uv(len(records)) + b"".join(records)
 
 
-def define(value_type=ve.F64, scale=0x80, kind=0, path=b"p"):
-    return uv(1) + uv(2) + uv(len(path)) + path + uv(3) + bytes([value_type]) + uv(1) + b"m" + bytes([kind, scale & 0xFF]) + uv(60_000)
+def define(value_type=ve.F64, scale=0x80, kind=0, path=b"p", local_id=1):
+    return uv(local_id) + uv(2) + uv(len(path)) + path + uv(3) + bytes([value_type]) + uv(1) + b"m" + bytes([kind, scale & 0xFF]) + uv(60_000)
 
 
 def anchor(source=1, flags=1):
     return uv(10) + uv(20) + bytes([source, 3, flags])
 
 
-def gap(reason=1):
-    return bytes([reason, 0]) + uv(2) + uv(10) + uv(20) + uv(0) + uv(0)
+def gap(reason=1, lost_class=0, boot=2, start=10, end=20):
+    return bytes([reason, lost_class]) + uv(boot) + uv(start) + uv(end) + uv(0) + uv(0)
 
 
 def entry(kind=2, text=b"serviced", attachments=1):
@@ -546,6 +546,18 @@ class Reasons(unittest.TestCase):
         ve.check_blocks(chained((1, one)))
         ve.check_blocks(chained((2, raw(1, bools, b"\x01\x01"))))
         ve.check_blocks(chained((2, raw(2, i64_7, b"\x02", i64_7[1:]))))
+        # Signal 1, an I64: local id, stable key, no path, source, type, no unit, kind, no scale,
+        # heartbeat. Then a gap: reason, lost class, from boot, from, to, first lost, lost.
+        i64_define = bytes([1, 0, 0, 0, 3, 0, 0, 0x80, 0])
+
+        def defined(column):
+            return bytes([2, 1, 1, 0, 1]) + i64_define + b"\x00\x00\x00\x01" + column
+
+        def gap_of(*fields):
+            return bytes([2, 1, 1, 0, 0, 0, 1, *fields, 0, 0])
+        ve.check_blocks(chained((2, defined(i64_7))))
+        ve.check_blocks(chained((1, gap_of(1, 2, 1, 5, 6, 0, 0))))
+        ve.check_blocks(chained((1, gap_of(1, 0, 7, 6, 5, 0, 0))))
         for name, encoded, count, want in (
             ("version 0", b"\x00" + one[1:], 1, "Unsupported"),
             ("version 1", b"\x01" + one[1:], 1, "Unsupported"),
@@ -559,6 +571,11 @@ class Reasons(unittest.TestCase):
             ("a lower local id", raw(2, b"\x02", i64_7[1:], i64_7), 2, "NonCanonical"),
             ("a column written like its signal's previous one", raw(2, i64_7, i64_7), 2, "NonCanonical"),
             ("scaled units the encoder writes raw", raw(1, bytes([1, 1, 1, 1, 0, 0, 0]), uv(zz(9 * 10**15 + 1)), b"\x00"), 1, "NonCanonical"),
+            ("samples out of time order", raw(1, bytes([1, 4, 2, 0, 2, 1, 1, 0])), 2, "NonCanonical"),
+            ("two defines of one local id", bytes([2, 1, 1, 0, 2]) + i64_define * 2 + bytes(4), 2, "Malformed"),
+            ("a lost class of 3", gap_of(1, 3, 1, 5, 6, 0, 0), 1, "Malformed"),
+            ("a gap that ends before it starts", gap_of(1, 0, 1, 6, 5, 0, 0), 1, "Malformed"),
+            ("a column of another type than its define", defined(bools + b"\x00"), 3, "Malformed"),
             ("a cut block", one[:-1], 1, "Malformed"),
             ("an empty block", b"", 1, "Malformed"),
             ("a byte after the block", one + b"\x00", 1, "Malformed"),
@@ -701,7 +718,7 @@ class Blocks(unittest.TestCase):
         def times(base, offsets):
             b = block(column(1, ve.BOOL, packed([0] * len(offsets)), len(offsets), times=offsets), base=base)
             return [t for t, _ in ve.decode_block(b, 9)["columns"][0][3]]
-        self.assertEqual(times((1 << 64) - 1, [0, 2]), [(1 << 64) - 1, 1])
+        self.assertEqual(times((1 << 64) - 1, [2, 0]), [1, (1 << 64) - 1])
         self.assertEqual(times(1_000, [-2_000]), [(1 << 64) - 1_000])
 
     def test_blobs_at_most_16_kib(self):
@@ -800,8 +817,69 @@ class Blocks(unittest.TestCase):
         # More samples than the frame gives the block.
         raises(self, order, ve.decode_block, block(ints(2, [1]), ints(1, [2, 3, 4])), 3)
 
+    def test_one_define_for_a_local_id(self):
+        two = "two defines of local id 1"
+        self.assertEqual(records(block(defines=[define(local_id=2), define(local_id=1)])), 2)
+        self.refuses(block(defines=[define(), define()]), two)
+        self.refuses(block(defines=[define(), define(ve.I64)]), two)
+        self.refuses(block(defines=[define(), define(local_id=2), define()]), two)
+        # Before the rest of the define is read: here an overlong stable key.
+        self.refuses(block(defines=[define(), uv(1) + b"\x82\x00"]), two)
+
+    def test_a_gaps_lost_class_is_a_class_id(self):
+        for lost_class in range(256):
+            with self.subTest(lost_class=lost_class):
+                b = block(gaps=[gap(lost_class=lost_class)])
+                if lost_class < 3:
+                    self.assertEqual(records(b), 1)
+                else:
+                    self.refuses(b, f"unknown lost class {lost_class}")
+        # Read, and refused, before the gap's range.
+        self.refuses(block(gaps=[gap(lost_class=3, boot=1, start=6, end=5)]), "unknown lost class")
+
+    def test_a_gap_within_the_blocks_boot_does_not_end_before_it_starts(self):
+        why = "a gap that ends before it starts"
+        for boot, start, end in (1, 5, 5), (1, 5, 6), (0, 6, 5), (2, (1 << 64) - 1, 0):
+            with self.subTest(boot=boot, start=start, end=end):
+                self.assertEqual(records(block(gaps=[gap(boot=boot, start=start, end=end)])), 1)
+        self.refuses(block(gaps=[gap(boot=1, start=6, end=5)]), why)
+        self.refuses(block(gaps=[gap(boot=1, start=(1 << 64) - 1, end=0)]), why)
+        # Once its end is read, before the fields after it: here an overlong one.
+        self.refuses(block(gaps=[bytes([1, 0]) + uv(1) + uv(6) + uv(5) + b"\x80\x00"]), why)
+
+    def test_a_column_has_its_defines_value_type(self):
+        why = "a column whose value type is not its define's"
+        self.assertEqual(records(block(ints(1, [1]), defines=[define(ve.I64)])), 2)
+        self.refuses(block(ints(1, [1]), defines=[define(ve.F64)]), why)
+        # Its own signal's define, wherever in the block's; without one it may be in an earlier block.
+        defines = [define(ve.BOOL, local_id=3), define(ve.I64, local_id=1)]
+        self.assertEqual(records(block(ints(1, [1]), ints(2, [1]), defines=defines)), 4)
+        self.refuses(block(ints(1, [1]), ints(3, [1]), defines=defines), why)
+        # Each of its columns, one with no samples too, and before its record count is read.
+        self.refuses(block(f64s(1, [0.5]), ints(1, []), defines=[define()]), why)
+        self.refuses(block(uv(1) + bytes([ve.I64]) + b"\x81\x00", defines=[define()]), why)
+        # The scale is not compared (#48).
+        self.assertEqual(records(block(f64s(1, [0.5]), scaled(1, [1], -3), defines=[define(scale=-2)])), 3)
+
+    def test_a_columns_samples_in_time_order(self):
+        why = "not in deterministic encoding: a column's samples out of time order"
+
+        def bools(base, times):
+            return block(column(1, ve.BOOL, packed([0] * len(times)), len(times), times=[ve.wrap64(t - base) for t in times]), base=base)
+        last = (1 << 64) - 1
+        # Absolute times are compared, as u64, though their offsets from the base wrap.
+        for base, times in (0, [0, 0, 1, 5, 5]), (1_000, [0, 999, 1_000, last]), (last, [0, last]), (1 << 63, [0, 1 << 63, last]):
+            with self.subTest(base=base):
+                self.assertEqual([t for t, _ in ve.decode_block(bools(base, times), 9)["columns"][0][3]], times)
+                self.refuses(bools(base, times[::-1]), why)
+        # Once the times are read, before the values: here none are there.
+        self.refuses(bools(0, [1, 0])[:-1], why)
+        # Columns of one signal that stay apart are each in order, not one after the other.
+        late, early = column(1, ve.BOOL, packed([1]), 1, times=[9]), column(1, ve.I64, series([1]), 1, times=[4])
+        self.assertEqual(records(block(late, early)), 2)
+
     def test_records_are_held_to_the_frames_count_as_they_are_read(self):
-        b = block(ints(1, [0] * 9), defines=[define()], anchors=[anchor()], gaps=[gap()], entries=[entry()])
+        b = block(ints(1, [0] * 9), defines=[define(ve.I64)], anchors=[anchor()], gaps=[gap()], entries=[entry()])
         self.assertEqual(ve.decode_block(b, 13)["records"], 13)
         self.assertEqual(ve.decode_block(b, 20)["records"], 13)
         for allowance in (0, 3, 12):
