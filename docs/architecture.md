@@ -47,10 +47,10 @@ glue: `sl-core` compiles unchanged for Linux, WASI and the ESP32.
    anchors (GNSS when present) and gap records. It is written and synced to the durable log with a
    CRC and a chain hash. A power cut loses at most 5 s.
 3. **Frame.** Every 60 s each class's sealed blocks (plus backlog, up to 256 KiB) become one frame,
-   compressed and signed by the device key (COSE_Sign1). The chain hashes in the header bind
+   built from the log when it is sent, compressed and signed by the device key (COSE_Sign1). The chain hashes in the header bind
    content, order and continuity under one signature.
-4. **Upload.** The session sends frames within a byte credit the server grants. Current state goes
-   ahead of the backlog.
+4. **Upload.** The session sends frames within a byte credit the server grants. Each class goes
+   oldest first, and position and states (P0) go ahead of sensors (P1).
 5. **Acknowledge.** The server acknowledges a frame only after it has committed it, registered it
    in the transparency log (M5), and returns the log index and registration time.
 6. **Trim.** The device trims only what the server reports as backed up. Until then the log is the
@@ -69,7 +69,7 @@ glue: `sl-core` compiles unchanged for Linux, WASI and the ESP32.
 - A verifier starts from a **pinned root**, the hash of the first trust store, published out of
   band; never from the evidence.
 
-The reasons for each choice are in `docs/adr/` (0001–0015).
+The reasons for each choice are in `docs/adr/`.
 
 ## Evolution
 
