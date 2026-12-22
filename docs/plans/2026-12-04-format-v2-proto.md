@@ -4753,6 +4753,8 @@ git commit -m "sl-proto: RFC 9162 Merkle tree with inclusion and consistency pro
 
 > **Amended 2026-12-22 (#144, G18).** An anchor's consistency path holds up to 65 hashes, as `verify_consistency` allows (Task 11's #55 amendment), not 64: `hashes` takes its bound, `MAX_PROOF_HASHES` for an inclusion path and `MAX_CONSISTENCY_HASHES` here; a 66th is `Malformed`. `MAX_ANCHOR_BYTES` still holds one: both checkpoints and 65 hashes leave room for four time-stamp tokens of 13 KiB. The code below does not include it; the test is `an_anchors_consistency_path_holds_up_to_65_hashes` in `v2_evidence.rs`.
 
+> **Amended 2026-12-22 (#144, G19).** Leaf 0 is the genesis entry's: `open_receipt` refuses an inclusion proof whose leaf index is 0 as `Malformed`, since evidence carries receipts for frames and device certificates only, and spec 3.5 and 7 say so. Before, a certificate at leaf 0 passed. `receipt` still writes such a receipt (#147). The code below does not include it; the test is `a_frame_or_certificate_at_leaf_0_is_refused` in `v2_evidence.rs`.
+
 - [ ] **Step 1: Extend the test helpers**
 
 Replace `crates/sl-proto/tests/common/mod.rs` with:
@@ -5999,6 +6001,8 @@ Check from Python: `tools/verify_evidence.py sl-proto/vectors $(cat sl-proto/vec
 
 > **Amended 2026-12-22 (#144, G18).** The `anchor` rule's consistency path is `[0*65 bstr .size 32]`, as Task 12's amendment of the same date. No committed vector changes.
 
+> **Amended 2026-12-22 (#144, G19).** A comment on the `inclusion-proof` rule says leaf 0 is refused for a frame or device certificate (Task 12's amendment of the same date). The rule and the committed vectors are unchanged.
+
 Create `crates/sl-proto/cddl/check.sh`:
 
 ```bash
@@ -6466,6 +6470,8 @@ It is written from the spec, not from the Rust: COSE Sig_structure (RFC 9052 §4
 > **Amended 2026-12-22 (#144, G16, owner's decision of 2026-12-18).** The verifier enforces Task 12's caps before it reads anything: `MAX_RECEIPT` (an anchor's checkpoints included), `MAX_STATEMENT` and `MAX_ANCHOR`; the docstring's known difference on them is gone. The anchor's checks moved from `main` to `open_anchor`. The tests are in `Caps`.
 
 > **Amended 2026-12-22 (#144, G18).** An anchor's consistency path holds up to `MAX_CONSISTENCY_PATH` (65) hashes, not 64 as the #55 amendment above says. The test is `test_an_anchors_consistency_path_holds_up_to_65_hashes` in `Merkle`, the same proof as Task 12's.
+
+> **Amended 2026-12-22 (#144, G19).** `receipts_for` refuses a frame or device certificate at leaf 0 ("leaf 0 is the genesis entry's"). The test is `LeafZero`.
 
 - [ ] **Step 1: Write the verifier**
 

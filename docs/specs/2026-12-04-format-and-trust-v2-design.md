@@ -421,7 +421,8 @@ receipted, and against SerenLink only once anchored and the anchor's time-stamps
     as Certificate Transparency logs certificates, so a certificate the server issued in secret
     cannot back evidence;
   - kind 0, genesis, index 0: `[0, 32 zero bytes, start time]`, so every inclusion path is
-    non-empty, as RFC 9942's inclusion proof requires.
+    non-empty, as RFC 9942's inclusion proof requires. Index 0 is genesis's only: a verifier
+    refuses, as malformed, a receipt for a frame or device certificate whose leaf index is 0.
 
   The gateway refuses to register a second frame for a sequence range already registered, or a
   second certificate for a device (protocol 2, plan 3).
@@ -589,7 +590,7 @@ its current trust and artifacts:
 - a trust store chain that does not start at the pinned root.
 
 **Receipts.** Inclusion proof that does not reach the signed root, leaf index not below tree
-size, tree size or time not matching the checkpoint's protected header, a log key not in the
+size, a frame or device certificate at leaf index 0 (reserved for genesis, section 3.5), tree size or time not matching the checkpoint's protected header, a log key not in the
 trust store or holding another role, a checkpoint outside its log key's window, only one half of
 a hybrid log key, a receipt pair or an anchor's checkpoints with the SLH-DSA half before the Ed25519 half (section 3.5), a registration after its checkpoint, a device certificate not receipted under
 the same checkpoint before the frame, an identity revoked (listed, or by the identity floor) at or

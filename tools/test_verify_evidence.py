@@ -1181,6 +1181,24 @@ def receipted(proof=None, registered=1):
     return statement(protected(), {ve.RECEIPTS: [receipt, receipt], ve.REGISTERED_MS: registered}, b"\xa0", b"s")
 
 
+class LeafZero(unittest.TestCase):
+    """Spec 3.5: leaf 0 is the genesis entry's, so no frame or certificate is evidence there."""
+
+    def test_an_entry_at_leaf_0(self):
+        log = {"ed": bytes(32), "slh": bytes(32), "from": 0, "until": None}
+
+        def receipts_at(index):
+            h = {**CHECKPOINT, 4: ve.kid(log["ed"], log["slh"]), ve.TREE_SIZE: 2}
+            proof = {ve.VDP: {-1: [cbor2.dumps([2, index, [bytes(32)]])]}}
+            u = {ve.RECEIPTS: [statement(protected({**h, 1: alg}, "receipt"), proof, None, b"s") for alg in (ve.ED25519, ve.SLH_DSA)],
+                 ve.REGISTERED_MS: 7}
+            return statement(protected(), u, b"", b"s")
+        for entry in ([1, bytes(32), 7, bytes(16), bytes(16), 1, 0, 1], [2, bytes(32), 7, bytes(16), 3]):
+            with self.subTest(kind=entry[0]), mock.patch.object(ve, "verify", return_value=True):
+                self.assertEqual(ve.receipts_for(receipts_at(1), lambda *_: entry, [log])[3], 1)
+                raises(self, "leaf 0 is the genesis entry's", ve.receipts_for, receipts_at(0), lambda *_: entry, [log])
+
+
 class OnlyRefused(unittest.TestCase):
     """What cbor2 cannot read or write is refused: none of its errors leaves a parsing function."""
 
