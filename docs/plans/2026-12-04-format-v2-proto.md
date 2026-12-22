@@ -3893,6 +3893,8 @@ git commit -m "sl-proto: block codec v2 with bit packing, decimal scaling, heart
 
 > **Amended 2026-12-22 (#147, G12).** `seal` decodes every block, bounded by its count, and refuses it as `open` does; a block whose count is not its records is `Malformed`. Both use one function, `checked_block`, and `block::boot_id` (#62 above) is gone. `MAX_FRAME_BYTES` is checked on the signed frame, not the payload. The code below does not include it; the tests are `seal_refuses_a_block_whose_count_is_not_its_records` and `a_frame_refuses_a_block_for_the_reason_the_spec_gives`, which now runs every case through `seal`.
 
+> **Amended 2026-12-22 (#153, owner's decision).** A compressed frame's zstd window is at most 8 MiB (spec 3.3). `compress::decompress_one` (the #145 amendment above) reads the window from the frame's header before decompressing and `open` refuses a larger one as `TooLarge`; `decompress`, v1's, has no such limit. The test is `a_zstd_window_is_at_most_8_mib`, over every window a header can state.
+
 - [ ] **Step 1: Write the failing test**
 
 Create `crates/sl-proto/tests/v2_frame.rs`:
