@@ -28,7 +28,8 @@ pub fn compress(compression: Compression, data: &[u8]) -> Result<Vec<u8>, Decode
 }
 
 /// Decompress, refusing to produce more than `max_len` bytes. zstd data may be several frames,
-/// skippable ones included, as v1 has always read it; v2 takes [`decompress_one`].
+/// skippable ones included, and state any window libzstd takes, as v1 has always read it; v2
+/// takes [`decompress_one`].
 pub fn decompress(
     compression: Compression,
     data: &[u8],
@@ -42,8 +43,8 @@ pub fn decompress(
 }
 
 /// As [`decompress`], but zstd data must be exactly one zstd frame (RFC 8878), with nothing
-/// before or after it: no second frame, no skippable frame, no trailing byte. Over `max_len`
-/// is `BadLength`; anything but one whole frame is another error.
+/// before or after it: no second frame, no skippable frame, no trailing byte. Over `max_len`,
+/// or a window over 8 MiB, is `BadLength`; anything but one whole frame is another error.
 pub(crate) fn decompress_one(
     compression: Compression,
     data: &[u8],
@@ -55,6 +56,21 @@ pub(crate) fn decompress_one(
     }
 }
 
+/// Whether a zstd frame's header states a window over 8 MiB (spec 3.3). Read from the bytes:
+/// libzstd's one-call decompression takes any window up to its build's maximum, which differs
+/// between 32 and 64 bits. RFC 8878, 3.1.1.1: after the magic, a descriptor byte, then, unless
+/// its single-segment bit is set, a window byte. That byte is an exponent (5 bits, from 1 KiB)
+/// above a mantissa in eighths (3 bits), so a greater byte is always a larger window, and 8 MiB is
+/// exponent 13, mantissa 0. A single-segment frame's window is its content size, which the
+/// caller holds to its own cap.
+#[cfg(feature = "zstd")]
+fn window_over_8_mib(frame: &[u8]) -> bool {
+    const SINGLE_SEGMENT: u8 = 1 << 5;
+    const WINDOW_8_MIB: u8 = 13 << 3;
+    matches!(frame, [_, _, _, _, descriptor, window, ..]
+        if descriptor & SINGLE_SEGMENT == 0 && *window > WINDOW_8_MIB)
+}
+
 #[cfg(feature = "zstd")]
 fn zstd_decompress_one(data: &[u8], max_len: usize) -> Result<Vec<u8>, DecodeError> {
     use zstd::zstd_safe::{self, zstd_sys};
@@ -64,6 +80,9 @@ fn zstd_decompress_one(data: &[u8], max_len: usize) -> Result<Vec<u8>, DecodeErr
     let magic = data.first_chunk::<4>().ok_or(DecodeError::Truncated)?;
     if *magic != zstd_sys::ZSTD_MAGICNUMBER.to_le_bytes() {
         return Err(DecodeError::BadTag(magic[0]));
+    }
+    if window_over_8_mib(data) {
+        return Err(DecodeError::BadLength);
     }
     // A size the frame states is held to the cap before anything is decompressed.
     if matches!(zstd_safe::get_frame_content_size(data), Ok(Some(n)) if n > max_len as u64) {

@@ -482,7 +482,9 @@ first block and after the last, compression id, the boot ids covered (1 to 16, e
 - **Compression** is applied to the concatenated blocks: zstd on Linux and in the plugin; none on
   the appliance until ruzstd is measured on the board. Compressed blocks are exactly one zstd frame
   (RFC 8878, magic number `0xFD2FB528`): a second frame, an empty one included, a skippable frame,
-  or any byte before or after the frame is refused as malformed. The frame's own content is not
+  or any byte before or after the frame is refused as malformed. Its window (`Window_Size`) is at
+  most 8 MiB (8,388,608 bytes), the size RFC 8878 recommends every decoder support: a larger one
+  is refused as over a size cap, whatever the content size. The frame's own content is not
   held to one encoding, since a compressor's level and version may change it.
 - **Durability does not wait for the frame.** Each block is written and synced to the durable log
   when it seals, every 5 s, with its CRC and chain hash, as now. A power cut loses at most 5 s.

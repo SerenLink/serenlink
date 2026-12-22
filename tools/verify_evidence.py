@@ -44,6 +44,7 @@ MAX_FLOOR_STEPS = 32  # steps of the device floor (spec 1.5)
 MAX_IDENTITY_FLOOR_STEPS = 32  # timed steps of the identity floor (spec 1.5)
 MAX_TRUST_STORE, MAX_IDENTITY_CERT, MAX_DEVICE_CERT = 34 * 1024, 32 * 1024, 1024
 MAX_BLOCKS = 256 * 1024
+MAX_ZSTD_WINDOW = 8 * 1024 * 1024  # spec 3.3
 MAX_FRAME = MAX_BLOCKS + 8 * 1024  # a whole signed frame, as the Rust side caps it (MAX_FRAME_BYTES)
 MAX_RECEIPT, MAX_ANCHOR = 16 * 1024, 64 * 1024  # spec 3.5; a signed checkpoint is held to a receipt's cap
 MAX_STATEMENT = MAX_FRAME + 2 * (MAX_RECEIPT + 8) + 64  # a frame or device certificate with its receipts
@@ -813,11 +814,17 @@ def decode_block(buf, records):
 
 
 def unzstd(data):
-    """Spec 3.3: exactly one zstd frame, of at most MAX_BLOCKS bytes decompressed, with nothing
-    before or after it. The magic number is checked first, since libzstd skips a skippable frame.
+    """Spec 3.3: exactly one zstd frame, of at most MAX_BLOCKS bytes decompressed and a window of
+    at most MAX_ZSTD_WINDOW, with nothing before or after it. The magic number is checked first,
+    since libzstd skips a skippable frame. The window is read from the header here (RFC 8878,
+    3.1.1.1), since python-zstandard has a limit of its own and cannot read every window a header
+    can state; a single-segment frame states none, its window being its content size.
     python-zstandard trusts a content size the frame header states over max_output_size, so that
     size is held to the cap first."""
     need(data[:4] == zstandard.FRAME_HEADER, "bad zstd payload: not a zstd frame")
+    if len(data) > 5 and not data[4] & 0x20:
+        base = 1 << (10 + (data[5] >> 3))
+        need(base + base // 8 * (data[5] & 7) <= MAX_ZSTD_WINDOW, "zstd window over 8 MiB")
     try:
         size = zstandard.get_frame_parameters(data).content_size
         need(size == zstandard.CONTENTSIZE_UNKNOWN or size <= MAX_BLOCKS, "zstd frame over 256 KiB")

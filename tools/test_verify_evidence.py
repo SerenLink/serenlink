@@ -503,6 +503,41 @@ class Chain(unittest.TestCase):
         f[8], f[10] = 1, unsized.compress(f[10])
         ve.check_blocks(f)
 
+    def test_a_zstd_window_is_at_most_8_mib(self):
+        """Spec 3.3, the cases of a_zstd_window_is_at_most_8_mib in v2_frame.rs."""
+        f = chained((1, ONE), (1, ONE))
+        f[8], body = 1, f[10]
+
+        def raw(descriptor, fields):
+            """The magic, the frame header, and the body as one last raw block."""
+            return b"\x28\xb5\x2f\xfd" + bytes([descriptor]) + fields + (len(body) << 3 | 1).to_bytes(3, "little") + body
+
+        def opens(packed):
+            self.assertEqual(len(ve.check_blocks({**f, 10: packed})), 2)
+
+        def over(packed):
+            raises(self, "zstd window over 8 MiB", ve.check_blocks, {**f, 10: packed})
+        for window in range(256):  # past what libzstd supports included
+            base = 1 << (10 + (window >> 3))
+            size = base + base // 8 * (window & 7)
+            with self.subTest(size=size):
+                (opens if size <= 8 * 1024 * 1024 else over)(raw(0, bytes([window])))
+        # The last window accepted is 8 MiB itself; the next one a header can state is 9 MiB.
+        opens(raw(0, b"\x68"))
+        over(raw(0, b"\x69"))
+        # A small content size beside it does not excuse the window.
+        size = len(body).to_bytes(4, "little")
+        opens(raw(0x80, b"\x68" + size))
+        over(raw(0x80, b"\x69" + size))
+        # A single-segment frame states no window byte: its window is its content size, and the
+        # byte in that place is the size's first (0xe9 here, over the limit if read as a window).
+        opens(raw(0xA0, size))
+        self.assertEqual(ve.unzstd(b"\x28\xb5\x2f\xfd\x20\xe9\x49\x07\x00" + bytes(0xE9)), bytes(0xE9))
+        # Over the limit is said first, whatever follows the header; a header cut before its
+        # window is malformed.
+        over(b"\x28\xb5\x2f\xfd\x00\x69")
+        raises(self, "bad zstd payload", ve.check_blocks, {**f, 10: b"\x28\xb5\x2f\xfd\x00"})
+
     def test_count_over_u32(self):
         blocks = bytes([0x80, 0x80, 0x80, 0x80, 0x10, 0x01]) + b"x"  # count 2^32
         raises(self, "block framing", ve.check_blocks, frame(blocks, end=1 << 32))

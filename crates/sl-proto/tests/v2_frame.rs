@@ -553,6 +553,72 @@ fn compressed_blocks_are_exactly_one_zstd_frame() {
     assert_eq!(opened(zstd(&over)), Err(Refusal::TooLarge));
 }
 
+/// Spec 3.3: a zstd window is at most 8 MiB, and a larger one is over a size cap. Every window a
+/// frame header can state (RFC 8878, 3.1.1.1.2), past what libzstd supports included.
+#[cfg(feature = "zstd")]
+#[test]
+fn a_zstd_window_is_at_most_8_mib() {
+    let device = KeySigner::from_seed([5; 32]);
+    let bs = blocks(2, 100);
+    let body = body_of(&bs);
+    let opened = |packed: Vec<u8>| {
+        let signed = hand_sealed_packed(&bs, &[1], Compression::Zstd, packed, &device);
+        open(&signed, &device.public_key()).map(|f| f.blocks)
+    };
+    // The magic, a header of `descriptor` and `fields`, and the body as one last raw block.
+    let raw = |descriptor: u8, fields: &[u8]| {
+        let mut f = vec![0x28, 0xb5, 0x2f, 0xfd, descriptor];
+        f.extend_from_slice(fields);
+        f.extend_from_slice(&((body.len() as u32) << 3 | 1).to_le_bytes()[..3]);
+        f.extend_from_slice(&body);
+        f
+    };
+    for window in 0..=u8::MAX {
+        let base = 1u64 << (10 + (window >> 3));
+        let size = base + base / 8 * u64::from(window & 7);
+        let want = if size <= 8 * 1024 * 1024 {
+            Ok(bs.clone())
+        } else {
+            Err(Refusal::TooLarge)
+        };
+        assert_eq!(opened(raw(0, &[window])), want, "a window of {size}");
+    }
+    // The last window accepted is 8 MiB itself; the next one a header can state is 9 MiB.
+    assert_eq!(opened(raw(0, &[0x68])), Ok(bs.clone()));
+    assert_eq!(opened(raw(0, &[0x69])), Err(Refusal::TooLarge));
+
+    // A small content size beside it does not excuse the window.
+    let size = (body.len() as u32).to_le_bytes();
+    assert_eq!(
+        opened(raw(0x80, &[&[0x68], &size[..]].concat())),
+        Ok(bs.clone())
+    );
+    assert_eq!(
+        opened(raw(0x80, &[&[0x69], &size[..]].concat())),
+        Err(Refusal::TooLarge)
+    );
+    // A single-segment frame states no window byte: its window is its content size, and the byte
+    // in that place is the size's first (0xe9 here, a window over the limit if read as one).
+    assert_eq!(opened(raw(0xa0, &size)), Ok(bs.clone()));
+    let long = vec![0; 0xe9];
+    let single = [
+        &[0x28, 0xb5, 0x2f, 0xfd, 0x20, 0xe9, 0x49, 0x07, 0][..],
+        &long,
+    ]
+    .concat();
+    assert_eq!(opened(single), Err(Refusal::Malformed), "no blocks in it");
+    // Over the limit is said first, whatever follows the header; a header cut before its window
+    // is malformed.
+    assert_eq!(
+        opened(vec![0x28, 0xb5, 0x2f, 0xfd, 0, 0x69]),
+        Err(Refusal::TooLarge)
+    );
+    assert_eq!(
+        opened(vec![0x28, 0xb5, 0x2f, 0xfd, 0]),
+        Err(Refusal::Malformed)
+    );
+}
+
 /// The blocks below, by hand: version 2, boot 1, table 1, base 0, four empty sections, then
 /// `columns` columns.
 fn raw_block(columns: u8, bytes: &[&[u8]]) -> Vec<u8> {

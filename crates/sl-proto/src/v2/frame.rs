@@ -6,7 +6,7 @@
 //! continuity, and the blocks' time anchors carry the timeline.
 //!
 //! Compressed blocks are exactly one zstd frame: a second or a skippable frame, or any trailing
-//! byte, is `Malformed`.
+//! byte, is `Malformed`, and one whose window is over 8 MiB is `TooLarge`.
 //!
 //! v2 hashes are full SHA-256 with a domain prefix: the device owner chooses what is hashed,
 //! so continuity across frames must not rest on a truncated hash.
