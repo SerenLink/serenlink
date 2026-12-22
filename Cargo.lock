@@ -830,6 +830,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "sl-server-core"
+version = "0.1.0"
+dependencies = [
+ "sha2 0.10.9",
+ "sl-proto",
+]
+
+[[package]]
 name = "slh-dsa"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

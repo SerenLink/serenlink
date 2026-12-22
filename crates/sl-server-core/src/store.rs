@@ -1,0 +1,280 @@
+//! What the gateway keeps, and the contract every store keeps to. The core never calls a
+//! store: it emits `Load` and `Commit`, and an executor carries them out against one. This
+//! trait is synchronous, for `SyncGateway` and the contract checks; an
+//! asynchronous executor may use a store's own async methods, which keep the same contract.
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+
+use sl_proto::artifact::{self, ArtifactKind, Manifest, Reason};
+use sl_proto::ids::Class;
+use sl_proto::wire::DeviceState;
+
+use crate::types::{DeviceKey, Epoch, Lsn, StoredBlock};
+
+pub type CommitId = u64;
+
+/// Artifacts by kind: a device's pins (release kinds) and its configuration, or the fleet
+/// defaults (release kinds only).
+pub type ArtifactSet = BTreeMap<ArtifactKind, Manifest>;
+
+/// What a device last reported of one kind.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArtifactReport {
+    pub device: DeviceKey,
+    pub kind: ArtifactKind,
+    pub version: u32,
+    pub outcome: artifact::Outcome,
+    pub reason: Reason,
+    pub at_ms: u64,
+}
+
+/// Why a device was given a fresh epoch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EpochReason {
+    /// It had none.
+    First,
+    /// It presented another epoch than the current one.
+    Stale,
+    /// A cursor in its Hello was below the server's mark.
+    BelowMark,
+    /// Its last epoch was retired after a hash conflict.
+    Conflict,
+    /// It answered a Welcome with `Resync`.
+    Resync,
+}
+
+impl EpochReason {
+    /// The name a store keeps it under.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EpochReason::First => "first",
+            EpochReason::Stale => "stale",
+            EpochReason::BelowMark => "below_mark",
+            EpochReason::Conflict => "conflict",
+            EpochReason::Resync => "resync",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BatchStatus {
+    /// Checked against its hash and decoded to the records it claims.
+    Stored,
+    /// Kept as it arrived, unread; a decoder may try it again.
+    Quarantined,
+}
+
+impl BatchStatus {
+    /// The name a store keeps it under when the batch commits.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BatchStatus::Stored => "stored",
+            BatchStatus::Quarantined => "quarantined",
+        }
+    }
+}
+
+/// One batch as a store keeps it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BatchRow {
+    pub class: Class,
+    pub first_seq: u64,
+    pub end_seq: u64,
+    pub cursor_seq: u64,
+    pub format_version: u32,
+    pub compression: u32,
+    pub hash: [u8; 16],
+    pub chain: [u8; 16],
+    /// The boot the block was recorded in, when it could be read.
+    pub boot_id: Option<u32>,
+    pub status: BatchStatus,
+    /// The bytes as they arrived. `None` only for a quarantined batch past its class's quota.
+    pub block: Option<Vec<u8>>,
+    pub received_at_ms: u64,
+}
+
+/// A batch as the archive holds it, numbered in the order batches committed. A decoder
+/// reads it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Archived {
+    pub batch_no: u64,
+    pub device: DeviceKey,
+    pub epoch: Epoch,
+    pub row: BatchRow,
+}
+
+/// What a commit changes, with what it was checked against.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CommitKind {
+    /// Store a batch and move the class's marks to its end. Applies only while `epoch` is
+    /// current and the class's `committed_next` is `from_next`.
+    Batch {
+        epoch: Epoch,
+        from_next: u64,
+        row: BatchRow,
+    },
+    /// Make `epoch` current, with every mark at zero. Applies only while `replaces` is the
+    /// current epoch (`None`: there is none, or it was retired), and `epoch` is not one the device
+    /// has ever held.
+    NewEpoch {
+        replaces: Option<Epoch>,
+        epoch: Epoch,
+        reason: EpochReason,
+        issued_at_ms: u64,
+    },
+    /// Leave the device without a current epoch after a conflict; its marks stay until the
+    /// next. Applies only while `epoch` is current.
+    RetireEpoch { epoch: Epoch },
+    /// Change the device's state from `from` to `state`. Applies only while the device's state
+    /// is `from`, so a change made meanwhile (a revocation in the registry) is never overwritten,
+    /// and, like every request, it falls with its device's group.
+    SetState {
+        from: DeviceState,
+        state: DeviceState,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommitRequest {
+    pub id: CommitId,
+    pub device: DeviceKey,
+    pub kind: CommitKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// Applied, in the commit at `lsn`: at or after the commit record, never earlier. Too late
+    /// only delays a backup; too early loses data.
+    Committed { lsn: Lsn },
+    /// Not applied: what it was checked against no longer holds, or another request of the
+    /// same device in the group did not hold.
+    Stale,
+    /// Not applied: the transaction or the device's savepoint failed.
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CommitResult {
+    pub id: CommitId,
+    pub outcome: Outcome,
+}
+
+/// One class's marks under the device's newest epoch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ClassRecord {
+    pub committed_next: u64,
+    pub backed_up_next: u64,
+    /// First sequence and hash of the last committed batch.
+    pub last: Option<(u64, [u8; 16])>,
+    /// Chain value of the last committed batch.
+    pub chain: Option<[u8; 16]>,
+    /// Commit position of the batch that moved `committed_next` here: at or after that batch's
+    /// commit record, never earlier. Too late only delays a backup; too early loses data,
+    /// because `on_archived` would announce the batch backed up before its commit is archived.
+    pub commit_lsn: Lsn,
+}
+
+/// What `Load` reads: the device row, its newest epoch and that epoch's cursors.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceRecord {
+    pub public_key: [u8; 32],
+    pub state: DeviceState,
+    pub epoch: Option<Epoch>,
+    /// The newest epoch was retired after a conflict and nothing has replaced it yet.
+    pub retired: bool,
+    pub classes: [ClassRecord; 3],
+    /// Bytes of quarantined batches kept, per class, over every epoch.
+    pub quarantined_bytes: [u64; 3],
+    /// Issue times of the epochs issued at or after the load's `epochs_since_ms`.
+    pub epochs_issued_ms: Vec<u64>,
+    /// Its pins (release kinds) and its configuration. A kind not here follows the fleet's
+    /// default, or, for configuration, has none.
+    pub artifacts: ArtifactSet,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoreError(pub String);
+
+pub trait Store {
+    /// Add a device, or replace one, with no epoch and no history.
+    fn register(
+        &mut self,
+        device: DeviceKey,
+        public_key: [u8; 32],
+        state: DeviceState,
+    ) -> Result<(), StoreError>;
+    fn set_state(&mut self, device: &DeviceKey, state: DeviceState) -> Result<(), StoreError>;
+    /// `None` for a device that was never registered.
+    fn load_device(
+        &mut self,
+        device: &DeviceKey,
+        epochs_since_ms: u64,
+    ) -> Result<Option<DeviceRecord>, StoreError>;
+    /// Apply a group in one transaction, a savepoint per device. One result per request, in
+    /// request order. `Err` means nothing was applied.
+    fn commit(&mut self, group: &[CommitRequest]) -> Result<Vec<CommitResult>, StoreError>;
+    /// Write the backup marks the witness has established for `epoch`.
+    fn record_backup(
+        &mut self,
+        device: &DeviceKey,
+        epoch: &Epoch,
+        backed_up_next: [u64; 3],
+    ) -> Result<(), StoreError>;
+    /// Up to `len` bytes of the published body `sha256` from `offset`: fewer only at its end.
+    /// `Err` for a body not published, an offset at or past its end, or `len` 0 (the core
+    /// never asks for these).
+    fn read_chunk(
+        &mut self,
+        sha256: &[u8; 32],
+        offset: u64,
+        len: u32,
+    ) -> Result<Vec<u8>, StoreError>;
+    /// Keep a device's report as the latest of its kind, replacing the one before. `Err` for a
+    /// device never registered.
+    fn record_report(&mut self, report: &ArtifactReport) -> Result<(), StoreError>;
+    /// The fleet default of each release kind that has one.
+    fn fleet(&mut self) -> Result<ArtifactSet, StoreError>;
+}
+
+/// What tests and the hunt read back, and the backup and restore they drive. Not used in
+/// production.
+pub trait TestStore: Store {
+    /// A backup that holds everything committed so far.
+    fn snapshot(&mut self);
+    /// Return to the last snapshot. Registry changes since it are kept.
+    fn restore(&mut self);
+    /// The position of the newest commit.
+    fn current_lsn(&self) -> Lsn;
+    /// Each stored block of a class once, decoded, in the order it first committed.
+    fn stored(&self, device: &DeviceKey, class: Class) -> Cow<'_, [StoredBlock]>;
+    /// Quarantined batches whose bytes were kept.
+    fn quarantined(&self, device: &DeviceKey, class: Class) -> usize;
+    /// The class's mark under the device's newest epoch, retired or not.
+    fn committed_next(&self, device: &DeviceKey, class: Class) -> u64;
+    /// The device's current epoch: `None` before its first, while its newest is retired, and
+    /// for a device never registered.
+    fn epoch(&self, device: &DeviceKey) -> Option<Epoch>;
+    /// Batch rows of a class, one per batch per epoch.
+    fn batch_rows(&self, device: &DeviceKey, class: Class) -> usize;
+    /// Every committed batch numbered above `after`, in commit order: what a decoder reads.
+    /// Numbers only grow within a store's life, a restore included (on PostgreSQL the sequence
+    /// keeps going after a test snapshot and restore too), so a cursor never needs to rewind.
+    fn archive_since(&self, after: u64) -> Vec<Archived>;
+    /// Keep `body` under `manifest`. Refuses: sha256 or size not the body's; version 0; a
+    /// (kind, version) already published (release kinds), or a (device, version) already
+    /// published (Configuration); a configuration for a device never registered. One body may
+    /// be published more than once, so a rollback can re-publish old content.
+    fn publish(&mut self, manifest: &Manifest, body: &[u8]) -> Result<(), StoreError>;
+    /// The fleet default of a release kind: the published (kind, version), or none.
+    fn set_fleet(&mut self, kind: ArtifactKind, version: Option<u32>) -> Result<(), StoreError>;
+    /// A device's pin (release kinds) or configuration (Configuration): a published version, or
+    /// none. `Err` for a device never registered.
+    fn set_device_artifact(
+        &mut self,
+        device: &DeviceKey,
+        kind: ArtifactKind,
+        version: Option<u32>,
+    ) -> Result<(), StoreError>;
+    /// The latest report per kind for the device, by kind.
+    fn reports(&self, device: &DeviceKey) -> Vec<ArtifactReport>;
+}
