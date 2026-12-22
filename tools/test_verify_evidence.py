@@ -635,7 +635,7 @@ class OrderedSets(unittest.TestCase):
 
 
 class Blocks(unittest.TestCase):
-    """Spec 3.1, as crates/sl-proto/src/v2/block.rs decodes it: one encoding, or refused."""
+    """Spec 3.1: a block in its one encoding, or refused."""
 
     def refuses(self, b, why):
         raises(self, why, ve.decode_block, b, ve.MAX_FRAME_RECORDS)
