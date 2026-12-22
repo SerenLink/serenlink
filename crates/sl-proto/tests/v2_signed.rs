@@ -8,8 +8,8 @@ use sl_proto::v2::alg::{self, Alg};
 use sl_proto::v2::cbor::MAX_DEPTH;
 use sl_proto::v2::coset::cbor::value::Value;
 use sl_proto::v2::coset::{
-    CoseSign, CoseSign1, CoseSign1Builder, CoseSignBuilder, CoseSignatureBuilder, Header,
-    HeaderBuilder, Label, RegisteredLabelWithPrivate, TaggedCborSerializable,
+    AsCborValue, CoseSign, CoseSign1, CoseSign1Builder, CoseSignBuilder, CoseSignatureBuilder,
+    Header, HeaderBuilder, Label, RegisteredLabelWithPrivate, TaggedCborSerializable,
 };
 use sl_proto::v2::identity::IdentityCert;
 use sl_proto::v2::manifest::Manifest;
@@ -654,6 +654,95 @@ fn a_counter_signature_in_a_signer_header_is_refused() {
     let [_, opened, unverified] = open_all(&one, &s.to_tagged_vec().unwrap());
     assert_eq!(opened, Some(Refusal::Malformed));
     assert_eq!(unverified, Some(Refusal::Malformed));
+}
+
+/// `bytes` with its body's protected header replaced by `header`, given as raw CBOR.
+fn with_header<T>(bytes: &[u8], header: &Value) -> Vec<u8>
+where
+    T: TaggedCborSerializable + AsCborValue,
+{
+    let mut encoded = Vec::new();
+    sl_proto::v2::coset::cbor::ser::into_writer(header, &mut encoded).unwrap();
+    let Value::Array(mut items) = T::from_tagged_slice(bytes)
+        .unwrap()
+        .to_cbor_value()
+        .unwrap()
+    else {
+        panic!("not a COSE structure")
+    };
+    items[0] = Value::Bytes(encoded);
+    let object = Value::Tag(T::TAG, Box::new(Value::Array(items)));
+    let mut out = Vec::new();
+    sl_proto::v2::coset::cbor::ser::into_writer(&object, &mut out).unwrap();
+    out
+}
+
+#[test]
+fn another_format_is_refused_before_anything_else_in_the_header() {
+    // Spec 1.2: what a later format may put in its header is not what it is refused for:
+    // critical labels, a content type or an algorithm this build does not know, or labels and
+    // values coset does not take.
+    let (one, multi) = sealed();
+    let int = |i: i64| Value::Integer(i.into());
+    let text = |t: &str| Value::Text(t.into());
+    let crit = |labels: &[Value]| (int(2), Value::Array(labels.to_vec()));
+    let kind = |k: Kind| (int(3), text(k.content_type()));
+    let format = |v: Value| (int(FORMAT_LABEL), v);
+    let headers = |k: Kind, f: Value| {
+        [
+            vec![crit(&[int(FORMAT_LABEL)]), kind(k), format(f.clone())],
+            vec![
+                crit(&[int(FORMAT_LABEL), int(-65_600)]),
+                kind(k),
+                format(f.clone()),
+                (int(-65_600), int(1)),
+            ],
+            vec![
+                crit(&[int(500), int(FORMAT_LABEL)]),
+                kind(k),
+                format(f.clone()),
+            ],
+            vec![crit(&[]), kind(k), format(f.clone())],
+            vec![
+                crit(&[int(FORMAT_LABEL)]),
+                (int(3), text("application/x.serenlink.new+cbor")),
+                format(f.clone()),
+            ],
+            vec![(int(1), int(-999)), (int(3), int(-1)), format(f)],
+        ]
+    };
+    let refusals = |f: Value, refusal: Refusal| {
+        let ones = headers(Kind::Frame, f.clone());
+        for (i, (a, b)) in ones
+            .into_iter()
+            .zip(headers(Kind::TrustStore, f))
+            .enumerate()
+        {
+            let opened = open_all(
+                &with_header::<CoseSign1>(&one, &Value::Map(a)),
+                &with_header::<CoseSign>(&multi, &Value::Map(b)),
+            );
+            assert_eq!(opened, [Some(refusal); 3], "header {i}");
+        }
+    };
+    for f in [0, 1, 3, -2] {
+        refusals(int(f), Refusal::UnsupportedFormat);
+    }
+    // `format` not an integer is not another format.
+    refusals(text("3"), Refusal::Malformed);
+    refusals(Value::Float(3.0), Refusal::Malformed);
+
+    // Its encoding comes first: a header out of deterministic order is refused for that.
+    let disordered = Value::Map(vec![
+        kind(Kind::Frame),
+        crit(&[int(FORMAT_LABEL)]),
+        format(int(3)),
+    ]);
+    let opened = open_all(
+        &with_header::<CoseSign1>(&one, &disordered),
+        &with_header::<CoseSign>(&multi, &disordered),
+    );
+    assert_eq!(opened, [Some(Refusal::NonCanonical); 3]);
 }
 
 /// `bytes` with every signature removed: a COSE_Sign no one signed (spec 1.1: one or more

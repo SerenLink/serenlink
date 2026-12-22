@@ -197,7 +197,7 @@ class Cbor(unittest.TestCase):
         raises(self, "unsigned integer", ve.uint, True, "x")
         raises(self, "unsigned integer", ve.uint, 2.0, "x")
         raises(self, "key", ve.payload_map, cbor2.dumps({True: 1}), "x", (1,))
-        raises(self, "format is not 2", ve.header, protected({ve.FORMAT: 2.0}), "frame")
+        raises(self, "format is not an integer", ve.header, protected({ve.FORMAT: 2.0}), "frame")
         # Bytewise order puts `true` (0xf5) last; cbor2's canonical mode would put it first.
         e = cbor2.dumps
         h = b"\xa4" + e(2) + e([ve.FORMAT]) + e(3) + e(ve.CONTENT["frame"]) + e(ve.FORMAT) + e(2) + e(True) + e(-19)
@@ -221,6 +221,33 @@ class BodyHeader(unittest.TestCase):
     def test_well_formed(self):
         ve.header(protected(), "frame")
         checkpoint_header()
+
+    def test_another_format_is_refused_before_anything_else_in_the_header(self):
+        # As v2_signed.rs: what a later format may put in its header is not what it is refused for.
+        def sign1(h):
+            return statement(h, {}, b"", b"")
+
+        def openers(h):
+            yield ve.header, h, "frame"
+            yield ve.open_sign1, sign1(h), "frame", bytes(32)
+            yield ve.open_sign, cbor2.dumps(cbor2.CBORTag(98, [h, {}, b"", []])), "frame", [], ve.ROLE_TRUST, 1
+            yield ve.receipts_for, statement(h, {ve.RECEIPTS: []}, b"", b""), None, []
+
+        edits = ({}, {2: [ve.FORMAT, -65600], -65600: 1}, {2: [500, ve.FORMAT]}, {2: []}, {2: 0},
+                 {3: "application/x.serenlink.new+cbor"}, {1: -999, 3: -1})
+        for edit in edits:
+            for version, why in ((0, "unsupported format 0"), (3, "unsupported format 3"), (-2, "unsupported format -2"),
+                                 ("3", "format is not an integer"), (3.0, "format is not an integer"),
+                                 (1 << 64, "format is not an integer")):  # a bignum, as Rust reads it
+                for opener, *args in openers(protected({**edit, ve.FORMAT: version})):
+                    with self.subTest(edit=edit, version=version, opener=opener):
+                        raises(self, why, opener, *args)
+        raises(self, "unsupported format 3", checkpoint_header, {2: [*CHECKPOINT[2], -65600], -65600: 1, ve.FORMAT: 3})
+        # Its encoding comes first: a header out of deterministic order is refused for that.
+        e = cbor2.dumps
+        h = b"\xa3" + e(3) + e(ve.CONTENT["frame"]) + e(2) + e([ve.FORMAT]) + e(ve.FORMAT) + e(3)
+        for opener, *args in openers(h):
+            raises(self, "deterministic order", opener, *args)
 
     def test_crit_repeated(self):
         raises(self, "repeated or not in deterministic order", ve.header, protected({2: [ve.FORMAT, ve.FORMAT]}), "frame")

@@ -971,6 +971,8 @@ git commit -m "sl-proto: hybrid release keys, Ed25519 + SLH-DSA-SHA2-128s"
 
 > **Amended 2026-12-17 (#111, owner's decision).** The encoder refuses what every reader refuses (#90): `seal_multi` returns `Result<Vec<u8>, Refusal>` and refuses an empty signer list as `Malformed` before signing anything, without panicking, instead of writing a COSE_Sign with no signatures. The `sign` of `TrustStore`, `Manifest` and `IdentityCert` (Tasks 5–7) return its result, and their callers in the repository's tests unwrap it; the listings in Tasks 4–7, 10, 12 and 13 do not. The committed vectors' bytes are unchanged. The code below does not include it; `signed.rs` in the repository is the reference, and the test is `sealing_with_no_signers_is_refused` in `v2_signed.rs`.
 
+> **Amended 2026-12-22 (#144, G1).** `format` is checked before the content type, `crit` and every other label of the body's header, as spec 1.2 says; before, `check_body` reached it after the content type and `crit`, so a format-3 object with a new critical label was `UnknownCritical`. The check moved from `check_body` to `from_tagged`, on the header as read by `cbor::read`, because coset itself refuses labels it does not know (an unassigned `crit` label or `alg`, an empty `crit`), as `Malformed`. An integer other than 2 is `UnsupportedFormat`; a missing `format`, or one that is not an integer, is `Malformed`. Only the object's encoding comes first: a header or object not in its one encoding is `NonCanonical`. The code below does not include it; `signed.rs` in the repository is the reference, and the tests are `another_format_is_refused_before_anything_else_in_the_header` in `v2_signed.rs` and the format-3 checkpoint in `a_checkpoint_header_holds_only_its_labels_with_crit_in_order` in `v2_evidence.rs`.
+
 - [ ] **Step 1: Write the failing test**
 
 Create `crates/sl-proto/tests/v2_signed.rs`:
@@ -6448,6 +6450,8 @@ It is written from the spec, not from the Rust: COSE Sig_structure (RFC 9052 §4
 > - in `Successor`: `test_identity_floor_falls_or_moves_later`, `test_each_old_identity_steps_range_is_revoked_no_later` and `test_the_identity_floor_check_is_pointwise` (2,000 seeded random cases);
 > - `Identity`;
 > - `IdentityFloor`, which runs the committed evidence through `main` under its store with identity floor steps added. A step from after the certificate's registration keeps the evidence, even one from the frame's registration.
+
+> **Amended 2026-12-22 (#144, G1).** The verifier follows Task 4's #144 amendment. `body_header` checks `format` ("unsupported format N", or "format is not an integer") before the content type, `crit` and the other labels; `untag` runs it on every COSE object and `header` on the header it is given. The test is `test_another_format_is_refused_before_anything_else_in_the_header` in `BodyHeader`, the same headers as Task 4's.
 
 - [ ] **Step 1: Write the verifier**
 

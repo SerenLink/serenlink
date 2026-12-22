@@ -539,6 +539,16 @@ fn a_checkpoint_header_holds_only_its_labels_with_crit_in_order() {
             Some(refusal)
         );
     }
+    // Another format is refused for its format, before the critical labels it may add.
+    let later: Edit = &|h| {
+        h.crit.push(private(-65_600));
+        h.rest[1].1 = Value::Integer(3.into());
+    };
+    let signed = edited_checkpoint(&w.log, &cp, Alg::Ed25519, later);
+    assert_eq!(
+        Checkpoint::open(&signed, &w.store),
+        Err(Refusal::UnsupportedFormat)
+    );
     // The untouched header lists exactly format, the tree size and the time, in that order.
     let honest = CoseSign1::from_tagged_slice(&cp.sign(&w.log, Alg::Ed25519)).unwrap();
     assert_eq!(

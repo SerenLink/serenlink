@@ -179,10 +179,22 @@ def canonical(data):
     return item
 
 
+def body_header(protected):
+    """A body's protected header, its `format` checked before its other labels (spec 1.2):
+    another format is refused for that, whatever else it puts in the header."""
+    h = labels(canonical(protected), "protected header")
+    version = h.get(FORMAT)
+    need(type(version) is int and -U64 <= version < U64, "format is not an integer")
+    need(version == 2, f"unsupported format {version}")
+    return h
+
+
 def untag(data, tag):
     item = canonical(data)
     need(isinstance(item, cbor2.CBORTag) and item.tag == tag, f"not COSE tag {tag}")
-    return array(item.value, f"COSE tag {tag}", 4, 4)
+    parts = array(item.value, f"COSE tag {tag}", 4, 4)
+    body_header(parts[0])
+    return parts
 
 
 SIGN1 = ("device-cert", "frame", "receipt")  # a COSE_Sign1 body carries its signer's alg and kid
@@ -192,14 +204,13 @@ def header(protected, kind, extra_crit=(), extra=()):
     """Spec 1.2: a body header holds the content type, `crit`, `format`, `extra_crit` (the
     kind's further critical labels), `extra` (its further other labels) and, on a COSE_Sign1,
     alg and kid: nothing else. `crit` lists each label once, in deterministic order."""
-    h = labels(canonical(protected), "protected header")
+    h = body_header(protected)
     need(same(h.get(3), CONTENT[kind]), f"content type is not {kind}")
     crit = array(h.get(2), "crit", 1, U32)
     need(all(type(c) is int for c in crit), "critical labels are not integers")
     encoded = [cbor2.dumps(c) for c in crit]
     need(all(a < b for a, b in zip(encoded, encoded[1:])), "critical labels repeated or not in deterministic order")
     need(set(crit) == {FORMAT, *extra_crit}, "unexpected critical labels")
-    need(same(h.get(FORMAT), 2), "format is not 2")  # before the labels: another format may list others
     listed = {2, 3, FORMAT, *extra_crit, *extra, *((1, 4) if kind in SIGN1 else ())}
     need(all(type(k) is int and k in listed for k in h), f"{kind} header holds a label its kind does not list")
     return h
