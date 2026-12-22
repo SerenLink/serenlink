@@ -6548,6 +6548,8 @@ It is written from the spec, not from the Rust: COSE Sig_structure (RFC 9052 §4
 >
 > The tests are `Summary` (the rule and the lag, worked out by hand, and the block vector), `Report`, and in `Vectors` `test_vectors_verify`, `test_without_an_anchor` and `test_a_refusal_cannot_forge_a_line`.
 
+> **Amended 2026-12-22 (#153, owner's decision).** `unzstd` refuses a zstd window over 8 MiB ("zstd window over 8 MiB"), read from the frame's header: python-zstandard's own limit is 128 MiB, and it cannot read the largest windows a header can state. The test is `test_a_zstd_window_is_at_most_8_mib`, the same cases as Task 10's.
+
 - [ ] **Step 1: Write the verifier**
 
 Create `tools/verify_evidence.py`:
