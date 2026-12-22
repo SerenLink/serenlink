@@ -278,8 +278,10 @@ owner, never the certificate. Ownership history lives on the server (server spec
 Session messages stay protobuf (`sl-proto/src/wire.rs`); field tags remain the contract
 (`DIST/B10_Kleppmann-Ch5-Encoding-And-Evolution.pdf p.195`). Changes:
 
-- `Hello` gains `hardware_id` (string, section 5.1) and `capabilities` (flags: frame compression
-  ids, codec versions, signed frames). It keeps `protocol_versions`.
+- `Hello` gains `hardware_id` (string, section 5.1) and `capabilities` (frame compression ids and
+  codec versions). It keeps `protocol_versions`. Signed frames are not a capability: protocol 2 has
+  no other kind. The messages are laid out in
+  `docs/specs/2026-12-22-device-engine-and-protocol-2-design.md` section 5.
 - `Welcome` states the chosen protocol version. Protocol 2 is this design.
 - Frames replace per-block batches in the upload and ack messages (section 3.3).
 - **Unknown values are skipped.** An unknown enum value or field in a session message is logged
@@ -541,7 +543,8 @@ receipted, and against SerenLink only once anchored and the anchor's time-stamps
   The gateway refuses to register a second frame for a sequence range already registered, or a
   second certificate for a device (protocol 2, plan 3).
 - **Registration** happens at commit, before the acknowledgement; the acknowledgement carries the
-  leaf index and `registered_ms` (protocol 2).
+  leaf index and `registered_ms` (protocol 2, from the milestone that starts the log, M5; until
+  then the two fields are absent).
 - **Checkpoints.** The log signs its root (a COSE_Sign1 whose protected header carries `vds` 395 =
   1, the tree size and the checkpoint time; `crit` lists `format`, the tree size and the time,
   not `vds`, which RFC 9942 defines): every 10 s while it grows, with the Ed25519 half of the log key; every hour, with
@@ -747,8 +750,10 @@ consistent with the evidence's: the evidence is refused, with the reason.
 **Frames.** Bad device signature, broken chain, a block whose record count or boot does not match
 the header, a boot id in the header that no block uses, compressed blocks that are not exactly one
 zstd frame (section 3.3), refused as malformed, unknown codec or compression id: the server
-quarantines the frame as today and does not acknowledge it. The server never guesses at a format
-it does not know. A block, or its framing, that is not in its one encoding is refused with the
+keeps the frame in quarantine exactly as received, raises an alert, and then acknowledges it, so
+that one bad frame never blocks the ones behind it (ADR 0021). A frame it cannot keep, past the
+quarantine quota, is not acknowledged; nor is one damaged on the way, which the upload message's
+own check shows. The server never guesses at a format it does not know. A block, or its framing, that is not in its one encoding is refused with the
 reason of the list above (not in deterministic encoding); a block version other than 2 is an
 unknown codec, refused as unsupported, like an unknown compression id; any other block that does
 not decode is malformed.
