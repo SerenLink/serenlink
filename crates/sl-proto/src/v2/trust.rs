@@ -149,6 +149,7 @@ pub struct TrustStore {
 const KEY_FIELDS: &[u64] = &[1, 2, 3, 4, 5];
 
 impl TrustStore {
+    /// The payload as the fields stand, unchecked: `sign` checks it.
     pub fn to_payload(&self) -> Vec<u8> {
         let keys = self
             .release_keys
@@ -379,9 +380,15 @@ impl TrustStore {
         })
     }
 
-    /// No signer at all is `Malformed` (see [`signed::seal_multi`]).
+    /// It refuses what a reader would: whatever [`TrustStore::from_payload`] refuses, with its
+    /// refusal, and as `TooLarge` a store over [`MAX_TRUST_STORE_BYTES`] once signed. No signer
+    /// at all is `Malformed` (see [`signed::seal_multi`]). It does not check that the
+    /// signers meet a trust threshold, this store's own or its predecessor's: readers do.
     pub fn sign(&self, signers: &[&ReleaseSecret]) -> Result<Vec<u8>, Refusal> {
-        signed::seal_multi(Kind::TrustStore, self.to_payload(), signers)
+        let payload = self.to_payload();
+        Self::from_payload(&payload)?;
+        let signed = signed::seal_multi(Kind::TrustStore, payload, signers)?;
+        signed::capped(signed, MAX_TRUST_STORE_BYTES)
     }
 
     fn self_signed(signed_store: &[u8], store: &TrustStore) -> Result<(), Refusal> {

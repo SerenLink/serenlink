@@ -21,6 +21,7 @@ pub struct DeviceCert {
 }
 
 impl DeviceCert {
+    /// The payload as the fields stand, unchecked: `sign` checks it.
     pub fn to_payload(&self) -> Vec<u8> {
         cbor::encode(&map(vec![
             (1, bytes(&self.public_key)),
@@ -44,8 +45,13 @@ impl DeviceCert {
         })
     }
 
-    pub fn sign(&self, identity: &dyn Signer) -> Vec<u8> {
-        signed::seal_one(Kind::DeviceCert, self.to_payload(), identity)
+    /// It refuses what a reader would: whatever [`DeviceCert::from_payload`] refuses, with its
+    /// refusal, and as `TooLarge` a certificate over [`MAX_DEVICE_CERT_BYTES`] once signed.
+    pub fn sign(&self, identity: &dyn Signer) -> Result<Vec<u8>, Refusal> {
+        let payload = self.to_payload();
+        Self::from_payload(&payload)?;
+        let signed = signed::seal_one(Kind::DeviceCert, payload, identity);
+        signed::capped(signed, MAX_DEVICE_CERT_BYTES)
     }
 
     pub fn open(signed_cert: &[u8], identity_public: &[u8; 32]) -> Result<DeviceCert, Refusal> {

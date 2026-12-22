@@ -300,18 +300,6 @@ fn varint_len(v: u64) -> usize {
     (64 - (v | 1).leading_zeros() as usize).div_ceil(7)
 }
 
-/// The boot a block belongs to, read from its first two fields (version, boot id) exactly as
-/// `Block::decode_bounded` reads them, without decoding the rest: a frame's sealer checks a
-/// block's boot against its header with this, so it cannot drift from the decoder.
-pub(crate) fn boot_id(buf: &[u8]) -> Result<u32, DecodeError> {
-    Reader {
-        buf,
-        pos: 0,
-        records_left: 0,
-    }
-    .boot()
-}
-
 /// A LEB128 varint in its shortest form only, so one block or frame has one encoding; any other
 /// is `NonCanonical`. One of more than 64 bits, or running past its tenth byte, is `Overflow`.
 pub(crate) fn get_varint(buf: &[u8], pos: &mut usize) -> Result<u64, DecodeError> {

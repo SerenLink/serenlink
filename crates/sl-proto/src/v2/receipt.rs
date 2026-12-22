@@ -288,7 +288,9 @@ fn check(
     Ok((cp, kid, alg))
 }
 
-/// A receipt that entry `leaf_index` is in the tree `signed_checkpoint` signs.
+/// A receipt that entry `leaf_index` is in the tree `signed_checkpoint` signs. Leaf 0 is
+/// refused, as every reader refuses it: it is the genesis entry's (spec 3.5).
+/// So is, as `TooLarge`, a receipt over [`MAX_RECEIPT_BYTES`].
 pub fn receipt(
     signed_checkpoint: &[u8],
     leaf_index: u64,
@@ -296,7 +298,7 @@ pub fn receipt(
 ) -> Result<Vec<u8>, Refusal> {
     let mut s = parse(signed_checkpoint)?;
     let size = rest_u64(&s.protected.header, TREE_SIZE_LABEL)?;
-    if leaf_index >= size || path.is_empty() || path.len() > MAX_PROOF_HASHES {
+    if leaf_index == 0 || leaf_index >= size || path.is_empty() || path.len() > MAX_PROOF_HASHES {
         return Err(Refusal::Malformed);
     }
     let proof = cbor::encode(&Value::Array(vec![
@@ -314,7 +316,8 @@ pub fn receipt(
             )]),
         )
         .build();
-    s.to_tagged_vec().map_err(|_| Refusal::Malformed)
+    let receipt = s.to_tagged_vec().map_err(|_| Refusal::Malformed)?;
+    signed::capped(receipt, MAX_RECEIPT_BYTES)
 }
 
 /// A proof's hashes, at most `most` of them.
@@ -417,7 +420,18 @@ fn open_receipts(
     Ok((*cp, *index))
 }
 
+/// The caps on an encoded receipt or checkpoint, as `parse` applies them.
+fn within_cap(items: &[Vec<u8>]) -> Result<(), Refusal> {
+    if items.iter().any(|i| i.len() > MAX_RECEIPT_BYTES) {
+        return Err(Refusal::TooLarge);
+    }
+    Ok(())
+}
+
 /// A signed object as evidence: its receipts and registration time in the unprotected header.
+/// It refuses, as `verify_evidence` does, one receipt alone (`ThresholdNotMet`), none or more
+/// than two (`Malformed`), and a receipt or a statement over its cap (`TooLarge`). It does not
+/// open the receipts: that takes the log's entry and the trust store.
 pub fn attach(
     signed_object: &[u8],
     registered_ms: u64,
@@ -427,6 +441,10 @@ pub fn attach(
     if !s.unprotected.is_empty() || receipts.is_empty() || receipts.len() > MAX_RECEIPTS {
         return Err(Refusal::Malformed);
     }
+    if receipts.len() < MAX_RECEIPTS {
+        return Err(Refusal::ThresholdNotMet);
+    }
+    within_cap(receipts)?;
     s.unprotected = HeaderBuilder::new()
         .value(
             RECEIPTS_LABEL,
@@ -434,7 +452,8 @@ pub fn attach(
         )
         .value(REGISTERED_MS_LABEL, uint(registered_ms))
         .build();
-    s.to_tagged_vec().map_err(|_| Refusal::Malformed)
+    let statement = s.to_tagged_vec().map_err(|_| Refusal::Malformed)?;
+    signed::capped(statement, MAX_STATEMENT_BYTES)
 }
 
 /// Split a transparent statement into the object as signed, its receipts and its time.
@@ -464,13 +483,24 @@ fn detach(statement: &[u8]) -> Result<(Vec<u8>, Vec<Value>, u64), Refusal> {
 }
 
 /// The anchor: the daily checkpoint signed by both halves of one log key, a consistency proof
-/// from an evidence checkpoint to it, and RFC 3161 time-stamp tokens over its `imprint`.
+/// from an evidence checkpoint to it, and RFC 3161 time-stamp tokens over its `imprint`. It
+/// refuses, as `verify_evidence` does, other than two checkpoints, more than
+/// [`MAX_CONSISTENCY_HASHES`] hashes and other than two to four tokens (`Malformed`), and a
+/// checkpoint or an anchor over its cap (`TooLarge`). It does not open the checkpoints: that
+/// takes the trust store.
 pub fn anchor(
     signed_checkpoints: &[Vec<u8>],
     consistency: &[Hash],
     tsa_tokens: &[Vec<u8>],
-) -> Vec<u8> {
-    cbor::encode(&cbor::map(vec![
+) -> Result<Vec<u8>, Refusal> {
+    if signed_checkpoints.len() != 2
+        || consistency.len() > MAX_CONSISTENCY_HASHES
+        || !(MIN_TSA_TOKENS..=MAX_TSA_TOKENS).contains(&tsa_tokens.len())
+    {
+        return Err(Refusal::Malformed);
+    }
+    within_cap(signed_checkpoints)?;
+    let encoded = cbor::encode(&cbor::map(vec![
         (
             1,
             Value::Array(
@@ -488,7 +518,8 @@ pub fn anchor(
             3,
             Value::Array(tsa_tokens.iter().map(|t| Value::Bytes(t.clone())).collect()),
         ),
-    ]))
+    ]));
+    signed::capped(encoded, MAX_ANCHOR_BYTES)
 }
 
 /// A verified anchor. The time-stamp tokens are CMS signatures this `no_std` library does

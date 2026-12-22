@@ -61,7 +61,8 @@ pub fn world() -> World {
         hardware_id: "signalk-wasm".into(),
         serial: 3,
     }
-    .sign(&identity);
+    .sign(&identity)
+    .unwrap();
     World {
         release,
         log,

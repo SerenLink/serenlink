@@ -6,7 +6,7 @@ use proptest::prelude::*;
 use sha2::{Digest, Sha256};
 use sl_proto::v2::cbor::{self, bytes, map, uint};
 use sl_proto::v2::refusal::Refusal;
-use sl_proto::v2::release::{ReleaseSecret, Roles};
+use sl_proto::v2::release::{ReleaseKey, ReleaseSecret, Roles};
 use sl_proto::v2::trust::{
     DeviceRevocation, FloorStep, IdentityRevocation, MAX_FLOOR_STEPS, MAX_IDENTITY_FLOOR_STEPS,
     MAX_REVOKED_DEVICES, MAX_REVOKED_IDENTITIES, MAX_TLS_ROOT_BYTES, MAX_TRUST_STORE_BYTES,
@@ -1267,4 +1267,257 @@ fn a_successor_identity_floor_revokes_each_old_steps_range_no_later() {
             Ok(next.clone())
         );
     }
+}
+
+#[test]
+fn sign_refuses_every_store_from_payload_refuses() {
+    use Refusal::{Malformed, NonCanonical, TooLarge};
+    let a = secret(1);
+    // A key of made-up halves: nothing here reaches a signature.
+    let key = |n: u8, roles: Roles| ReleaseKey {
+        ed25519: [n; 32],
+        slh_dsa: [n + 100; 32],
+        roles,
+        valid_from_ms: 0,
+        valid_until_ms: None,
+    };
+    let devices = |listed: &[(u64, u64)]| -> Vec<DeviceRevocation> {
+        listed
+            .iter()
+            .map(|&(serial, from_ms)| DeviceRevocation { serial, from_ms })
+            .collect()
+    };
+    // `n` pairs rising in both, from (10, 10).
+    let rising = |n: usize| (10..10 + n as u64).map(|i| (i, i)).collect::<Vec<_>>();
+    type Edit<'a> = &'a dyn Fn(&mut TrustStore);
+    let cases: &[(&str, Edit, Refusal)] = &[
+        ("no key", &|s| s.release_keys.clear(), Malformed),
+        (
+            "7 keys",
+            &|s| s.release_keys.extend((1..=6).map(|n| key(n, Roles::ALL))),
+            TooLarge,
+        ),
+        (
+            "a key of no role",
+            &|s| s.release_keys.push(key(1, Roles(0))),
+            Malformed,
+        ),
+        (
+            "an unknown role",
+            &|s| s.release_keys.push(key(1, Roles(1 << 6))),
+            Malformed,
+        ),
+        (
+            "the log role with another",
+            &|s| {
+                let both = Roles(Roles::LOG.0 | Roles::TRUST.0);
+                s.release_keys.push(key(1, both));
+            },
+            Malformed,
+        ),
+        (
+            "a start on a release key",
+            &|s| s.release_keys[0].valid_from_ms = 1,
+            Malformed,
+        ),
+        (
+            "an end on a release key",
+            &|s| s.release_keys[0].valid_until_ms = Some(1),
+            Malformed,
+        ),
+        (
+            "a window ending before it starts",
+            &|s| {
+                let log = key(1, Roles::LOG).with_window(2, Some(1));
+                s.release_keys.push(log);
+            },
+            Malformed,
+        ),
+        (
+            "a shared Ed25519 half",
+            &|s| {
+                let ed25519 = s.release_keys[0].ed25519;
+                s.release_keys.push(ReleaseKey {
+                    ed25519,
+                    ..key(1, Roles::ALL)
+                });
+            },
+            Malformed,
+        ),
+        (
+            "a shared SLH-DSA half",
+            &|s| {
+                let slh_dsa = s.release_keys[0].slh_dsa;
+                s.release_keys.push(ReleaseKey {
+                    slh_dsa,
+                    ..key(1, Roles::ALL)
+                });
+            },
+            Malformed,
+        ),
+        ("trust threshold 0", &|s| s.thresholds.trust = 0, Malformed),
+        (
+            "trust above holders",
+            &|s| s.thresholds.trust = 2,
+            Malformed,
+        ),
+        (
+            "firmware threshold 0",
+            &|s| s.thresholds.firmware = 0,
+            Malformed,
+        ),
+        (
+            "firmware above holders",
+            &|s| s.thresholds.firmware = 2,
+            Malformed,
+        ),
+        (
+            "tables threshold 0",
+            &|s| s.thresholds.tables = 0,
+            Malformed,
+        ),
+        (
+            "tables above holders",
+            &|s| s.thresholds.tables = 2,
+            Malformed,
+        ),
+        (
+            "config threshold 0",
+            &|s| s.thresholds.config = 0,
+            Malformed,
+        ),
+        (
+            "config above holders",
+            &|s| s.thresholds.config = 2,
+            Malformed,
+        ),
+        (
+            "identity threshold 0",
+            &|s| s.thresholds.identity = 0,
+            Malformed,
+        ),
+        (
+            "identity above holders",
+            &|s| s.thresholds.identity = 2,
+            Malformed,
+        ),
+        (
+            "too many identities",
+            &|s| s.revoked_identity_serials = identities(&rising(MAX_REVOKED_IDENTITIES + 1)),
+            TooLarge,
+        ),
+        (
+            "identities out of order",
+            &|s| s.revoked_identity_serials = identities(&[(8, 1), (7, 2)]),
+            NonCanonical,
+        ),
+        (
+            "an identity twice",
+            &|s| s.revoked_identity_serials = identities(&[(7, 1), (7, 2)]),
+            NonCanonical,
+        ),
+        (
+            "an identity below the minimum",
+            &|s| s.min_identity_serial = 8,
+            NonCanonical,
+        ),
+        (
+            "an identity its floor covers",
+            &|s| s.identity_floor = floor(&[(8, 5_000)]),
+            NonCanonical,
+        ),
+        (
+            "too many identity floor steps",
+            &|s| s.identity_floor = floor(&rising(MAX_IDENTITY_FLOOR_STEPS + 1)),
+            TooLarge,
+        ),
+        (
+            "an identity floor step at the minimum",
+            &|s| s.identity_floor = floor(&[(1, 9_000)]),
+            NonCanonical,
+        ),
+        (
+            "an identity floor from 0",
+            &|s| s.identity_floor = floor(&[(3, 0)]),
+            NonCanonical,
+        ),
+        (
+            "identity floor serials not rising",
+            &|s| s.identity_floor = floor(&[(3, 1), (3, 2)]),
+            NonCanonical,
+        ),
+        (
+            "identity floor times not rising",
+            &|s| s.identity_floor = floor(&[(3, 1), (4, 1)]),
+            NonCanonical,
+        ),
+        (
+            "an empty TLS root",
+            &|s| s.appliance_tls_root = Some(vec![]),
+            Malformed,
+        ),
+        (
+            "a TLS root over its cap",
+            &|s| s.appliance_tls_root = Some(vec![0x30; MAX_TLS_ROOT_BYTES + 1]),
+            TooLarge,
+        ),
+        (
+            "too many devices",
+            &|s| s.revoked_devices = devices(&rising(MAX_REVOKED_DEVICES + 1)),
+            TooLarge,
+        ),
+        (
+            "devices out of order",
+            &|s| s.revoked_devices = devices(&[(8, 1), (7, 2)]),
+            NonCanonical,
+        ),
+        (
+            "a device twice",
+            &|s| s.revoked_devices = devices(&[(7, 1), (7, 2)]),
+            NonCanonical,
+        ),
+        (
+            "a device its floor covers",
+            &|s| s.device_floor = floor(&[(8, 5_000)]),
+            NonCanonical,
+        ),
+        (
+            "too many device floor steps",
+            &|s| s.device_floor = floor(&rising(MAX_FLOOR_STEPS + 1)),
+            TooLarge,
+        ),
+        (
+            "a device floor step at 0",
+            &|s| s.device_floor = floor(&[(0, 1)]),
+            NonCanonical,
+        ),
+        (
+            "device floor serials not rising",
+            &|s| s.device_floor = floor(&[(3, 1), (3, 2)]),
+            NonCanonical,
+        ),
+        (
+            "device floor times not rising",
+            &|s| s.device_floor = floor(&[(3, 1), (4, 1)]),
+            NonCanonical,
+        ),
+    ];
+    for (name, edit, want) in cases {
+        let mut s = store(1, &[&a]);
+        edit(&mut s);
+        assert_eq!(s.sign(&[&a]), Err(*want), "sign: {name}");
+        assert_eq!(
+            TrustStore::from_payload(&s.to_payload()),
+            Err(*want),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_store_signed_past_34_kib_is_refused_when_signing() {
+    // Each hybrid signature is about 8 KB: a fifth goes past what `open_baseline` reads.
+    let keys = [1, 2, 3, 4, 5].map(secret);
+    let signers: Vec<&ReleaseSecret> = keys.iter().collect();
+    assert_eq!(store(1, &signers).sign(&signers), Err(Refusal::TooLarge));
 }

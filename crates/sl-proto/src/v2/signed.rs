@@ -292,6 +292,14 @@ fn signer(h: &Header) -> Result<([u8; 16], Alg), Refusal> {
     Ok((kid, a))
 }
 
+/// `encoded`, if its reader would take that many bytes: an encoder refuses past `cap` too.
+pub(crate) fn capped(encoded: Vec<u8>, cap: usize) -> Result<Vec<u8>, Refusal> {
+    if encoded.len() > cap {
+        return Err(Refusal::TooLarge);
+    }
+    Ok(encoded)
+}
+
 /// Sign `payload` with both halves of every signer, in `kid` order; a signer given twice
 /// signs once. No signer at all is `Malformed`, as every reader would refuse the object.
 pub fn seal_multi(

@@ -197,6 +197,7 @@ fn a_third_party_checks_frame_device_identity_and_store() {
             serial,
         }
         .sign(&identity)
+        .unwrap()
     };
     let frame = seal(&header(Compression::None), &blocks(2, 100), &device).unwrap();
 
@@ -276,7 +277,7 @@ fn header_claims_are_checked_against_the_blocks() {
     // A block whose stated count is not its record count.
     let mut bs = blocks(1, 100);
     bs[0].count += 1;
-    let signed = seal(&header(Compression::None), &bs, &device).unwrap();
+    let signed = hand_sealed(&bs, &device);
     assert_eq!(
         open(&signed, &device.public_key()).err(),
         Some(Refusal::Malformed)
@@ -742,16 +743,14 @@ fn a_frame_refuses_a_block_for_the_reason_the_spec_gives() {
         ),
     ] {
         assert_eq!(opened(&encoded, count, None), Err(want), "{name}");
-        // `seal` reads as far as the boot id, and refuses there as `open` does.
-        if name.contains("version") || name.contains("boot id") || name == "an empty block" {
-            let b = SealedBlock {
-                first_seq: 100,
-                count,
-                encoded,
-            };
-            let sealed = seal(&header(Compression::None), &[b], &device);
-            assert_eq!(sealed, Err(want), "seal: {name}");
-        }
+        // `seal` decodes each block, and refuses it as `open` does.
+        let b = SealedBlock {
+            first_seq: 100,
+            count,
+            encoded,
+        };
+        let sealed = seal(&header(Compression::None), &[b], &device);
+        assert_eq!(sealed, Err(want), "seal: {name}");
     }
     // The framing's own varints: a block's count and its length.
     let len = one.len() as u8;
@@ -770,6 +769,28 @@ fn a_frame_refuses_a_block_for_the_reason_the_spec_gives() {
         Err(Malformed),
         "a count over u32"
     );
+}
+
+#[test]
+fn seal_refuses_a_block_whose_count_is_not_its_records() {
+    let device = KeySigner::from_seed([5; 32]);
+    // Three records claimed as four, and as two; first in the frame, and after a good block.
+    for count in [2, 4] {
+        for at in [0, 1] {
+            let mut bs = blocks(2, 100);
+            bs[at].count = count;
+            bs[1].first_seq = 100 + u64::from(bs[0].count);
+            assert_eq!(
+                seal(&header(Compression::None), &bs, &device),
+                Err(Refusal::Malformed),
+                "block {at}, count {count}"
+            );
+            assert_eq!(
+                open(&hand_sealed(&bs, &device), &device.public_key()).err(),
+                Some(Refusal::Malformed)
+            );
+        }
+    }
 }
 
 /// One block of `n` equal samples: a packed run, a few bytes for any `n`.
