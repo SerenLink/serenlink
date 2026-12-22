@@ -321,6 +321,18 @@ fn zstd_round_trips_and_shrinks_steady_signals() {
     );
 }
 
+/// The 8 MiB window limit is format v2's (spec 3.3): v1 data opens as it always has.
+#[cfg(feature = "zstd")]
+#[test]
+fn v1_decompression_has_no_window_limit() {
+    // No content size, a 9 MiB window, one raw block of three bytes.
+    let nine_mib = [0x28, 0xb5, 0x2f, 0xfd, 0, 0x69, 0x19, 0, 0, 1, 1, 7];
+    assert_eq!(
+        decompress(Compression::Zstd, &nine_mib, 3).unwrap(),
+        [1, 1, 7]
+    );
+}
+
 #[cfg(not(feature = "zstd"))]
 #[test]
 fn zstd_is_reported_unsupported_without_the_feature() {
