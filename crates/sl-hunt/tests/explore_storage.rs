@@ -285,7 +285,8 @@ fn power_cut_at_every_offset_across_eviction() {
 }
 
 /// Every capacity from the smallest a store may have, twice the reserve, to a few records past
-/// it, with no rot: eviction in every class order, declarations evicting declarations, a flush, an upload and reboots.
+/// it, with no rot: eviction in every class order, declarations evicting declarations, a flush,
+/// an upload and reboots.
 #[test]
 fn every_capacity_around_the_declaration_reserve() {
     for zstd in [false, true] {
