@@ -8,12 +8,13 @@ use sl_proto::auth::{Signer, auth_message};
 use sl_proto::compress::Compression;
 use sl_proto::ids::Class;
 use sl_proto::record::AnchorSource;
-use sl_proto::v2::block::{Leap, TimeAnchor};
+use sl_proto::v2::block::{BLOCK_VERSION, Leap, TimeAnchor};
 use sl_proto::v2::frame::ChainHash;
 use sl_proto::v2::identity::{Challenged, verify_identity};
 use sl_proto::v2::trust::TrustStore;
 use sl_proto::wire::{
-    Auth, Body, Cursor, DeviceState, Envelope, Frame, Hello, PROTOCOL_VERSION, Resync, frame_charge,
+    Auth, Body, Capabilities, Cursor, DeviceState, Envelope, Frame, Hello, PROTOCOL_VERSION,
+    Resync, frame_charge,
 };
 
 use crate::framer::{self, Limits, Signing, plan};
@@ -26,6 +27,17 @@ pub enum Phase {
     AwaitChallenge,
     AwaitWelcome,
     Active,
+    /// The server speaks no protocol version it could hold a full session in with this build.
+    /// The control lane works, so the device can be updated; nothing is uploaded.
+    UpdateOnly,
+}
+
+impl Phase {
+    /// Whether the session is up, so that the control lane works and a message from a newer
+    /// server is skipped.
+    pub fn is_open(self) -> bool {
+        matches!(self, Phase::Active | Phase::UpdateOnly)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,6 +132,23 @@ pub struct Session<G: Signer> {
     server_time: Option<u64>,
     /// A failed read met by a poll that had frames to return: the next poll returns it.
     fault: Option<StorageError>,
+    /// The protocol versions the server said it speaks, in this session's Welcome or
+    /// UpdateRequired.
+    server_versions: Vec<u32>,
+    /// How many messages open sessions have skipped.
+    skipped: u64,
+}
+
+/// What this build can read, for the Hello.
+fn capabilities() -> Capabilities {
+    let mut compressions = vec![Compression::None as u32];
+    if cfg!(feature = "zstd") {
+        compressions.push(Compression::Zstd as u32);
+    }
+    Capabilities {
+        compressions,
+        block_versions: vec![u32::from(BLOCK_VERSION)],
+    }
 }
 
 /// The uncertainty of a server anchor whose round trip took `rtt_ms`, on a log2 scale:
@@ -153,6 +182,8 @@ impl<G: Signer> Session<G> {
             hello_at_ms: 0,
             server_time: None,
             fault: None,
+            server_versions: Vec::new(),
+            skipped: 0,
         }
     }
 
@@ -181,6 +212,24 @@ impl<G: Signer> Session<G> {
         self.state
     }
 
+    /// The protocol versions the server of this session speaks; empty until the session is open.
+    pub fn server_versions(&self) -> &[u32] {
+        &self.server_versions
+    }
+
+    /// How many messages this device has skipped in open sessions, because it does not know
+    /// them or they do not belong there. A newer server's are expected; a count that goes up
+    /// with a server of the same version is a fault to look for.
+    pub fn skipped(&self) -> u64 {
+        self.skipped
+    }
+
+    /// Skip a message in an open session.
+    fn skip(&mut self) -> Result<Vec<Envelope>, SessionError> {
+        self.skipped = self.skipped.saturating_add(1);
+        Ok(Vec::new())
+    }
+
     /// The transport is up. `binding` is the RFC 9266 tls-exporter value of its TLS session,
     /// and `now_ms` the monotonic time the Hello is sent. Returns the Hello to send.
     pub fn on_connected<S: Storage>(
@@ -194,6 +243,7 @@ impl<G: Signer> Session<G> {
         self.server_time = None;
         self.phase = Phase::AwaitChallenge;
         self.credit = [0; 3];
+        self.server_versions.clear();
         let mut cursors = Vec::with_capacity(3);
         for class in Class::ALL {
             cursors.push(Cursor {
@@ -211,7 +261,8 @@ impl<G: Signer> Session<G> {
             config_version: self.cfg.config_version,
             table_version: self.cfg.table_version,
             trust_version: stated_version(&self.trust),
-            ..Default::default()
+            hardware_id: self.cfg.hardware_id.clone(),
+            capabilities: Some(capabilities()),
         })))
     }
 
@@ -219,6 +270,7 @@ impl<G: Signer> Session<G> {
         self.phase = Phase::Disconnected;
         self.credit = [0; 3];
         self.server_time = None;
+        self.server_versions.clear();
     }
 
     /// The server's time from the Welcome of this authenticated session, as an anchor, once.
@@ -242,10 +294,10 @@ impl<G: Signer> Session<G> {
         log: &mut DurableLog<S>,
     ) -> Result<Vec<Envelope>, SessionError> {
         let Some(body) = msg.body else {
-            // A message kind added after this build. Once the session is up it is ignored,
+            // A message kind added after this build. Once the session is open it is skipped,
             // so a newer server can speak to older devices.
-            return if self.phase == Phase::Active {
-                Ok(Vec::new())
+            return if self.phase.is_open() {
+                self.skip()
             } else {
                 Err(SessionError::Unexpected)
             };
@@ -339,10 +391,19 @@ impl<G: Signer> Session<G> {
                 self.catch_up_to = Class::ALL.map(|class| log.next_seq(class));
                 // Everything unsent is a backlog now, so nothing is left for it to do.
                 self.send_all = false;
-                self.state = welcome.state();
+                // A state added after this build: the one that uploads nothing.
+                self.state = DeviceState::try_from(welcome.state).unwrap_or(DeviceState::Hold);
                 // Zero is a server with no clock to offer.
                 self.server_time = (welcome.server_time_ms != 0).then_some(welcome.server_time_ms);
+                self.server_versions = welcome.protocol_versions;
                 self.phase = Phase::Active;
+                Ok(Vec::new())
+            }
+            // The server has proved who it is, so its word that this build is too old, or too
+            // new, is believed. An Offer follows, which the control lane takes.
+            (Phase::AwaitWelcome, Body::UpdateRequired(update)) => {
+                self.server_versions = update.protocol_versions;
+                self.phase = Phase::UpdateOnly;
                 Ok(Vec::new())
             }
             // Sent by the server alongside a Welcome that was answered with a Resync: its
@@ -352,7 +413,7 @@ impl<G: Signer> Session<G> {
                 Ok(Vec::new())
             }
             // In an active session a message about a class this build does not know is
-            // ignored, for the same reason as an unknown message kind.
+            // skipped, for the same reason as an unknown message kind.
             (Phase::Active, Body::Ack(ack)) => {
                 // Checked before anything else, the class included: the bounds below hold a
                 // lying server to what it was sent, but a backup mark raised by one flipped
@@ -361,7 +422,7 @@ impl<G: Signer> Session<G> {
                     return Err(SessionError::BadCheck);
                 }
                 let Some(class) = Class::from_u32(ack.class) else {
-                    return Ok(Vec::new());
+                    return self.skip();
                 };
                 if ack.backed_up_next > ack.committed_next
                     || ack.committed_next > self.sent_next[class.index()]
@@ -377,7 +438,7 @@ impl<G: Signer> Session<G> {
                     return Err(SessionError::BadCheck);
                 }
                 let Some(class) = Class::from_u32(rewind.class) else {
-                    return Ok(Vec::new());
+                    return self.skip();
                 };
                 // A Rewind only ever asks for something again. One that points above the
                 // cursor would step over records that were never sent: the next frame would
@@ -391,18 +452,21 @@ impl<G: Signer> Session<G> {
                 Ok(Vec::new())
             }
             (Phase::Active, Body::Credit(credit)) => {
-                if let Some(class) = Class::from_u32(credit.class) {
-                    let i = class.index();
-                    self.credit[i] = self.credit[i]
-                        .saturating_add(i64::try_from(credit.bytes).unwrap_or(i64::MAX));
-                }
+                let Some(class) = Class::from_u32(credit.class) else {
+                    return self.skip();
+                };
+                let i = class.index();
+                self.credit[i] =
+                    self.credit[i].saturating_add(i64::try_from(credit.bytes).unwrap_or(i64::MAX));
                 Ok(Vec::new())
             }
             // The control lane's: the shell routes these to `Control`.
-            (Phase::Active, Body::Offer(_) | Body::Chunk(_)) => Ok(Vec::new()),
-            // One only a device sends, and one this session does not act on yet: ignored like a
+            (Phase::Active | Phase::UpdateOnly, Body::Offer(_) | Body::Chunk(_)) => Ok(Vec::new()),
+            // One only a device sends, and one that comes instead of a Welcome: skipped like a
             // kind it does not know.
-            (Phase::Active, Body::Frame(_) | Body::UpdateRequired(_)) => Ok(Vec::new()),
+            (Phase::Active, Body::Frame(_) | Body::UpdateRequired(_)) => self.skip(),
+            // Nothing else belongs in an update-only session, and nothing in it is acted on.
+            (Phase::UpdateOnly, _) => self.skip(),
             _ => Err(SessionError::Unexpected),
         }
     }

@@ -12,13 +12,14 @@ use sl_proto::artifact::{ArtifactKind, MAX_CHUNK, Outcome};
 use sl_proto::auth::{auth_message, verify};
 use sl_proto::ids::Class;
 use sl_proto::v2::block::Block;
+use sl_proto::v2::device_cert::DeviceCert;
 use sl_proto::v2::frame::{ChainHash, block_hash, open};
 use sl_proto::v2::identity::ServerIdentity;
 use sl_proto::v2::manifest::{MAX_MANIFEST_BYTES, Manifest};
 use sl_proto::v2::signed::{Kind, payload_unverified};
 use sl_proto::wire::{
     Ack, Body, Challenge, Chunk, Credit, DeviceState, Envelope, Fetch, Frame, Hello, Mark, Offer,
-    PROTOCOL_VERSION, Report, Welcome,
+    PROTOCOL_VERSION, Report, UpdateRequired, Welcome,
 };
 use sl_server_core::check::QuarantineReason;
 use sl_server_core::store::{
@@ -42,6 +43,9 @@ pub const QUARANTINE_QUOTA: usize = 8 << 20;
 /// A Hello names one cursor per class.
 const MAX_CURSORS: usize = 3;
 const MAX_VERSIONS: usize = 8;
+/// Longest hardware id, in bytes; an empty one names nothing.
+const MAX_HARDWARE_ID: usize = 64;
+
 #[derive(Clone, Default)]
 struct ClassState {
     committed_next: u64,
@@ -74,6 +78,8 @@ struct DeviceRec {
     public_key: [u8; 32],
     /// What every manifest it is offered must name.
     hardware_id: String,
+    /// The signed certificate issued to the device: the hardware its Hello must name is in it.
+    certificate: Vec<u8>,
     state: DeviceState,
     epoch: Option<[u8; 16]>,
     classes: [ClassState; 3],
@@ -92,6 +98,9 @@ impl DeviceRec {
 
 struct Active {
     device: DeviceKey,
+    /// The highest protocol version both sides speak. `None`: there is none still served, and
+    /// the session has the control lane alone.
+    protocol: Option<u32>,
     /// Upload allowance outstanding per class. A frame is committed and its whole cost handed
     /// back in the reply, so between messages this is the grant, less what is withheld. A frame
     /// may overdraw it; one for a class with nothing left is a protocol violation.
@@ -133,6 +142,12 @@ pub struct RefServer {
     /// The wall clock every Welcome is stamped with; it never goes back, as the core's.
     now_ms: u64,
     pub alerts: Vec<Alert>,
+    /// Messages and reports skipped because only a later protocol knows them.
+    pub skipped: u64,
+    /// The protocol versions spoken.
+    versions: Vec<u32>,
+    /// A device that shares none this high may only update.
+    min_full_version: u32,
     /// Every accepted frame, in arrival order.
     pub arrivals: Vec<(DeviceKey, Class)>,
     /// Artifact bodies by their sha256. Artifacts, the fleet, pins and reports are kept apart
@@ -171,6 +186,9 @@ impl RefServer {
             counter: 0,
             now_ms: 0,
             alerts: Vec::new(),
+            skipped: 0,
+            versions: vec![PROTOCOL_VERSION],
+            min_full_version: 0,
             arrivals: Vec::new(),
             bodies: BTreeMap::new(),
             published: Vec::new(),
@@ -185,6 +203,7 @@ impl RefServer {
         let rec = DeviceRec {
             public_key: reg.public_key,
             hardware_id: reg.hardware_id,
+            certificate: reg.certificate,
             state: reg.state,
             epoch: None,
             classes: Default::default(),
@@ -249,6 +268,13 @@ impl RefServer {
             return Reply::close();
         };
         let Some(body) = msg.body else {
+            // A message only a later protocol has. Where one is expected by name it is wrong;
+            // in an open session it is passed over, and nothing else about the session moves.
+            if matches!(phase, Phase::Active(_)) {
+                self.skipped += 1;
+                self.sessions.insert(sid, phase);
+                return Reply::default();
+            }
             return Reply::close();
         };
         match (phase, body) {
@@ -260,7 +286,8 @@ impl RefServer {
                 // bounded Hello.
                 if hello.cursors.len() > MAX_CURSORS
                     || hello.protocol_versions.len() > MAX_VERSIONS
-                    || !hello.protocol_versions.contains(&PROTOCOL_VERSION)
+                    || hello.hardware_id.is_empty()
+                    || hello.hardware_id.len() > MAX_HARDWARE_ID
                 {
                     return Reply::close();
                 }
@@ -292,7 +319,7 @@ impl RefServer {
                 },
                 Body::Auth(auth),
             ) => self.finish_handshake(sid, device, nonce, &hello, &auth.signature),
-            (Phase::Active(mut active), Body::Frame(frame)) => {
+            (Phase::Active(mut active), Body::Frame(frame)) if active.protocol.is_some() => {
                 let reply = self.on_frame(&mut active, frame);
                 if !reply.close {
                     active.may_resync = false;
@@ -309,7 +336,8 @@ impl RefServer {
                     return Reply::close();
                 };
                 dev.start_epoch(epoch);
-                Reply::send(self.activate(sid, &device, false, active.versions))
+                let protocol = active.protocol.unwrap_or_default();
+                Reply::send(self.activate(sid, &device, protocol, false, active.versions))
             }
             (Phase::Active(mut active), Body::Fetch(fetch)) => {
                 // Like a Frame, a Fetch ends the window in which a Resync may answer the Welcome.
@@ -319,6 +347,15 @@ impl RefServer {
                     self.sessions.insert(sid, Phase::Active(active));
                 }
                 reply
+            }
+            (Phase::Active(active), Body::Report(report))
+                if ArtifactKind::from_u32(report.kind).is_none()
+                    || Outcome::from_u32(report.outcome).is_none() =>
+            {
+                // About something only a later protocol has: passed over, as such a message is.
+                self.skipped += 1;
+                self.sessions.insert(sid, Phase::Active(active));
+                Reply::default()
             }
             (Phase::Active(mut active), Body::Report(report)) => {
                 active.may_resync = false;
@@ -571,7 +608,7 @@ impl RefServer {
             .sessions
             .iter()
             .filter_map(|(sid, phase)| match phase {
-                Phase::Active(a) => Some((*sid, a.device)),
+                Phase::Active(a) if a.protocol.is_some() => Some((*sid, a.device)),
                 _ => None,
             })
             .collect();
@@ -682,6 +719,30 @@ impl RefServer {
             return Reply::close();
         }
 
+        // Only now is anything said about the device, for only now is it known who asks.
+        if rec.state == DeviceState::Revoked {
+            self.alerts.push(Alert::RevokedDevice(device));
+            return Reply::close();
+        }
+        if certified_hardware(&rec.certificate).as_deref() != Some(hello.hardware_id.as_str()) {
+            self.alerts.push(Alert::WrongHardware(device));
+            return Reply::close();
+        }
+
+        // This is the device's session from here on, whichever kind it is.
+        self.sessions
+            .retain(|_, phase| !matches!(phase, Phase::Active(a) if a.device == device));
+        self.forget_closed_bindings();
+        let versions = hello_versions(hello);
+        let highest = hello
+            .protocol_versions
+            .iter()
+            .filter(|v| self.versions.contains(v))
+            .max();
+        let Some(protocol) = highest.copied().filter(|v| *v >= self.min_full_version) else {
+            return Reply::send(self.update_only(sid, &device, versions));
+        };
+
         let hello_epoch = <[u8; 16]>::try_from(hello.epoch.as_slice()).ok();
         let fresh_epoch = self.fresh_epoch();
         let Some(dev) = self.devices.get_mut(&device) else {
@@ -705,12 +766,38 @@ impl RefServer {
             }
         }
 
-        self.sessions
-            .retain(|_, phase| !matches!(phase, Phase::Active(a) if a.device == device));
-        let versions = hello_versions(hello);
-        let out = self.activate(sid, &device, true, versions);
-        self.forget_closed_bindings();
-        Reply::send(out)
+        Reply::send(self.activate(sid, &device, protocol, true, versions))
+    }
+
+    /// The device speaks no version still served: tell it which are, and offer it what is newer
+    /// than `versions`, even if that is nothing. Its epoch and marks stay as they are.
+    fn update_only(
+        &mut self,
+        sid: SessionId,
+        device: &DeviceKey,
+        versions: [u32; 4],
+    ) -> Vec<Envelope> {
+        let offered = self.wanted(device, &versions);
+        let required = UpdateRequired {
+            protocol_versions: self.versions.clone(),
+        };
+        let out = vec![
+            Envelope::of(Body::UpdateRequired(required)),
+            offer(&offered),
+        ];
+        self.sessions.insert(
+            sid,
+            Phase::Active(Active {
+                device: *device,
+                protocol: None,
+                credit: [0; 3],
+                withheld: [0; 3],
+                may_resync: false,
+                versions,
+                offered,
+            }),
+        );
+        out
     }
 
     /// Make the session active: it holds the credit the Welcome grants, and is offered what
@@ -720,15 +807,16 @@ impl RefServer {
         &mut self,
         sid: SessionId,
         device: &DeviceKey,
+        protocol: u32,
         may_resync: bool,
         versions: [u32; 4],
     ) -> Vec<Envelope> {
-        let mut out = vec![self.welcome(device)];
+        let mut out = vec![self.welcome(device, protocol)];
         let dev = &self.devices[device];
         let (mut allowed, mut withheld) = ([0; 3], [0; 3]);
         for class in Class::ALL {
             let grant = self.grant[class.index()];
-            if !accepts(dev.state, class) {
+            if !takes_data(dev.state) {
                 continue;
             }
             if dev.classes[class.index()].has_room() {
@@ -747,6 +835,7 @@ impl RefServer {
             sid,
             Phase::Active(Active {
                 device: *device,
+                protocol: Some(protocol),
                 credit: allowed,
                 withheld,
                 may_resync,
@@ -758,7 +847,7 @@ impl RefServer {
     }
 
     /// The Welcome for a device's current epoch and marks.
-    fn welcome(&self, device: &DeviceKey) -> Envelope {
+    fn welcome(&self, device: &DeviceKey, protocol: u32) -> Envelope {
         let dev = &self.devices[device];
         let marks = Class::ALL
             .map(|class| {
@@ -772,13 +861,13 @@ impl RefServer {
             })
             .to_vec();
         let welcome = Welcome {
-            protocol_version: PROTOCOL_VERSION,
+            protocol_version: protocol,
             state: dev.state as i32,
             server_time_ms: self.now_ms,
             epoch: dev.epoch.unwrap_or_default().to_vec(),
             marks,
             check: Vec::new(),
-            ..Default::default()
+            protocol_versions: self.versions.clone(),
         }
         .with_check();
         Envelope::of(Body::Welcome(welcome))
@@ -821,7 +910,7 @@ impl RefServer {
 
         // Nothing may be sent for the class now.
         let i = class.index();
-        if active.credit[i] <= 0 || !accepts(dev.state, class) {
+        if active.credit[i] <= 0 || !takes_data(dev.state) {
             return Reply::close();
         }
         let Some(epoch) = dev.epoch else {
@@ -988,12 +1077,18 @@ fn offer(set: &ArtifactSet) -> Envelope {
     }))
 }
 
-fn accepts(state: DeviceState, class: Class) -> bool {
+/// Whether a device in `state` may upload. It is all classes or none (spec 5.4).
+fn takes_data(state: DeviceState) -> bool {
     match state {
         DeviceState::Active | DeviceState::Stolen => true,
-        DeviceState::Hold => class == Class::P0,
-        DeviceState::Unclaimed | DeviceState::Revoked => false,
+        DeviceState::Unclaimed | DeviceState::Hold | DeviceState::Revoked => false,
     }
+}
+
+/// The hardware a device certificate names; `None` for one that cannot be read. The certificate is
+/// our own, from the registry, so its signature is not checked.
+fn certified_hardware(certificate: &[u8]) -> Option<String> {
+    Some(DeviceCert::read_unverified(certificate).ok()?.hardware_id)
 }
 
 impl ProtocolServer for RefServer {
@@ -1061,6 +1156,10 @@ impl ProtocolServer for RefServer {
         &self.alerts
     }
 
+    fn skipped(&self) -> u64 {
+        self.skipped
+    }
+
     fn arrivals(&self) -> &[(DeviceKey, Class)] {
         &self.arrivals
     }
@@ -1092,7 +1191,16 @@ impl ProtocolServer for RefServer {
 }
 
 impl NewServer for RefServer {
-    fn with_grant(hostname: &str, grant: [u64; 3]) -> Self {
-        RefServer::new(hostname, grant)
+    fn with_versions(
+        hostname: &str,
+        grant: [u64; 3],
+        protocol_versions: Vec<u32>,
+        min_full_version: u32,
+    ) -> Self {
+        RefServer {
+            versions: protocol_versions,
+            min_full_version,
+            ..RefServer::new(hostname, grant)
+        }
     }
 }

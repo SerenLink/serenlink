@@ -17,7 +17,7 @@ use sl_proto::v2::refusal::Refusal;
 use sl_proto::v2::signed::{Kind, open_one, seal_one};
 use sl_proto::value::Value;
 use sl_proto::wire::{
-    Ack, Auth, Body, Credit, DeviceState, Envelope, Frame, Hello, Rewind, Welcome,
+    Ack, Auth, Body, Credit, DeviceState, Envelope, Frame, Hello, PROTOCOL_VERSION, Rewind, Welcome,
 };
 use sl_server_core::check::QuarantineReason;
 use sl_server_core::test_identity::{self, SealAs, frame_of};
@@ -134,7 +134,7 @@ fn active_session(log: &mut DurableLog<MemStorage>) -> Session<KeySigner> {
         log,
         Body::Welcome(
             Welcome {
-                protocol_version: 1,
+                protocol_version: PROTOCOL_VERSION,
                 state: DeviceState::Active as i32,
                 server_time_ms: 0,
                 epoch: vec![5; 16],
@@ -256,7 +256,8 @@ fn active_server() -> (RefServer, SessionId, [u8; 16]) {
     );
     let sid = server.connect(sl_sim::TEST_BINDING);
     let hello = Hello {
-        protocol_versions: vec![1],
+        protocol_versions: vec![PROTOCOL_VERSION],
+        hardware_id: test_identity::HARDWARE_ID.into(),
         device_id: ID.to_vec(),
         epoch: Vec::new(),
         cursors: Vec::new(),

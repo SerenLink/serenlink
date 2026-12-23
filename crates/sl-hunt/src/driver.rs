@@ -548,7 +548,11 @@ impl<S: ProtocolServer> Driver<S> {
             }
             Op::SetState { dev, state } if valid(dev, self) => {
                 let state = DeviceState::try_from(state).unwrap_or(DeviceState::Active);
-                self.server.set_state(&self.devices[dev].device_id, state);
+                let device_id = self.devices[dev].device_id;
+                self.server.set_state(&device_id, state);
+                if state == DeviceState::Revoked {
+                    self.events.push(Event::Revoked { device_id });
+                }
             }
             Op::CloneDevice { dev } if valid(dev, self) && self.devices.len() < MAX_DEVICES => {
                 let index = self.devices.len();

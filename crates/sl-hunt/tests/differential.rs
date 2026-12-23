@@ -231,6 +231,9 @@ impl ProtocolServer for Mutant {
     fn alerts(&self) -> &[Alert] {
         ProtocolServer::alerts(&self.inner)
     }
+    fn skipped(&self) -> u64 {
+        ProtocolServer::skipped(&self.inner)
+    }
     fn arrivals(&self) -> &[(DeviceKey, Class)] {
         ProtocolServer::arrivals(&self.inner)
     }

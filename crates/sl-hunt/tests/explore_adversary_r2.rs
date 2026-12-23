@@ -12,7 +12,9 @@ use sl_hunt::device::HuntDevice;
 use sl_proto::ids::Class;
 use sl_proto::v2::block::Block;
 use sl_proto::v2::frame::{ChainHash, block_hash, chain_hash, open};
-use sl_proto::wire::{Ack, Body, Credit, DeviceState, Envelope, Mark, Rewind, Welcome};
+use sl_proto::wire::{
+    Ack, Body, Credit, DeviceState, Envelope, Mark, PROTOCOL_VERSION, Rewind, Welcome,
+};
 use sl_server_core::test_identity;
 
 #[derive(Clone, Debug)]
@@ -184,7 +186,7 @@ impl World {
         // guards against damage on the way, not against the server.
         let out = self.deliver(Body::Welcome(
             Welcome {
-                protocol_version: 1,
+                protocol_version: PROTOCOL_VERSION,
                 state: DeviceState::Active as i32,
                 server_time_ms: 0,
                 epoch,
@@ -198,7 +200,7 @@ impl World {
             self.epochs = self.epochs.wrapping_add(1);
             self.deliver(Body::Welcome(
                 Welcome {
-                    protocol_version: 1,
+                    protocol_version: PROTOCOL_VERSION,
                     state: DeviceState::Active as i32,
                     server_time_ms: 0,
                     epoch: vec![self.epochs; 16],

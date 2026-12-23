@@ -11,7 +11,9 @@ use sl_proto::artifact::ArtifactKind;
 use sl_proto::auth::{Signer, auth_message};
 use sl_proto::ids::Class;
 use sl_proto::v2::frame::MAX_FRAME_BYTES;
-use sl_proto::wire::{Auth, Body, Cursor, DeviceState, Envelope, Frame, Hello, Welcome};
+use sl_proto::wire::{
+    Auth, Body, Cursor, DeviceState, Envelope, Frame, Hello, PROTOCOL_VERSION, Welcome,
+};
 use sl_server_core::store::{
     Archived, ArtifactReport, CommitRequest, CommitResult, DeviceRecord, Fleet, FrameRow,
     Registration, Store, StoreError, TestStore,
@@ -163,7 +165,8 @@ fn hello_as(device: DeviceKey, epoch: &[u8], next_seq: [u64; 3]) -> Envelope {
         })
         .to_vec();
     Envelope::of(Body::Hello(Hello {
-        protocol_versions: vec![1],
+        protocol_versions: vec![PROTOCOL_VERSION],
+        hardware_id: test_identity::HARDWARE_ID.into(),
         device_id: device.to_vec(),
         epoch: epoch.to_vec(),
         cursors,
@@ -448,14 +451,8 @@ fn a_state_change_reaches_the_store_and_ends_the_session() {
     assert!(send(&mut g, sid, frame(START, Class::P1, 0, 1)).close);
     let (_, out) = handshake(&mut g, &epoch, [0; 3]);
     assert_eq!(welcome_of(&out).state(), DeviceState::Hold);
-    let credited: Vec<u32> = out
-        .iter()
-        .filter_map(|e| match &e.body {
-            Some(Body::Credit(c)) => Some(c.class),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(credited, [0]);
+    let credited = out.iter().any(|e| matches!(e.body, Some(Body::Credit(_))));
+    assert!(!credited);
 }
 
 #[test]

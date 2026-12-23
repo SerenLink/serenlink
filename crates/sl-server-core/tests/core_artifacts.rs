@@ -7,7 +7,9 @@ use sl_proto::artifact::{ArtifactKind, MAX_CHUNK, Outcome};
 use sl_proto::auth::{Signer, auth_message};
 use sl_proto::v2::manifest::Manifest;
 use sl_proto::v2::refusal::Refusal;
-use sl_proto::wire::{Auth, Body, Chunk, DeviceState, Envelope, Fetch, Hello, Offer, Report};
+use sl_proto::wire::{
+    Auth, Body, Chunk, DeviceState, Envelope, Fetch, Hello, Offer, PROTOCOL_VERSION, Report,
+};
 use sl_server_core::entropy::CounterEntropy;
 use sl_server_core::machine::{Config, Core, Output};
 use sl_server_core::mem_store::MemStore;
@@ -81,7 +83,8 @@ fn fleet(g: &mut Gateway, kind: ArtifactKind, version: u32, b: &[u8]) -> Publish
 /// Hello versions by `ArtifactKind::index`: configuration, tables, firmware, trust.
 fn hello_with(device: DeviceKey, versions: [u32; 4]) -> Envelope {
     Envelope::of(Body::Hello(Hello {
-        protocol_versions: vec![1],
+        protocol_versions: vec![PROTOCOL_VERSION],
+        hardware_id: HARDWARE_ID.into(),
         device_id: device.to_vec(),
         config_version: versions[0],
         table_version: versions[1],
@@ -589,18 +592,20 @@ fn a_report_is_recorded_and_a_refusal_alerts() {
 }
 
 #[test]
-fn a_report_of_an_unknown_kind_or_outcome_closes() {
+fn a_report_of_an_unknown_kind_or_outcome_is_skipped() {
     let mut g = gateway();
     let (sid, _) = session(&mut g, [0; 4]);
-    assert!(
-        g.on_message(sid, report(9, 1, Outcome::Applied as u32, 0))
-            .close
-    );
-    let (sid, _) = session(&mut g, [0; 4]);
-    assert!(
-        g.on_message(sid, report(ArtifactKind::Tables as u32, 1, 0, 0))
-            .close
-    );
+    for (n, unknown) in [
+        report(9, 1, Outcome::Applied as u32, 0),
+        report(ArtifactKind::Tables as u32, 1, 0, 0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let reply = g.on_message(sid, unknown);
+        assert!(!reply.close && reply.out.is_empty());
+        assert_eq!(g.skipped(), n as u64 + 1);
+    }
     assert!(g.store().reports(&DEVICE).is_empty());
 }
 

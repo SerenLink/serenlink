@@ -2,6 +2,7 @@
 use sl_core::session::Phase;
 use sl_hunt::device::SealRec;
 use sl_hunt::oracle::{DeviceView, Event, Invariant, Oracle, Snapshot};
+use sl_server_core::types::Alert;
 
 const DEV: [u8; 16] = [1; 16];
 
@@ -232,6 +233,30 @@ fn alerts_fail_only_a_quiet_scenario() {
         Invariant::UnexpectedAlert
     );
     assert!(Oracle::new().finish(0, &s, false).is_ok());
+}
+
+#[test]
+fn a_device_refused_as_revoked_is_one_the_scenario_revoked() {
+    let mut s = snap(&[], &[], &[]);
+    s.alert_log = vec![Alert::RevokedDevice(DEV)];
+    s.alerts = 1;
+    for quiet in [true, false] {
+        assert_eq!(
+            Oracle::new().finish(0, &s, quiet).unwrap_err().invariant,
+            Invariant::UnexpectedAlert
+        );
+        let mut oracle = Oracle::new();
+        let revoked = [Event::Revoked { device_id: DEV }];
+        oracle.observe(0, "SetState", &s, &revoked).unwrap();
+        assert!(oracle.finish(1, &s, quiet).is_ok());
+    }
+    // It explains no other alert.
+    s.alert_log.push(Alert::WrongHardware(DEV));
+    s.alerts = 2;
+    let mut oracle = Oracle::new();
+    let revoked = [Event::Revoked { device_id: DEV }];
+    oracle.observe(0, "SetState", &s, &revoked).unwrap();
+    assert!(oracle.finish(1, &s, true).is_err());
 }
 
 #[test]

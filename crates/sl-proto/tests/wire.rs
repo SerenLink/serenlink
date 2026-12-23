@@ -283,7 +283,7 @@ fn the_rewind_check_covers_every_field() {
 fn the_welcome_check_covers_every_field_and_every_mark() {
     let base = sample_welcome().fields_check();
     let changes: [fn(&mut Welcome); 12] = [
-        |w| w.protocol_version = 2,
+        |w| w.protocol_version = 3,
         |w| w.state = DeviceState::Active as i32,
         |w| w.server_time_ms = 259,
         |w| w.epoch[15] ^= 1,

@@ -725,11 +725,11 @@ impl HuntDevice {
     }
 
     /// The shell's routing, which the device does: with the control lane on, an Offer or a
-    /// Chunk in an active session goes to it, everything else to the session. The hunt notes
+    /// Chunk in an open session goes to it, everything else to the session. The hunt notes
     /// what goes to the lane, and a storage death reboots. The predicate reads the device's own
     /// configuration, so it cannot drift from the routing it mirrors.
     pub fn receive(&mut self, msg: Envelope) -> Vec<Envelope> {
-        let lane = self.dev().config().control_lane && self.dev().phase() == Phase::Active;
+        let lane = self.dev().config().control_lane && self.dev().phase().is_open();
         let to_lane = match &msg.body {
             Some(Body::Offer(offer)) if lane => {
                 self.last_offer = Some(offer.clone());
@@ -798,7 +798,7 @@ impl HuntDevice {
             self.reboot();
             return Vec::new();
         }
-        if self.control_lane && self.dev().phase() == Phase::Active {
+        if self.control_lane && self.dev().phase().is_open() {
             let reports: Vec<&Report> = out
                 .iter()
                 .filter_map(|msg| match &msg.body {
