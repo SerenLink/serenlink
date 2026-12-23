@@ -85,7 +85,10 @@ pub fn losses_except(d: &mut Driver, mode: u8, dead: &[usize]) -> Vec<(usize, Se
                         let pos = |k: BlockKey, c: usize| {
                             e.ledger.iter().position(|x| x.key() == k && x.class == c)
                         };
-                        match (pos(r.key(), r.class), pos((b.first_seq, b.hash), carrier.index())) {
+                        match (
+                            pos(r.key(), r.class),
+                            pos((b.first_seq, b.hash), carrier.index()),
+                        ) {
                             (Some(ri), Some(ci)) => mode == 1 || ci > ri,
                             _ => false,
                         }
@@ -515,9 +518,9 @@ fn hash_conflicts(d: &Driver) -> usize {
         .count()
 }
 
-/// The original uploads, is cloned, and records three more seconds; the clone fills an 8 KiB
+/// The original uploads, is cloned, and records twenty more seconds; the clone fills an 8 KiB
 /// store offline, so it evicts everything older than the original's mark and its first held
-/// P0 frame starts exactly at it. Its lineage check answers `Unknown`, and the server sees a
+/// P0 record starts exactly at it (of all lengths up to 90 seconds, only this one does that). Its lineage check answers `Unknown`, and the server sees a
 /// continuation that does not chain: `HashConflict`. Round 1 never got past the lineage check.
 fn hash_conflict_prefix(backup: bool) -> Vec<Op> {
     let mut ops = vec![
@@ -539,7 +542,10 @@ fn hash_conflict_prefix(backup: bool) -> Vec<Op> {
             seconds: 120,
         },
         Op::Flush { dev: 1 },
-        Op::Record { dev: 0, seconds: 3 },
+        Op::Record {
+            dev: 0,
+            seconds: 20,
+        },
         Op::Flush { dev: 0 },
         Op::Connect { dev: 0 },
         Op::Pump { dev: 0 },

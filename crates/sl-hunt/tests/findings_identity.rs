@@ -16,8 +16,8 @@ fn scenario(ops: Vec<Op>) -> Scenario {
 }
 
 /// Offset, from the start of the class, of the last byte device 0 holds in `class` after
-/// `prefix`: the last payload byte of its newest frame.
-fn newest_frame_last_byte(prefix: &[Op], class: Class) -> u64 {
+/// `prefix`: the last trailer byte of its newest record.
+fn newest_record_last_byte(prefix: &[Op], class: Class) -> u64 {
     let mut d = Driver::new(1, 64 << 20, true);
     for op in prefix {
         d.apply(op);
@@ -26,10 +26,10 @@ fn newest_frame_last_byte(prefix: &[Op], class: Class) -> u64 {
     storage.end(class) - storage.start(class) - 1
 }
 
-/// The newest P1 frame rots before upload and the device reboots. `DurableLog::open` treats
-/// the rotted frame as a torn write and truncates it, so no `Gap` ever declares its records.
+/// The newest P1 record rots before upload and the device reboots. `DurableLog::open` once took
+/// the rotted record as a torn write and truncated it, so no `Gap` ever declared its samples.
 #[test]
-fn id_001_rotted_newest_frame_is_truncated_without_a_gap() {
+fn id_001_rotted_newest_record_is_truncated_without_a_gap() {
     let mut ops = vec![
         Record {
             dev: 0,
@@ -37,7 +37,7 @@ fn id_001_rotted_newest_frame_is_truncated_without_a_gap() {
         },
         Flush { dev: 0 },
     ];
-    let at = newest_frame_last_byte(&ops, Class::P1);
+    let at = newest_record_last_byte(&ops, Class::P1);
     ops.push(Corrupt {
         dev: 0,
         class: 1,
@@ -47,11 +47,11 @@ fn id_001_rotted_newest_frame_is_truncated_without_a_gap() {
     sl_hunt::check(&scenario(ops));
 }
 
-/// A newest frame that rots after upload costs one alert and nothing else, since the server holds
+/// A newest record that rots after upload costs one alert and nothing else, since the server holds
 /// it. Here that is followed by a restore from a backup taken before the upload. The server loses
 /// its copy, the device's copy rotted, and nothing declares the records.
 #[test]
-fn id_001_rotted_newest_frame_after_upload_then_restore() {
+fn id_001_rotted_newest_record_after_upload_then_restore() {
     let mut ops = vec![
         Record {
             dev: 0,
@@ -64,13 +64,13 @@ fn id_001_rotted_newest_frame_after_upload_then_restore() {
         Pump { dev: 0 },
         Record {
             dev: 0,
-            seconds: 10,
+            seconds: 70,
         },
         Flush { dev: 0 },
         Pump { dev: 0 },
         Cut { dev: 0 },
     ];
-    let at = newest_frame_last_byte(&ops, Class::P1);
+    let at = newest_record_last_byte(&ops, Class::P1);
     ops.push(Corrupt {
         dev: 0,
         class: 1,

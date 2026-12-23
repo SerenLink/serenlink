@@ -4,7 +4,7 @@
 - **Severity:** data-loss (silent: no gap, no alert)
 - **Signature:** `PrematureTrim:Pump` (also `PrematureTrim:Heal`; variant `OutOfOrder:Pump`)
 - **Found with:** `sl-hunt run --profile byzantine --seeds 0..3000 --stop-after 99`: seeds 724, 372 shrunk (byzantine failures total 27 of 3000, 0.9%, shared with ADV-004)
-- **Test:** `tests/findings_adversary.rs::adv_003_reordered_batches_ack_the_earlier_one_unstored`, `adv_003_variant_out_of_order_after_fresh_epoch`
+- **Test:** `tests/findings_adversary.rs::adv_003_reordered_frames_ack_the_earlier_one_unstored`, `adv_003_variant_out_of_order_after_fresh_epoch` (rebuilt with format 2, where a frame takes the place of a batch)
 - **Fixed:** a batch states where the upload cursor stood (`Batch.cursor_seq`) and the server takes a batch that is not a resend only from its own mark
 
 ## Reproduction
@@ -53,4 +53,4 @@ gateway with concurrent writers, which must order commits per session).
 - Found while fixing: one bit flipped in `first_seq` in flight (3 becomes 11). The batch's stated
   cursor still equals the mark, so it is taken as a jump the device made, and the batches behind
   it are acknowledged as resends. Fixed with the header check (`Batch.check`); test
-  `tests/explore_adversary_r2.rs::adv_003_adv_004_variant_one_bit_flipped_anywhere_in_a_batch_loses_nothing`.
+  `tests/explore_adversary_r2.rs::adv_003_adv_004_variant_one_bit_flipped_anywhere_in_a_frame_loses_nothing`.

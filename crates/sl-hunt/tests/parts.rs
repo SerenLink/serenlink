@@ -5,13 +5,16 @@ use sl_hunt::link::Link;
 use sl_hunt::op::{Dir, GenOptions, Op, Profile, Scenario, generate};
 
 #[test]
-fn a_device_records_seals_and_sees_its_own_frames() {
+fn a_device_records_seals_and_sees_its_own_blocks() {
     let mut d = HuntDevice::new(0, 64 << 20, true);
-    d.record(20);
+    d.record(30);
     d.flush();
     let held = d.observe().expect("a healthy log reads");
     let n: usize = held.iter().map(Vec::len).sum();
-    assert!(n >= 10, "a P0 block every one or two seconds, got {n}");
+    assert!(
+        n >= 10,
+        "a block of P0 and of P1 every five seconds, got {n}"
+    );
     assert_eq!(n, d.ledger.len());
 }
 
@@ -43,10 +46,12 @@ fn a_clone_shares_identity_and_history_and_then_diverges() {
     assert_eq!(twin.clone_of, Some(0));
     let key = |r: &sl_hunt::device::SealRec| (r.class, r.first_seq, r.hash);
     let mut mine: Vec<_> = d.ledger.iter().map(key).collect();
-    let mut theirs: Vec<_> = twin.ledger.iter().map(key).collect();
+    // The image was running, so the twin also declares the power it lost.
+    let mut theirs: Vec<_> = twin.ledger[..mine.len()].iter().map(key).collect();
     mine.sort_unstable();
     theirs.sort_unstable();
     assert_eq!(theirs, mine, "the twin knows every block the image holds");
+    assert_eq!(twin.ledger.len(), mine.len() + 1);
     twin.record(5);
     twin.flush();
     let newest = twin.ledger.last().unwrap();
@@ -54,7 +59,7 @@ fn a_clone_shares_identity_and_history_and_then_diverges() {
 }
 
 #[test]
-fn corruption_hides_a_frame_from_the_reader() {
+fn corruption_hides_a_record_from_the_reader() {
     let mut d = HuntDevice::new(0, 64 << 20, true);
     d.record(10);
     d.flush();

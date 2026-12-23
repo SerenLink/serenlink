@@ -4,7 +4,7 @@
 - **Severity:** panic (memory exhaustion: an allocation failure aborts the process)
 - **Signature:** none (hand-built hostile-device batch against `RefServer`)
 - **Found with:** reading `sl-sim/src/refserver.rs::decode` and `sl-proto/src/block.rs::decode`, confirmed with a counting allocator
-- **Test:** `tests/findings_adversary.rs::adv_002_a_lying_record_count_lets_a_small_batch_allocate_40x_max_block`
+- **Test:** `tests/findings_adversary.rs::adv_002_a_lying_record_count_lets_a_small_frame_allocate_40x_its_blocks` (rebuilt with format 2, where a frame takes the place of a batch)
 - **Fixed:** the block is decoded against the count its batch claims (`Block::decode_bounded`)
 
 ## Reproduction
