@@ -6057,6 +6057,8 @@ Check from Python: `tools/verify_evidence.py sl-proto/vectors $(cat sl-proto/vec
 
 > **Amended 2026-12-22 (#132).** A CDDL comment on the frame's key 10 says a block is not CBOR and that its layout is in spec 3.1. No rule and no committed vector changes; `block.bin` was walked byte by byte against the spec's text.
 
+> **Amended 2026-12-23 (#148, gap G4 of #146).** The schema gains rules for what Step 1 left out: the five body protected headers, the signer's, the COSE_Sign and COSE_Sign1 envelopes, the unprotected headers of receipts and evidence, and an anchor's two checkpoints, which were `bstr`. Every `*.cose` vector is now validated, whole; no vector changes. `.cbor` holds each byte string's content to its rule. The integers of a header are written `uint .eq 2`, since the pinned tool lets the float 2.0 match a bare `2`. A COSE_Sign signature is any byte string, because a signer with an unknown key is ignored once its headers are checked (spec 1.2); a comment lists what CDDL cannot state of headers and envelopes. `check.sh` fails on anything in `vectors/` that is neither in `checks` nor in its list of files that are not CBOR items. It also builds instances by hand, right ones and ones broken in one place, and requires the first accepted and the second refused; they are generated there, not committed. The script and schema below do not include this; the files in the repository are the reference.
+
 Create `crates/sl-proto/cddl/check.sh`:
 
 ```bash
