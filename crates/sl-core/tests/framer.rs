@@ -3,9 +3,9 @@
 use proptest::prelude::*;
 use sl_core::mem_storage::MemStorage;
 use sl_core::storage::Storage as _;
-use sl_core::v2::framer::{Built, Limits, MAX_BOOTS, Signing, next, plan};
-use sl_core::v2::log::DurableLog;
-use sl_core::v2::record::{HEADER_LEN, Header, MAX_RECORD_BLOCK, build};
+use sl_core::framer::{Built, Limits, MAX_BOOTS, Signing, next, plan};
+use sl_core::log::DurableLog;
+use sl_core::record::{HEADER_LEN, Header, MAX_RECORD_BLOCK, build};
 use sl_proto::auth::{KeySigner, Signer as _};
 use sl_proto::compress::Compression;
 use sl_proto::ids::Class;

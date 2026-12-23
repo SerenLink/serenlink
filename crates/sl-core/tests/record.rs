@@ -1,5 +1,5 @@
 use proptest::prelude::*;
-use sl_core::v2::record::{
+use sl_core::record::{
     HEADER_LEN, Header, MAX_RECORD_BLOCK, OVERHEAD, TRAILER_LEN, Trailer, build, last_trailer,
 };
 use sl_proto::v2::frame::{block_hash, chain_hash};

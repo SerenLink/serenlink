@@ -1,52 +1,94 @@
-use alloc::collections::BTreeMap;
-use alloc::collections::btree_map::Entry;
-use alloc::vec;
+//! The recorder on format 2 (spec 4.2): samples in, sealed blocks in the log.
+//!
+//! It records on change, and it accounts for everything that does not reach the server: each loss
+//! and each time the device was off is declared in a durable P0 block before anything is
+//! destroyed or, for an outage, before anything else is sealed. A declaration may say that more
+//! was lost than was, never less.
+use alloc::borrow::Cow;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
 
-use sl_proto::block::{Block, MAX_BLOCK_BYTES, block_hash};
-use sl_proto::compress::{Compression, compress, decompress};
 use sl_proto::ids::Class;
-use sl_proto::record::{Define, Gap, GapReason, TimeAnchor};
-use sl_proto::value::Value;
+use sl_proto::record::{Gap, GapReason};
+use sl_proto::v2::block::{
+    Block, Define, Entry, MAX_ATTACHMENTS, MAX_BLOB, MAX_ENTRY_TEXT, MAX_SCALE, TimeAnchor,
+};
+use sl_proto::v2::frame::{ChainHash, MAX_FRAME_RECORDS};
+use sl_proto::value::{Value, ValueType};
 
-use crate::frame::HEADER_LEN;
-use crate::log::{DECLARATION_RESERVE, DurableLog, FrameRef, LostRange, Recovery};
-use crate::storage::{Storage, StorageError};
+use crate::changes::{Changes, UNSEALED};
+use crate::gaps::{Dated, MAX_LOSS_GAPS, MAX_OUTAGES, by_block, merge};
+use crate::log::{DECLARATION_RESERVE, DurableLog, LostRange, RecordRef, Recovery};
+use crate::record::{MAX_RECORD_BLOCK, OVERHEAD};
 use crate::summary::Summary;
+use crate::storage::{Storage, StorageError};
 
-/// Most gaps a declaration block holds before each class collapses to one.
-pub const MAX_DECLARED_GAPS: usize = 8;
+/// Most bytes of a declaration block's fixed fields, and of one gap in it.
+const DECLARATION_HEAD: usize = 30;
+const GAP_BYTES: usize = 47;
 
-/// Largest frame a declaration can make: a header, the block's fixed fields, and
-/// `MAX_DECLARED_GAPS` gaps of at most 47 bytes each.
-pub const DECLARATION_MAX: u64 = (HEADER_LEN + 16 + MAX_DECLARED_GAPS * 47) as u64;
+/// Largest a declaration can be, over all its records: this boot's, with every loss, and one for
+/// each earlier boot that an outage ended in.
+pub const DECLARATION_MAX: u64 = ((OVERHEAD + DECLARATION_HEAD + MAX_LOSS_GAPS * GAP_BYTES)
+    + MAX_OUTAGES * (OVERHEAD + DECLARATION_HEAD + GAP_BYTES))
+    as u64;
 
-// Collapsing leaves at most one gap per class, so `MAX_DECLARED_GAPS` bounds every
-// declaration, and the reserve holds the largest.
-const _: () = assert!(MAX_DECLARED_GAPS >= 3 && DECLARATION_MAX <= DECLARATION_RESERVE);
+// Collapsing leaves at most one loss per class, so `MAX_LOSS_GAPS` bounds every declaration, and
+// the reserve holds the largest.
+const _: () = assert!(MAX_LOSS_GAPS >= 3 && DECLARATION_MAX <= DECLARATION_RESERVE);
 
-/// Frames to evict, oldest first, per victim class.
-type EvictionPlan = Vec<(Class, Vec<FrameRef>)>;
+// What a block's parts encode to at most, for the running estimate of its size.
+const BLOCK_BYTES: usize = 48;
+const ANCHOR_BYTES: usize = 25;
+/// Two times, the kind and two lengths.
+const ENTRY_BYTES: usize = 26;
+/// Every field of a define but its two strings.
+const DEFINE_BYTES: usize = 48;
+/// A column's fields and its first time and value, which are not packed.
+const COLUMN_BYTES: usize = 36;
+/// One more sample of a column: its time, and its value or a blob's length.
+const SAMPLE_BYTES: usize = 20;
+
+/// Records to evict, oldest first, per victim class.
+type EvictionPlan = Vec<Eviction>;
+
+/// What goes from the front of one class.
+struct Eviction {
+    class: Class,
+    /// The records of it that have a sound header. What rotted before and between them goes too.
+    records: Vec<RecordRef>,
+    /// Where it ends, in bytes and in sequence: at the last of `records`, or with the class.
+    through: u64,
+    end_seq: u64,
+}
+
+/// The records of one declaration, in the order they are written.
+type Declaration = Vec<DeclarationRecord>;
 
 #[derive(Clone, Debug)]
 pub struct RecorderConfig {
-    /// Longest a block stays open, per class.
-    pub seal_ms: [u64; 3],
-    /// A block is sealed early once its estimated size reaches this.
+    /// Longest a block stays open.
+    pub seal_ms: u64,
+    /// A block is sealed early rather than grow past this.
     pub max_block_bytes: usize,
-    pub compression: Compression,
     pub table_version: u32,
 }
 
 impl Default for RecorderConfig {
     fn default() -> Self {
         Self {
-            seal_ms: [1_000, 5_000, 5_000],
+            seal_ms: 5_000,
             max_block_bytes: 32 * 1024,
-            compression: Compression::None,
             table_version: 0,
         }
     }
+}
+
+/// Why the device was off before this boot, as the shell knows it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Restart {
+    PowerCut,
+    Update,
 }
 
 /// A block that is now durable in the log.
@@ -55,121 +97,338 @@ pub struct Sealed {
     pub class: Class,
     pub first_seq: u64,
     pub count: u32,
-    pub hash: [u8; 16],
+    pub hash: ChainHash,
+}
+
+/// Why a logbook entry was refused. The format has no room for it, so it never reaches a block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EntryError {
+    TextTooLong,
+    TooManyAttachments,
+}
+
+/// The block a class is filling.
+struct Open {
+    block: Block,
+    /// When its first record came, and at most how large it encodes. `None` while empty.
+    since: Option<u64>,
+    bytes: usize,
+    records: u32,
+}
+
+/// The definition in force for one signal of a class.
+struct InForce {
+    define: Define,
+    /// First sequence of the block that carries it, or `UNSEALED`. `None` once that block is
+    /// lost: the definition has to be written again.
+    block: Option<u64>,
+}
+
+/// The time from the last boot's end to this one's start.
+enum Outage {
+    /// `start` has not measured it yet.
+    Unmeasured,
+    /// Measured, and not yet in a durable block. Nothing may be sealed before it is.
+    Undeclared(Dated),
+    Declared,
+}
+
+/// What `make_room` came to.
+enum Room {
+    /// There is none, whatever is evicted. Nothing was declared.
+    None,
+    /// What was declared lost already is evicted. It may be enough: try again.
+    Again,
+    /// Everything outstanding is declared, and what had to go is evicted.
+    Made,
+}
+
+struct DeclarationRecord {
+    boot_id: u32,
+    sealed_at_ms: u64,
+    count: u32,
+    encoded: Vec<u8>,
+    gaps: Vec<Dated>,
 }
 
 /// Collects records into one open block per class and seals them into the log.
+///
+/// The store must hold at least twice `DECLARATION_RESERVE`. In a smaller one, evicting everything
+/// may not make room for a declaration, and what waits for that then waits for good.
 pub struct Recorder {
     cfg: RecorderConfig,
     boot_id: u32,
-    open: [Block; 3],
-    opened_at: [Option<u64>; 3],
-    approx_bytes: [usize; 3],
-    /// Where each signal's definition went since this boot, per class: `None` while it is
-    /// in the open block, then the first sequence of the block that carried it. An entry is
-    /// removed when that block is lost, so the definition is written again.
-    defined: [BTreeMap<u32, Option<u64>>; 3],
-    /// Gaps whose declaration could not be written, as when a flash write failed. They go
-    /// out with the next declaration.
-    owed: Vec<Gap>,
-    /// Every loss declared and not yet known to be backed up, merged and bounded like a
-    /// declaration, and kept in the metadata so that it outlives a restart. When a P0 frame
-    /// rots, the gaps it carried cannot be read, so these are declared again.
+    open: [Open; 3],
+    /// Blocks closed before their time, by a changed definition or their size. They wait for the
+    /// next `tick`, which has the log.
+    finished: [VecDeque<Block>; 3],
+    defined: [BTreeMap<u32, InForce>; 3],
+    changes: [Changes; 3],
+    outage: Outage,
+    /// Every gap declared and not yet known to be backed up, with the record that carries it,
+    /// and the gaps still owed. In the metadata too, so that it outlives a restart: the gaps of
+    /// a P0 record that rots cannot be read from it, and are declared again from here.
     summary: Summary,
     /// Whether `summary` has been read back from the metadata since this boot.
     recalled: bool,
+    /// Whether the metadata does not yet hold every gap in `summary.owed`, or that the numbers
+    /// they name are used up. Nothing may be appended before it holds both.
+    unsaved: bool,
 }
 
 impl Recorder {
     pub fn new(cfg: RecorderConfig, boot_id: u32) -> Self {
-        let block = || Block::new(boot_id, cfg.table_version);
+        let open = || Open {
+            block: Block::new(boot_id, cfg.table_version, 0),
+            since: None,
+            bytes: 0,
+            records: 0,
+        };
         Self {
-            open: [block(), block(), block()],
-            opened_at: [None; 3],
-            approx_bytes: [0; 3],
-            defined: [BTreeMap::new(), BTreeMap::new(), BTreeMap::new()],
-            owed: Vec::new(),
+            open: [open(), open(), open()],
+            finished: Default::default(),
+            defined: Default::default(),
+            changes: Default::default(),
+            outage: Outage::Unmeasured,
             summary: Summary::default(),
             recalled: false,
+            unsaved: false,
             boot_id,
             cfg,
         }
     }
 
-    /// Record one value. The signal's definition is written the first time a class uses it,
-    /// and again if the block that carried it is lost before upload.
-    pub fn sample(&mut self, class: Class, def: &Define, mono_ms: u64, value: Value) {
-        let i = class.index();
-        if let Entry::Vacant(slot) = self.defined[i].entry(def.local_id) {
-            slot.insert(None);
-            self.approx_bytes[i] += 32 + def.path.len() + def.unit.len();
-            self.open[i].defines.push(def.clone());
-        }
-        self.approx_bytes[i] += match &value {
-            Value::Blob(bytes) => 12 + bytes.len(),
-            _ => 12,
-        };
-        self.open[i].push_sample(def.local_id, mono_ms, value);
-        self.opened_at[i].get_or_insert(mono_ms);
-    }
-
-    /// Record a time anchor. Anchors describe the device, not a class, and go out first.
-    pub fn anchor(&mut self, anchor: TimeAnchor) {
-        let i = Class::P0.index();
-        self.open[i].anchors.push(anchor);
-        self.approx_bytes[i] += 20;
-        self.opened_at[i].get_or_insert(anchor.mono_ms);
-    }
-
-    pub fn gap(&mut self, class: Class, gap: Gap) {
-        let i = class.index();
-        self.open[i].gaps.push(gap);
-        self.approx_bytes[i] += 24;
-        self.opened_at[i].get_or_insert(gap.to_mono_ms);
-    }
-
-    /// Declare what `DurableLog::open` found missing, so that the server learns of records
-    /// lost to corruption. Call once after opening the log, before the first `tick`. If it
-    /// fails, the log still holds the losses as undeclared, and the next `tick` declares them.
-    pub fn report_recovery<S: Storage>(
+    /// Declare, in one block, the time since the last boot and what `DurableLog::open` found
+    /// missing. Call once after opening the log, before the first `tick`. If it fails, or there
+    /// is no room for it, each `tick` tries again and seals nothing until it is durable.
+    pub fn start<S: Storage>(
         &mut self,
         recovery: &Recovery,
+        restart: Restart,
         now_ms: u64,
         log: &mut DurableLog<S>,
         sealed: &mut Vec<Sealed>,
     ) -> Result<(), StorageError> {
         self.recall(log);
-        self.declare_corrupt(&recovery.corrupt, now_ms, log, sealed)
+        self.measure_outage(restart, now_ms, log);
+        self.save_owed(log)?;
+        self.settle(&recovery.corrupt, now_ms, log, sealed)
     }
 
-    /// Read back what earlier boots declared, once, before anything here can need it.
-    fn recall<S: Storage>(&mut self, log: &DurableLog<S>) {
-        if !self.recalled {
-            self.summary = Summary::load(log.storage());
-            self.recalled = true;
+    /// Read back what earlier boots declared or still owed, once, before anything here can need
+    /// it.
+    fn recall<S: Storage>(&mut self, log: &mut DurableLog<S>) {
+        if self.recalled {
+            return;
+        }
+        self.recalled = true;
+        self.summary = Summary::load(log.storage());
+        self.unsaved = self.use_up_owed(log).is_err();
+    }
+
+    /// Skip the numbers that owed gaps name and the log has not used up: the gaps are stored
+    /// first, and the power may go in between. A skip that could not be written counts in RAM all the
+    /// same, so the next try only writes.
+    fn use_up_owed<S: Storage>(&self, log: &mut DurableLog<S>) -> Result<(), StorageError> {
+        let mut written = Ok(());
+        for gap in self.summary.owed.iter().filter(|gap| !gap.is_outage()) {
+            let Some(class) = Class::from_u8(gap.gap.lost_class) else {
+                continue;
+            };
+            let unused = gap.lost_end().saturating_sub(log.next_seq(class));
+            if unused > 0 || self.unsaved {
+                let count = u32::try_from(unused).unwrap_or(u32::MAX);
+                written = written.and(log.skip(class, count).map(|_| ()));
+            }
+        }
+        written
+    }
+
+    /// Store the owed gaps, then use up the numbers they name. The other way round, the log could
+    /// write down that the numbers are used, and a power cut then lose the reason.
+    fn save_owed<S: Storage>(&mut self, log: &mut DurableLog<S>) -> Result<(), StorageError> {
+        if self.unsaved {
+            self.summary.store(log.storage_mut())?;
+            self.use_up_owed(log)?;
+            self.unsaved = false;
+        }
+        Ok(())
+    }
+
+    fn measure_outage<S: Storage>(&mut self, restart: Restart, now_ms: u64, log: &DurableLog<S>) {
+        if !matches!(self.outage, Outage::Unmeasured) {
+            return;
+        }
+        self.outage = match log.last_boot() {
+            None => Outage::Declared, // Nothing was ever recorded, so nothing was missed.
+            Some((from_boot, from_mono_ms)) => {
+                // Two boots' clocks do not compare. A boot id used twice shares one, which may
+                // seem to have gone back.
+                let to_mono_ms = if from_boot == self.boot_id {
+                    now_ms.max(from_mono_ms)
+                } else {
+                    now_ms
+                };
+                Outage::Undeclared(Dated {
+                    end_boot: self.boot_id,
+                    gap: Gap {
+                        reason: match restart {
+                            Restart::PowerCut => GapReason::PowerOff,
+                            Restart::Update => GapReason::UpdateReboot,
+                        },
+                        lost_class: Class::P0 as u8,
+                        from_boot,
+                        from_mono_ms,
+                        to_mono_ms,
+                        lost_first_seq: 0,
+                        lost_records: 0,
+                    },
+                })
+            }
+        };
+    }
+
+    /// Take one value, and record it if it says something new (spec 4.2) or `position` says the
+    /// signal is a position. Its definition goes with it the first time a class uses the signal,
+    /// when it changes, and when the block that carried it is lost before upload.
+    pub fn sample(
+        &mut self,
+        class: Class,
+        def: &Define,
+        position: bool,
+        mono_ms: u64,
+        value: Value,
+    ) {
+        let i = class.index();
+        let id = def.local_id;
+        let def = writable(def, value.value_type());
+        let in_force = self.defined[i].get(&id);
+        let changed = in_force.is_some_and(|held| held.define != *def);
+        let define = changed || in_force.is_none_or(|held| held.block.is_none());
+        if !define && !position && !self.changes[i].wants(id, &value, mono_ms, def.heartbeat_ms) {
+            return;
+        }
+
+        let blob = match &value {
+            Value::Blob(bytes) => bytes.len(),
+            _ => 0,
+        };
+        // The format has no blob that long, so the block that holds it is refused and declared
+        // lost. No other record may go with it.
+        let alone = blob > MAX_BLOB;
+        if changed || alone {
+            self.finish(class);
+        }
+        let define_bytes = if define {
+            DEFINE_BYTES + def.path.len() + def.unit.len()
+        } else {
+            0
+        };
+        let bytes = SAMPLE_BYTES + blob + define_bytes;
+        let records = 1 + u32::from(define);
+        let columns = &self.open[i].block.columns;
+        let mut column = if columns.iter().any(|column| column.local_id == id) {
+            0
+        } else {
+            COLUMN_BYTES
+        };
+        if !self.fits(class, column + bytes, records) {
+            self.finish(class);
+            column = COLUMN_BYTES;
+        }
+        let block = self.room_in(class, mono_ms, column + bytes, records);
+        // The open block can hold the definition already, when an older block that did was lost.
+        if define && !block.defines.iter().any(|held| held.local_id == id) {
+            block.defines.push(def.clone().into_owned());
+        }
+        block.push_sample(id, def.scale, mono_ms, value.clone());
+        self.changes[i].recorded(id, value, mono_ms, UNSEALED);
+        if define {
+            let held = InForce {
+                define: def.into_owned(),
+                block: Some(UNSEALED),
+            };
+            self.defined[i].insert(id, held);
+        }
+        if alone {
+            self.finish(class);
         }
     }
 
-    /// Seal every block that has been open for its interval or has grown large.
+    /// Record a time anchor. Anchors describe the device, not a class, and go out first.
+    pub fn anchor(&mut self, anchor: TimeAnchor) {
+        self.room_in(Class::P0, anchor.mono_ms, ANCHOR_BYTES, 1)
+            .anchors
+            .push(anchor);
+    }
+
+    /// Record a logbook entry, unless it breaks the format's limits.
+    pub fn entry(&mut self, entry: Entry) -> Result<(), EntryError> {
+        if entry.text.len() > MAX_ENTRY_TEXT {
+            return Err(EntryError::TextTooLong);
+        }
+        if entry.attachments.len() > MAX_ATTACHMENTS {
+            return Err(EntryError::TooManyAttachments);
+        }
+        let bytes = ENTRY_BYTES + entry.text.len() + 32 * entry.attachments.len();
+        self.room_in(Class::P0, entry.mono_ms, bytes, 1)
+            .entries
+            .push(entry);
+        Ok(())
+    }
+
+    /// The open block of a class, with room for `records` more of at most `bytes` together: the
+    /// one that is open, or a new one when that would take it past a limit.
+    fn room_in(&mut self, class: Class, mono_ms: u64, bytes: usize, records: u32) -> &mut Block {
+        let i = class.index();
+        if !self.fits(class, bytes, records) {
+            self.finish(class);
+        }
+        let open = &mut self.open[i];
+        if open.since.is_none() {
+            open.since = Some(mono_ms);
+            open.bytes = BLOCK_BYTES;
+            open.block.base_mono_ms = mono_ms;
+        }
+        open.bytes += bytes;
+        open.records += records;
+        &mut open.block
+    }
+
+    fn fits(&self, class: Class, bytes: usize, records: u32) -> bool {
+        let open = &self.open[class.index()];
+        open.bytes + bytes <= self.cfg.max_block_bytes
+            && open.records + records <= MAX_FRAME_RECORDS
+    }
+
+    /// Close the open block of a class, if it holds anything.
+    fn finish(&mut self, class: Class) {
+        let i = class.index();
+        let open = &mut self.open[i];
+        if open.since.take().is_some() {
+            (open.bytes, open.records) = (0, 0);
+            let empty = Block::new(self.boot_id, self.cfg.table_version, 0);
+            self.finished[i].push_back(core::mem::replace(&mut open.block, empty));
+        }
+    }
+
+    /// Seal every block that is finished, has been open for its interval or has grown large.
     pub fn tick<S: Storage>(
         &mut self,
         now_ms: u64,
         log: &mut DurableLog<S>,
         sealed: &mut Vec<Sealed>,
     ) -> Result<(), StorageError> {
-        self.recall(log);
-        self.declare_undeclared(now_ms, log, sealed)?;
         for class in Class::ALL {
-            let i = class.index();
-            let due = self.opened_at[i].is_some_and(|opened| {
-                now_ms.saturating_sub(opened) >= self.cfg.seal_ms[i]
-                    || self.approx_bytes[i] >= self.cfg.max_block_bytes
-            });
-            if due {
-                self.seal(class, now_ms, log, sealed)?;
+            let open = &self.open[class.index()];
+            let due = open
+                .since
+                .is_some_and(|since| now_ms.saturating_sub(since) >= self.cfg.seal_ms);
+            if due || open.bytes >= self.cfg.max_block_bytes {
+                self.finish(class);
             }
         }
-        Ok(())
+        self.seal_finished(now_ms, log, sealed)
     }
 
     /// Seal every open block now. Call before a clean stop.
@@ -179,492 +438,643 @@ impl Recorder {
         log: &mut DurableLog<S>,
         sealed: &mut Vec<Sealed>,
     ) -> Result<(), StorageError> {
-        self.recall(log);
-        self.declare_undeclared(now_ms, log, sealed)?;
         for class in Class::ALL {
-            self.seal(class, now_ms, log, sealed)?;
+            self.finish(class);
         }
-        Ok(())
+        self.seal_finished(now_ms, log, sealed)
     }
 
-    /// Declare the losses the log found by reading, and any declaration still owed, then let
-    /// the log trim past them.
-    fn declare_undeclared<S: Storage>(
+    /// Declare what is still to be declared, then write out every finished block, unless the
+    /// time before this boot could not be declared: nothing may be sealed before that.
+    fn seal_finished<S: Storage>(
         &mut self,
         now_ms: u64,
         log: &mut DurableLog<S>,
         sealed: &mut Vec<Sealed>,
     ) -> Result<(), StorageError> {
-        let pending = log.undeclared();
-        self.declare_corrupt(&pending, now_ms, log, sealed)
-    }
-
-    fn declare_corrupt<S: Storage>(
-        &mut self,
-        lost: &[LostRange],
-        now_ms: u64,
-        log: &mut DurableLog<S>,
-        sealed: &mut Vec<Sealed>,
-    ) -> Result<(), StorageError> {
-        let gaps = self.corrupt_gaps(lost, now_ms);
-        // Until a declaration is durable, the log keeps what it names.
-        if let Some(declaration) = self.declare(gaps, now_ms, log)? {
-            sealed.push(declaration);
-            for lost in lost {
-                log.release(*lost);
+        self.recall(log);
+        self.measure_outage(Restart::PowerCut, now_ms, log);
+        self.save_owed(log)?;
+        self.settle(&[], now_ms, log, sealed)?;
+        if !matches!(self.outage, Outage::Declared) {
+            return Ok(());
+        }
+        for class in Class::ALL {
+            while let Some(block) = self.finished[class.index()].pop_front() {
+                self.seal(class, &block, now_ms, log, sealed)?;
             }
         }
         Ok(())
-    }
-
-    /// The gaps that declare `lost` as corrupt. A rotted P0 frame may have been a declaration,
-    /// so with one among them, everything the summary holds is declared again.
-    fn corrupt_gaps(&self, lost: &[LostRange], now_ms: u64) -> Vec<Gap> {
-        let mut gaps: Vec<Gap> = lost
-            .iter()
-            .map(|lost| {
-                self.loss(
-                    GapReason::Corrupt,
-                    lost.class,
-                    now_ms,
-                    lost.first_seq,
-                    lost.count,
-                )
-            })
-            .collect();
-        if lost.iter().any(|lost| lost.class == Class::P0) {
-            gaps.extend(self.summary.gaps.iter().copied());
-        }
-        gaps
     }
 
     fn seal<S: Storage>(
         &mut self,
         class: Class,
+        block: &Block,
         now_ms: u64,
         log: &mut DurableLog<S>,
         sealed: &mut Vec<Sealed>,
     ) -> Result<(), StorageError> {
-        let i = class.index();
-        if self.open[i].is_empty() {
-            return Ok(());
-        }
-        let block = core::mem::replace(
-            &mut self.open[i],
-            Block::new(self.boot_id, self.cfg.table_version),
-        );
-        self.opened_at[i] = None;
-        self.approx_bytes[i] = 0;
-
-        let mut encoded = Vec::new();
-        block.encode(&mut encoded);
-        let hash = block_hash(&encoded);
         let count = block.record_count();
-        let raw_len = encoded.len();
-        // A compressor that is missing or fails must not cost the block: store it as it is.
-        // Each frame records its own compression.
-        let (compression, payload) = match compress(self.cfg.compression, &encoded) {
-            Ok(payload) => (self.cfg.compression, payload),
-            Err(_) => (Compression::None, encoded),
-        };
+        let mut encoded = Vec::new();
+        let writable = block.encode(&mut encoded).is_ok();
+        debug_assert!(writable || holds_a_long_blob(block));
 
         // A block that could never fit must not empty the log on its way to being dropped.
         let usable = log.storage().capacity().saturating_sub(DECLARATION_RESERVE);
-        let frame_len = (HEADER_LEN + payload.len()) as u64;
-        let fits_at_all =
-            raw_len <= MAX_BLOCK_BYTES && payload.len() <= MAX_BLOCK_BYTES && frame_len <= usable;
-        if fits_at_all {
+        let record_len = (OVERHEAD + encoded.len()) as u64;
+        if writable && encoded.len() <= MAX_RECORD_BLOCK && record_len <= usable {
             loop {
-                match log.append(class, compression as u8, hash, count, &payload) {
-                    Ok(first_seq) => {
-                        for def in &block.defines {
-                            self.defined[i].insert(def.local_id, Some(first_seq));
-                        }
+                let failed = match log.append(class, self.boot_id, now_ms, count, &encoded) {
+                    Ok(header) => {
+                        self.sealed_at(class, block, header.first_seq);
                         sealed.push(Sealed {
                             class,
-                            first_seq,
+                            first_seq: header.first_seq,
                             count,
-                            hash,
+                            hash: header.hash,
                         });
                         return Ok(());
                     }
                     Err(StorageError::Full) => {
-                        match self.make_room(class, frame_len, now_ms, log, sealed) {
-                            Ok(true) => {}
-                            Ok(false) => break,
-                            Err(e) => {
-                                let _ = self.drop_block(class, now_ms, &block, count, log, sealed);
-                                return Err(e);
-                            }
+                        match self.make_room(class, record_len, &[], now_ms, log, sealed) {
+                            Ok(Room::Made | Room::Again) => continue,
+                            Ok(Room::None) => break,
+                            Err(e) => e,
                         }
                     }
                     Err(StorageError::TooLarge) => break,
-                    Err(e) => {
-                        // The write failed part-way. The block is lost all the same, and
-                        // has to be accounted for like any other dropped block.
-                        let _ = self.drop_block(class, now_ms, &block, count, log, sealed);
-                        return Err(e);
-                    }
-                }
+                    // The write failed part-way.
+                    Err(e) => e,
+                };
+                // The block is lost, and accounted for like any other that is dropped.
+                let _ = self.drop_block(class, block, now_ms, log, sealed);
+                return Err(failed);
             }
         }
-        self.drop_block(class, now_ms, &block, count, log, sealed)
+        self.drop_block(class, block, now_ms, log, sealed)
+    }
+
+    /// Note where the definitions and values of a block now are.
+    fn sealed_at(&mut self, class: Class, block: &Block, first_seq: u64) {
+        let i = class.index();
+        for def in &block.defines {
+            if let Some(held) = self.defined[i].get_mut(&def.local_id) {
+                held.block = Some(first_seq);
+            }
+        }
+        self.changes[i].sealed(block.columns.iter().map(|c| c.local_id), first_seq);
     }
 
     /// Account for a block that will never be in the log. Its sequence numbers are skipped,
-    /// never reused, so the gap names a range that nothing else occupies; its definitions
-    /// will be written again.
+    /// never reused, so the gap names a range that nothing else occupies. The gap is stored as
+    /// owed first, so that a power cut at any point after leaves either no trace of the block,
+    /// or its gap. If that cannot be stored, nothing is written until it can.
     fn drop_block<S: Storage>(
         &mut self,
         class: Class,
-        now_ms: u64,
         block: &Block,
-        count: u32,
+        now_ms: u64,
         log: &mut DurableLog<S>,
         sealed: &mut Vec<Sealed>,
     ) -> Result<(), StorageError> {
         let i = class.index();
+        let mut lost = Vec::new();
         for def in &block.defines {
-            self.defined[i].remove(&def.local_id);
+            if let Some(held) = self.defined[i].get_mut(&def.local_id) {
+                held.block = None;
+                lost.push(def.local_id);
+            }
         }
-        // `skip` uses the numbers up even when writing the metadata fails, so the gap is
-        // right either way; if it cannot be written now, it is owed.
-        let first_seq = log.next_seq(class);
-        let skipped = log.skip(class, count);
+        self.changes[i].dropped(
+            lost.into_iter()
+                .chain(block.columns.iter().map(|c| c.local_id)),
+        );
+
+        let count = block.record_count();
+        let owed = core::mem::take(&mut self.summary.owed);
+        // Past what is owed already and could not be stored.
+        let first_seq = owed
+            .iter()
+            .filter(|gap| !gap.is_outage() && gap.gap.lost_class == class as u8)
+            .map(Dated::lost_end)
+            .fold(log.next_seq(class), u64::max);
         let gap = self.loss(
             GapReason::BufferEvicted,
             class,
             now_ms,
-            first_seq,
-            u64::from(count),
+            first_seq..first_seq.saturating_add(u64::from(count)),
         );
-        let declared = self.declare(vec![gap], now_ms, log);
-        // A declaration that is durable is reported even when the metadata write failed.
-        if let Ok(Some(declaration)) = declared {
-            sealed.push(declaration);
-        }
-        skipped?;
-        declared.map(|_| ())
+        self.summary.owed = merge(owed.into_iter().chain([gap]));
+        self.unsaved = true;
+        self.save_owed(log)?;
+        self.settle(&[], now_ms, log, sealed)
     }
 
-    /// Make room for a frame of `frame_len` bytes in `class` by evicting whole frames, lowest
-    /// priority first, never from a class above `class`. The loss is declared in a durable
-    /// block before anything is removed, and so is everything owed. Returns `false`, having
-    /// removed nothing, when evicting everything eligible would still not be enough. With a
-    /// `frame_len` of 0 it only makes the reserve whole again, for the owed declaration.
-    fn make_room<S: Storage>(
+    /// Declare whatever is not yet declared: the outage before this boot, `found` and the other
+    /// losses the log found by reading, and what is owed. When there is no room, that is not an
+    /// error: it all stays as it is, for the next try.
+    ///
+    /// Such a declaration frees nothing, so it may use the reserve only down to its last
+    /// `DECLARATION_MAX` bytes, which an eviction's declaration can then always use. Past that,
+    /// it goes out with an eviction, of the classes it names and those below them. An outage is
+    /// of every class.
+    fn settle<S: Storage>(
         &mut self,
-        class: Class,
-        frame_len: u64,
+        found: &[LostRange],
         now_ms: u64,
         log: &mut DurableLog<S>,
         sealed: &mut Vec<Sealed>,
-    ) -> Result<bool, StorageError> {
-        // Room for the frame once the declaration, too, is written.
-        let capacity = log.storage().capacity();
-        let shortfall = (log.used() + frame_len + DECLARATION_RESERVE).saturating_sub(capacity);
-        // Declarations still owed, and rot not yet declared, go out with this one.
-        let pending = log.undeclared();
-        let mut carried = self.corrupt_gaps(&pending, now_ms);
-        carried.extend(self.owed.iter().copied());
-        let mut target = shortfall.max(1);
-        let (plan, declaration) = loop {
-            let (plan, freed) = self.plan_eviction(class, target, log)?;
-            if freed < target {
-                return Ok(false);
+    ) -> Result<(), StorageError> {
+        loop {
+            let (pending, gaps) = self.outstanding(found, now_ms, log);
+            let declaration = self.declaration(gaps.iter().copied(), now_ms);
+            if declaration.is_empty() {
+                return Ok(());
             }
-            let mut gaps = self.eviction_gaps(&plan, now_ms, log)?;
-            gaps.extend(carried.iter().copied());
-            let declaration = self.declaration(gaps);
-            let need = shortfall
-                + declaration
-                    .as_ref()
-                    .map_or(0, |(encoded, _)| (HEADER_LEN + encoded.len()) as u64);
-            if freed >= need {
-                break (plan, declaration);
+            let room = log.storage().capacity().saturating_sub(DECLARATION_MAX);
+            if log.used() + size(&declaration) > room {
+                let class = Class::ALL
+                    .into_iter()
+                    .find(|class| gaps.iter().any(|gap| gap.gap.lost_class == *class as u8))
+                    .unwrap_or(Class::P2);
+                match self.make_room(class, 0, found, now_ms, log, sealed)? {
+                    Room::Again => continue,
+                    Room::Made | Room::None => return Ok(()),
+                }
             }
-            // The declaration grew with the frames it names: plan for it and try again.
-            target = need;
-        };
-        if let Some((encoded, count)) = declaration {
-            match self.write_declaration(&encoded, count, log) {
-                Ok(declared) => sealed.push(declared),
-                // No room even for the declaration: nothing may be evicted undeclared.
-                Err(StorageError::Full) => return Ok(false),
-                Err(e) => return Err(e),
-            }
-            self.owed.clear();
-            for lost in pending {
-                log.release(lost);
-            }
+            return match self.write_declaration(&declaration, log, sealed) {
+                Ok(()) => {
+                    self.settled(&pending, log);
+                    Ok(())
+                }
+                Err(StorageError::Full) => Ok(()),
+                Err(e) => Err(e),
+            };
         }
-        for (victim, frames) in &plan {
-            let lost = log.evict_through(*victim, frames[frames.len() - 1].next_offset)?;
-            self.forget_definitions(lost);
-        }
-        Ok(true)
     }
 
-    /// The oldest frames to evict, per class, until together they free `target` bytes or
-    /// nothing eligible is left; and how many bytes they free.
-    fn plan_eviction<S: Storage>(
+    /// Everything to declare now but an eviction: the losses found by reading, and those
+    /// together with what they carried, the outage before this boot and what is owed.
+    fn outstanding<S: Storage>(
         &self,
-        class: Class,
-        target: u64,
-        log: &DurableLog<S>,
-    ) -> Result<(EvictionPlan, u64), StorageError> {
-        let mut plan = Vec::new();
-        let mut freed = 0;
-        for victim in Class::ALL.into_iter().rev() {
-            if victim.index() < class.index() || freed >= target {
-                break;
-            }
-            let start = log.storage().start(victim);
-            let frames = log.front_frames(victim, target - freed)?;
-            if let Some(last) = frames.last() {
-                freed += last.next_offset - start;
-                plan.push((victim, frames));
-            }
-        }
-        Ok((plan, freed))
-    }
-
-    /// What evicting `plan` loses: each class's range, and the losses that evicted P0 frames
-    /// declared, which would otherwise go with them.
-    fn eviction_gaps<S: Storage>(
-        &self,
-        plan: &[(Class, Vec<FrameRef>)],
+        found: &[LostRange],
         now_ms: u64,
         log: &DurableLog<S>,
-    ) -> Result<Vec<Gap>, StorageError> {
+    ) -> (Vec<LostRange>, Vec<Dated>) {
+        let mut pending = log.undeclared();
+        pending.extend(found);
+        let mut gaps = self.corrupt_gaps(&pending, now_ms);
+        gaps.extend(self.summary.owed.iter().copied());
+        if let Outage::Undeclared(outage) = self.outage {
+            gaps.push(outage);
+        }
+        (pending, gaps)
+    }
+
+    /// What `outstanding` gave is durable: the log may trim past it.
+    fn settled<S: Storage>(&mut self, pending: &[LostRange], log: &mut DurableLog<S>) {
+        for lost in pending {
+            log.release(*lost);
+            self.forget(lost.class, lost.first_seq..lost.end_seq());
+        }
+        self.outage = Outage::Declared;
+        if !self.summary.owed.is_empty() {
+            self.summary.owed.clear();
+            // Should this fail, the next boot declares it once more.
+            let _ = self.summary.store(log.storage_mut());
+        }
+    }
+
+    /// The gaps that declare `lost` as corrupt. A rotted P0 record may have been a declaration,
+    /// so what it carried is declared again.
+    fn corrupt_gaps(&self, lost: &[LostRange], now_ms: u64) -> Vec<Dated> {
         let mut gaps = Vec::new();
-        for (victim, frames) in plan {
-            // From the front of the class, so a rotted frame before the first one found is
+        // A gap that names no record would read as an outage.
+        for lost in lost.iter().filter(|lost| lost.count > 0) {
+            let range = lost.first_seq..lost.end_seq();
+            gaps.push(self.loss(GapReason::Corrupt, lost.class, now_ms, range));
+            if lost.class == Class::P0 {
+                gaps.extend(self.summary.carried_in(lost.first_seq, lost.end_seq()));
+            }
+        }
+        gaps
+    }
+
+    /// Make room for a record of `record_len` bytes in `class` by evicting whole records, lowest
+    /// priority first, never from a class above `class`. The loss is declared in durable
+    /// blocks before anything is removed, and so is everything else not yet declared. Evicting
+    /// everything eligible may still not be enough. With a `record_len` of 0 it only makes the
+    /// reserve whole again, for a declaration that frees nothing.
+    fn make_room<S: Storage>(
+        &mut self,
+        class: Class,
+        record_len: u64,
+        found: &[LostRange],
+        now_ms: u64,
+        log: &mut DurableLog<S>,
+        sealed: &mut Vec<Sealed>,
+    ) -> Result<Room, StorageError> {
+        // The gaps held P0 records carry, once they have been read.
+        let mut held: Option<Vec<(u64, Dated)>> = None;
+        loop {
+            // Room for the record once the declaration, too, is written.
+            let capacity = log.storage().capacity();
+            let shortfall =
+                (log.used() + record_len + DECLARATION_RESERVE).saturating_sub(capacity);
+            let (pending, outstanding) = self.outstanding(found, now_ms, log);
+            let mut target = shortfall.max(1);
+            let (plan, declaration) = loop {
+                let (plan, freed) = plan_eviction(class, target, log)?;
+                if freed < target {
+                    return Ok(Room::None);
+                }
+                let mut gaps = self.eviction_gaps(&plan, now_ms, log)?;
+                gaps.extend(outstanding.iter().copied());
+                if let Some(held) = &held {
+                    // A record that stays and can be read says it already.
+                    let kept_from = plan
+                        .iter()
+                        .find(|eviction| eviction.class == Class::P0)
+                        .map_or(0, |eviction| eviction.end_seq);
+                    gaps.retain(|gap| !says(held, kept_from, gap));
+                }
+                let declaration = self.declaration(gaps, now_ms);
+                let need = shortfall + size(&declaration);
+                if freed >= need {
+                    break (plan, declaration);
+                }
+                // The declaration grew with the records it names: plan for it and try again.
+                target = need;
+            };
+            let wrote = if log.used() + size(&declaration) > capacity {
+                Err(StorageError::Full)
+            } else {
+                self.write_declaration(&declaration, log, sealed)
+            };
+            match wrote {
+                Ok(()) => {}
+                Err(StorageError::Full) if held.is_none() => {
+                    // Earlier tries used the reserve up: they wrote their declaration, and
+                    // failed or lost power before they evicted. Evict what those name, and say
+                    // nothing again that they said.
+                    let gaps = held_gaps(log)?;
+                    if self.evict_declared(class, &gaps, log)? {
+                        return Ok(Room::Again);
+                    }
+                    held = Some(gaps);
+                    continue;
+                }
+                // Nothing may be evicted undeclared.
+                Err(StorageError::Full) => return Ok(Room::None),
+                Err(e) => return Err(e),
+            }
+            self.settled(&pending, log);
+            // Rot at the end of P0 has the declaration right behind it, and the append may have
+            // cut the remains of a failed one: never evict into it.
+            let declared_at = log.storage().end(Class::P0) - size(&declaration);
+            for eviction in &plan {
+                let limit = match eviction.class {
+                    Class::P0 => declared_at,
+                    class => log.storage().end(class),
+                };
+                let through = eviction.through.min(limit);
+                self.evict(eviction.class, through, eviction.end_seq, log)?;
+            }
+            return Ok(Room::Made);
+        }
+    }
+
+    /// Remove the front of a class through an offset, up to a sequence. Its loss is declared.
+    fn evict<S: Storage>(
+        &mut self,
+        class: Class,
+        through: u64,
+        end_seq: u64,
+        log: &mut DurableLog<S>,
+    ) -> Result<(), StorageError> {
+        // Before the removal, which can fail after the records are gone. What rotted in front of
+        // the first record goes too.
+        self.forget(class, log.front_seq(class)..end_seq);
+        log.evict_through(class, through)?;
+        Ok(())
+    }
+
+    /// Evict the oldest records of `class` and the classes below it that `held` declares lost
+    /// already, as long as everything a P0 record among them carries is said by a later one.
+    /// Returns whether there were any.
+    fn evict_declared<S: Storage>(
+        &mut self,
+        class: Class,
+        held: &[(u64, Dated)],
+        log: &mut DurableLog<S>,
+    ) -> Result<bool, StorageError> {
+        let mut evicted = false;
+        for victim in victims(class) {
+            let mut declared = false;
+            let mut offset = log.storage().start(victim);
+            let mut seq = log.front_seq(victim);
+            for record in &log.front_records(victim, u64::MAX)? {
+                // Bytes stepped over are a record that rotted, which has to be declared too.
+                let whole = record.offset == offset;
+                let from = if whole { record.header.first_seq } else { seq };
+                let from = from.min(record.header.first_seq);
+                let end = record.header.end_seq();
+                let mut gaps = Vec::new();
+                gaps.push(self.loss(GapReason::BufferEvicted, victim, 0, from..end));
+                if victim == Class::P0 {
+                    match carried_gaps(log, record)? {
+                        Some(carried) if whole => gaps.extend(carried),
+                        _ => gaps.extend(self.summary.carried_in(from, end)),
+                    }
+                }
+                let later = if victim == Class::P0 { end } else { 0 };
+                if !gaps.iter().all(|gap| says(held, later, gap)) {
+                    break;
+                }
+                declared = true;
+                (offset, seq) = (record.next_offset, end);
+            }
+            if declared {
+                self.evict(victim, offset, seq, log)?;
+                evicted = true;
+            }
+        }
+        Ok(evicted)
+    }
+
+    /// What evicting `plan` loses: each class's range, and the gaps that evicted P0 records
+    /// carry, which would otherwise go with them.
+    fn eviction_gaps<S: Storage>(
+        &self,
+        plan: &[Eviction],
+        now_ms: u64,
+        log: &DurableLog<S>,
+    ) -> Result<Vec<Dated>, StorageError> {
+        let mut gaps = Vec::new();
+        for eviction in plan {
+            // From the front of the class, so a rotted record before the first one found is
             // declared too.
-            let first = log.front_seq(*victim).min(frames[0].first_seq);
-            let end = frames[frames.len() - 1].end_seq();
-            gaps.push(self.loss(
-                GapReason::BufferEvicted,
-                *victim,
-                now_ms,
-                first,
-                end - first,
-            ));
-            if *victim != Class::P0 {
+            let class = eviction.class;
+            let first = eviction.records.first();
+            let first_seq = first.map_or(eviction.end_seq, |first| first.header.first_seq);
+            let mut seq = log.front_seq(class).min(first_seq);
+            // A gap that names no record would read as an outage.
+            if seq == eviction.end_seq {
                 continue;
             }
-            // Bytes before or between the frames found are a frame whose header rotted.
-            let mut unreadable = frames[0].offset != log.storage().start(Class::P0)
-                || frames
-                    .windows(2)
-                    .any(|pair| pair[0].next_offset != pair[1].offset);
-            for frame in frames {
-                match carried_gaps(log, frame)? {
+            let range = seq..eviction.end_seq;
+            gaps.push(self.loss(GapReason::BufferEvicted, class, now_ms, range));
+            if class != Class::P0 {
+                continue;
+            }
+            // A P0 record that cannot be read may have been a declaration: what it carried is
+            // lost with it, so it is declared again from the summary.
+            for record in &eviction.records {
+                let header = &record.header;
+                if header.first_seq > seq {
+                    gaps.extend(self.summary.carried_in(seq, header.first_seq));
+                }
+                seq = header.end_seq();
+                match carried_gaps(log, record)? {
                     Some(carried) => gaps.extend(carried),
                     None => {
-                        unreadable = true;
-                        gaps.push(self.loss(
-                            GapReason::Corrupt,
-                            Class::P0,
-                            now_ms,
-                            frame.first_seq,
-                            u64::from(frame.count),
-                        ));
+                        let range = header.first_seq..header.end_seq();
+                        gaps.push(self.loss(GapReason::Corrupt, Class::P0, now_ms, range));
+                        gaps.extend(self.summary.carried_in(header.first_seq, header.end_seq()));
                     }
                 }
             }
-            // An unreadable P0 frame may have been a declaration: what it carried is lost with
-            // it, so declare again what the summary holds.
-            if unreadable {
-                gaps.extend(self.summary.gaps.iter().copied());
-            }
+            gaps.extend(self.summary.carried_in(seq, eviction.end_seq));
         }
         Ok(gaps)
     }
 
-    /// Seal `gaps` into P0 as a block of their own, so that they are durable before the
-    /// records they name are removed. Gaps still owed from an earlier failure go out with
-    /// these. If the write fails, they are all owed; when it fails only for want of room, that
-    /// is not an error, and `None` says nothing was declared.
-    ///
-    /// Such a declaration frees nothing, so it may use the reserve only down to its last
-    /// `DECLARATION_MAX` bytes, which an eviction's declaration can then always use. Past
-    /// that, it goes out with an eviction, of the classes it names and those below them.
-    fn declare<S: Storage>(
-        &mut self,
-        gaps: Vec<Gap>,
-        now_ms: u64,
-        log: &mut DurableLog<S>,
-    ) -> Result<Option<Sealed>, StorageError> {
-        let mut gaps = merge_gaps(gaps);
-        gaps.append(&mut self.owed);
-        let Some((encoded, count)) = self.declaration(gaps.clone()) else {
-            return Ok(None);
-        };
-        let room = log.storage().capacity().saturating_sub(DECLARATION_MAX);
-        if log.used() + (HEADER_LEN + encoded.len()) as u64 > room {
-            // `make_room` declares what is owed with its eviction, and clears it once durable.
-            self.owed = merge_gaps(gaps);
-            let class = Class::ALL
-                .into_iter()
-                .find(|class| self.owed.iter().any(|gap| gap.lost_class == *class as u8))
-                .unwrap_or(Class::P2);
-            let mut sealed = Vec::new();
-            self.make_room(class, 0, now_ms, log, &mut sealed)?;
-            return Ok(sealed.pop());
-        }
-        match self.write_declaration(&encoded, count, log) {
-            Ok(sealed) => Ok(Some(sealed)),
-            Err(e) => {
-                self.owed = merge_gaps(gaps);
-                if e == StorageError::Full {
-                    Ok(None)
+    /// The records that declare `gaps`, merged and bounded: this boot's first, which holds every
+    /// loss and the outage before this boot, then one for each other boot an outage ended in, as
+    /// its end is on that boot's clock.
+    fn declaration(&self, gaps: impl IntoIterator<Item = Dated>, now_ms: u64) -> Declaration {
+        let mut by_boot = by_block(&merge(gaps), self.boot_id, now_ms);
+        let ours = by_boot
+            .remove(&self.boot_id)
+            .map(|gaps| (self.boot_id, gaps));
+        ours.into_iter()
+            .chain(by_boot)
+            .filter_map(|(boot_id, gaps)| {
+                let sealed_at_ms = if boot_id == self.boot_id {
+                    now_ms
                 } else {
-                    Err(e)
-                }
-            }
-        }
+                    gaps.iter().map(|gap| gap.to_mono_ms).max()?
+                };
+                let dated = |gap: &Gap| Dated {
+                    end_boot: boot_id,
+                    gap: *gap,
+                };
+                let dated = gaps.iter().map(dated).collect();
+                let mut block = Block::new(boot_id, self.cfg.table_version, sealed_at_ms);
+                block.gaps = gaps;
+                let mut encoded = Vec::new();
+                let writable = block.encode(&mut encoded).is_ok();
+                debug_assert!(writable, "a gap ends before it starts, or names no class");
+                writable.then(|| DeclarationRecord {
+                    boot_id,
+                    sealed_at_ms,
+                    count: block.record_count(),
+                    encoded,
+                    gaps: dated,
+                })
+            })
+            .collect()
     }
 
-    /// The encoded block that declares `gaps`, merged, and its record count; `None` if no gap
-    /// names a lost record. Never compressed, so it never depends on a compressor.
-    fn declaration(&self, gaps: Vec<Gap>) -> Option<(Vec<u8>, u32)> {
-        let gaps = merge_gaps(gaps);
-        if gaps.is_empty() {
-            return None;
-        }
-        let mut block = Block::new(self.boot_id, self.cfg.table_version);
-        block.gaps = gaps;
-        let mut encoded = Vec::new();
-        block.encode(&mut encoded);
-        Some((encoded, block.record_count()))
-    }
-
+    /// Append the records of a declaration to P0. When this fails, those before the one that
+    /// failed are durable, and `sealed` has them, but nothing may be destroyed yet.
     fn write_declaration<S: Storage>(
         &mut self,
-        encoded: &[u8],
-        count: u32,
+        declaration: &Declaration,
         log: &mut DurableLog<S>,
-    ) -> Result<Sealed, StorageError> {
-        let hash = block_hash(encoded);
-        // The summary goes first: a declaration it does not cover could rot unrecoverably.
-        // If the append then fails, the summary names losses no declaration does, which only
+        sealed: &mut Vec<Sealed>,
+    ) -> Result<(), StorageError> {
+        if declaration.is_empty() {
+            return Ok(());
+        }
+        // The summary goes first: a declaration it does not cover could rot unrecoverably. If an
+        // append then fails, the summary names gaps that no record carries, which only
         // over-reports.
         let mut summary = self.summary.clone();
-        if log.backed_up_next(Class::P0) >= summary.carrier_end {
-            // Every declaration it covered is backed up: the server has their gaps.
-            summary.gaps.clear();
+        // The server has what is backed up, and what is evicted was declared again before.
+        summary.trim(log.backed_up_next(Class::P0).max(log.front_seq(Class::P0)));
+        let mut carrier_seq = log.next_seq(Class::P0);
+        for record in declaration {
+            summary.add(carrier_seq, &record.gaps);
+            carrier_seq = carrier_seq.saturating_add(u64::from(record.count));
         }
-        if let Ok(block) = Block::decode(encoded) {
-            summary.gaps.extend(block.gaps);
-            summary.gaps = merge_gaps(core::mem::take(&mut summary.gaps));
-        }
-        summary.carrier_end = log.next_seq(Class::P0) + u64::from(count);
-        // A retry of a declaration whose append failed covers nothing new: no second write.
+        // Trying the same declaration again covers nothing new: no second write.
         if summary != self.summary {
             summary.store(log.storage_mut())?;
             self.summary = summary;
         }
-        let first_seq = log.append_declaration(Compression::None as u8, hash, count, encoded)?;
-        Ok(Sealed {
-            class: Class::P0,
-            first_seq,
-            count,
-            hash,
-        })
+        for record in declaration {
+            let header = log.append_declaration(
+                record.boot_id,
+                record.sealed_at_ms,
+                record.count,
+                &record.encoded,
+            )?;
+            sealed.push(Sealed {
+                class: Class::P0,
+                first_seq: header.first_seq,
+                count: record.count,
+                hash: header.hash,
+            });
+        }
+        Ok(())
     }
 
-    /// A gap naming `count` records of `class` from `first_seq`, lost now.
+    /// A gap that names the records of `class` in `range`, lost now.
     fn loss(
         &self,
         reason: GapReason,
         class: Class,
         now_ms: u64,
-        first_seq: u64,
-        count: u64,
-    ) -> Gap {
-        Gap {
-            reason,
-            lost_class: class as u8,
-            from_boot: self.boot_id,
-            from_mono_ms: now_ms,
-            to_mono_ms: now_ms,
-            lost_first_seq: first_seq,
-            lost_records: count,
+        range: core::ops::Range<u64>,
+    ) -> Dated {
+        Dated {
+            end_boot: self.boot_id,
+            gap: Gap {
+                reason,
+                lost_class: class as u8,
+                from_boot: self.boot_id,
+                from_mono_ms: now_ms,
+                to_mono_ms: now_ms,
+                lost_first_seq: range.start,
+                lost_records: range.end - range.start,
+            },
         }
     }
 
-    /// Definitions carried by an evicted block never reached the server: write them again.
-    fn forget_definitions(&mut self, lost: LostRange) {
-        let range = lost.first_seq..lost.first_seq.saturating_add(lost.count);
-        self.defined[lost.class.index()]
-            .retain(|_, at| !at.is_some_and(|seq| range.contains(&seq)));
+    /// Records in `lost` will not reach the server. The definitions they held are written again,
+    /// and the next sample of each signal in them is recorded whatever its value.
+    fn forget(&mut self, class: Class, lost: core::ops::Range<u64>) {
+        let i = class.index();
+        let mut undefined = Vec::new();
+        for (id, held) in &mut self.defined[i] {
+            if held.block.is_some_and(|seq| lost.contains(&seq)) {
+                held.block = None;
+                undefined.push(*id);
+            }
+        }
+        self.changes[i].dropped(undefined);
+        self.changes[i].forget(lost);
     }
 }
 
-/// The gaps naming lost records that a P0 frame carries, or `None` if it cannot be read.
+/// The definition as a block can hold it with a value of `value_type`: a column and its
+/// definition agree on the type, and only a float has a scale, within the format's bounds.
+fn writable(def: &Define, value_type: ValueType) -> Cow<'_, Define> {
+    let float = matches!(value_type, ValueType::F32 | ValueType::F64);
+    let scale = def
+        .scale
+        .filter(|scale| float && (-MAX_SCALE..=MAX_SCALE).contains(scale));
+    if def.value_type == value_type && def.scale == scale {
+        return Cow::Borrowed(def);
+    }
+    Cow::Owned(Define {
+        value_type,
+        scale,
+        ..def.clone()
+    })
+}
+
+fn holds_a_long_blob(block: &Block) -> bool {
+    let mut samples = block.columns.iter().flat_map(|column| &column.samples);
+    samples.any(|(_, value)| matches!(value, Value::Blob(bytes) if bytes.len() > MAX_BLOB))
+}
+
+/// Bytes a declaration takes in the log.
+fn size(declaration: &Declaration) -> u64 {
+    let record = |record: &DeclarationRecord| (OVERHEAD + record.encoded.len()) as u64;
+    declaration.iter().map(record).sum()
+}
+
+/// The classes that may give way to a record of `class`, the first to go first.
+fn victims(class: Class) -> impl Iterator<Item = Class> {
+    let from = class.index();
+    Class::ALL
+        .into_iter()
+        .rev()
+        .filter(move |victim| victim.index() >= from)
+}
+
+/// The oldest records to evict, per class, until together they free `target` bytes or nothing
+/// eligible is left; and how many bytes they free.
+fn plan_eviction<S: Storage>(
+    class: Class,
+    target: u64,
+    log: &DurableLog<S>,
+) -> Result<(EvictionPlan, u64), StorageError> {
+    let mut plan = Vec::new();
+    let mut freed = 0;
+    for victim in victims(class) {
+        if freed >= target {
+            break;
+        }
+        let start = log.storage().start(victim);
+        let records = log.front_records(victim, target - freed)?;
+        let (mut through, mut end_seq) = records
+            .last()
+            .map_or((start, 0), |last| (last.next_offset, last.header.end_seq()));
+        // Every record that reads is not enough: what rotted after them goes too. The class is
+        // then empty, up to its next number.
+        let end = log.storage().end(victim);
+        if freed + (through - start) < target && through < end {
+            (through, end_seq) = (end, log.next_seq(victim));
+        }
+        if through > start {
+            freed += through - start;
+            plan.push(Eviction {
+                class: victim,
+                records,
+                through,
+                end_seq,
+            });
+        }
+    }
+    Ok((plan, freed))
+}
+
+/// The gaps a P0 record carries, or `None` if it cannot be read.
 fn carried_gaps<S: Storage>(
     log: &DurableLog<S>,
-    frame: &FrameRef,
-) -> Result<Option<Vec<Gap>>, StorageError> {
-    let Some(payload) = log.read_payload(Class::P0, frame)? else {
+    record: &RecordRef,
+) -> Result<Option<Vec<Dated>>, StorageError> {
+    let Some(encoded) = log.read_block(Class::P0, record)? else {
         return Ok(None);
     };
-    let block = Compression::from_u8(frame.compression)
-        .and_then(|compression| decompress(compression, &payload, MAX_BLOCK_BYTES).ok())
-        .and_then(|raw| Block::decode(&raw).ok());
-    Ok(block.map(|block| {
-        block
-            .gaps
-            .into_iter()
-            .filter(|gap| gap.lost_records > 0)
-            .collect()
-    }))
+    let Ok(block) = Block::decode_bounded(&encoded, MAX_FRAME_RECORDS) else {
+        return Ok(None);
+    };
+    let end_boot = block.boot_id;
+    let dated = |gap| Dated { end_boot, gap };
+    Ok(Some(block.gaps.into_iter().map(dated).collect()))
 }
 
-/// Merge gaps of the same class and reason whose ranges touch or overlap. If more than
-/// `MAX_DECLARED_GAPS` remain, each class collapses to one gap over everything it lost,
-/// which may name records that were not lost: over-reporting is allowed, a missing gap is not.
-fn merge_gaps(mut gaps: Vec<Gap>) -> Vec<Gap> {
-    gaps.retain(|gap| gap.lost_records > 0);
-    gaps.sort_by_key(|gap| (gap.lost_class, gap.reason as u8, gap.lost_first_seq));
-    let mut merged: Vec<Gap> = Vec::new();
-    for gap in gaps {
-        if let Some(last) = merged.last_mut()
-            && last.lost_class == gap.lost_class
-            && last.reason == gap.reason
-            && gap.lost_first_seq <= last.lost_first_seq.saturating_add(last.lost_records)
-        {
-            absorb(last, &gap);
-            continue;
-        }
-        merged.push(gap);
+/// Every gap the readable P0 records carry, with the first sequence of its record.
+fn held_gaps<S: Storage>(log: &DurableLog<S>) -> Result<Vec<(u64, Dated)>, StorageError> {
+    let mut held = Vec::new();
+    for record in log.front_records(Class::P0, u64::MAX)? {
+        let carried = carried_gaps(log, &record)?.unwrap_or_default();
+        held.extend(
+            carried
+                .into_iter()
+                .map(|gap| (record.header.first_seq, gap)),
+        );
     }
-    if merged.len() <= MAX_DECLARED_GAPS {
-        return merged;
-    }
-    let mut collapsed: Vec<Gap> = Vec::new();
-    for gap in merged {
-        match collapsed
-            .iter_mut()
-            .find(|c| c.lost_class == gap.lost_class)
-        {
-            Some(c) => absorb(c, &gap),
-            None => collapsed.push(Gap {
-                reason: GapReason::BufferEvicted,
-                ..gap
-            }),
-        }
-    }
-    collapsed
+    Ok(held)
 }
 
-/// Widen `into` to cover `gap` as well.
-fn absorb(into: &mut Gap, gap: &Gap) {
-    let end = (into.lost_first_seq.saturating_add(into.lost_records))
-        .max(gap.lost_first_seq.saturating_add(gap.lost_records));
-    into.lost_first_seq = into.lost_first_seq.min(gap.lost_first_seq);
-    into.lost_records = end - into.lost_first_seq;
-    into.from_mono_ms = into.from_mono_ms.min(gap.from_mono_ms);
-    into.to_mono_ms = into.to_mono_ms.max(gap.to_mono_ms);
+/// Whether one of `held` in a record from `from_seq` on says at least what `gap` does.
+fn says(held: &[(u64, Dated)], from_seq: u64, gap: &Dated) -> bool {
+    held.iter()
+        .any(|(seq, held)| *seq >= from_seq && held.covers(gap))
 }
