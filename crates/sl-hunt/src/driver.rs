@@ -33,6 +33,10 @@ pub use crate::op::GRANT;
 pub const HEAL_ROUNDS: usize = 8;
 /// Exchanges one pump may take before it counts as a livelock.
 const MAX_PUMP: usize = 10_000;
+/// What a device records in a round of a `SlowRead`, enough to seal a block, and in how many
+/// rounds. The rest of the rounds drain the link.
+const SLOW_READ_SECONDS: u32 = 5;
+const SLOW_READ_RECORDS: u32 = 24;
 
 /// The kinds `Fleet` and `Pin` choose from, by `kind % 3`.
 pub const RELEASE_KINDS: [ArtifactKind; 3] = [
@@ -1211,13 +1215,18 @@ impl<S: ProtocolServer> Driver<S> {
         self.livelock = Some(i);
     }
 
-    /// The device sends whatever its credit allows and reads one message from the server per
-    /// round, so Credits queue on the link while it spends what it has. A server that can
+    /// The device sends whatever its credit allows, in the first rounds a new block per class each
+    /// time without waiting for company, and reads one message from the server per round, so Credits queue on the
+    /// link while it spends what it has. A server that can
     /// hold its commits holds them throughout, applying them every `release` rounds and at
     /// the end, so Credits come back in bursts behind a commit backlog.
     fn slow_read(&mut self, i: usize, rounds: u32, release: u32) {
         let held = self.server.inject(Fault::CommitDelay { ops: u32::MAX });
         for round in 1..=rounds {
+            if round <= SLOW_READ_RECORDS && self.links[i].is_open() {
+                self.devices[i].record(SLOW_READ_SECONDS);
+                self.devices[i].send_now();
+            }
             let up = self.deliver_up(i, usize::MAX);
             if held && round % release.max(1) == 0 {
                 self.server.inject(Fault::CommitRelease);

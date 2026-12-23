@@ -64,7 +64,7 @@ pub enum Op {
     /// Gateway only: the process dies. Core state is dropped and devices are loaded again at
     /// their next Hello; commits on their way land (`keep`) or not. Every session drops.
     GatewayCrash { keep: bool },
-    /// Credits in flight: the device sends all it may and reads one message from the server
+    /// Credits in flight: the device records, sends all it may at once and reads one message from the server
     /// per round, for `rounds` rounds, while the gateway holds its commits and applies them
     /// every `release` rounds and at the end. The server's Credits queue on the link while
     /// the device spends what it has. Gateway only, because it holds commits; on the
@@ -316,9 +316,9 @@ pub struct Scenario {
 
 /// Upload allowance the server grants per class at the start of a session.
 pub const GRANT: [u64; 3] = [64 * 1024; 3];
-/// The credit profile's allowance per class: two frames of the least a frame is charged, so that
-/// a device runs it down within a poll.
-pub const CREDIT_GRANT: u64 = 2 * MIN_FRAME_CHARGE;
+/// The credit profile's allowance per class: one and a half times the least a frame is charged,
+/// so that two small frames take a device from credit to below zero.
+pub const CREDIT_GRANT: u64 = MIN_FRAME_CHARGE + MIN_FRAME_CHARGE / 2;
 
 /// Most devices a scenario may reach through `CloneDevice`.
 pub const MAX_DEVICES: usize = 6;

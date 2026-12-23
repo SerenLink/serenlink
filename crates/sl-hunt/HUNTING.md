@@ -46,18 +46,19 @@ $H shrink --profile everything --seed 42 --differential --id DIFF-001
   faults and means nothing on the reference server. Its restores, clones and crashes make almost every scenario non-quiet, so
   `gateway-quiet` holds delayed and failed commits with nothing that may raise an alert, and
   checks `UnexpectedAlert`.
-  `credit` puts Credits in flight. Its `SlowRead` op has the device send all its credit allows
-  and read one server message per round, while the gateway holds its commits and applies them
-  every few rounds, so Credits queue on the link behind a commit backlog. The grant is 1 KiB a
-  class (`CREDIT_GRANT`; every other profile has 64 KiB), so a device runs it down within a few
-  frames. Every op in the profile is honest (`driver::honest`): no power cut, reboot, corruption,
-  restore, clone, state change, failed commit, crash or byzantine op, so nothing may make a
-  batch unacceptable, and `CreditClose` is checked. `SlowRead` holds commits, so it is a
-  gateway-only op and the differential skips every seed that holds one. On `ref`, which commits
-  at once, it runs the same exchange with no backlog. With an early credit fault put back
-  (the device and the gateway each charging `min(len, balance)`), 23% of seeds 0..300 fail
-  `CreditClose:SlowRead`, and a few more `CreditClose:Pump`. Putting it back in the gateway alone
-  shows nothing: the device must drift too.
+  `credit` puts Credits in flight. In its `SlowRead` op the device seals a block per class in
+  each of the first rounds and sends all its credit allows at once, and reads one server message
+  per round, while the gateway holds its commits and applies them every few rounds, so Credits
+  queue on the link behind a commit backlog. The grant is 6 KiB a class (`CREDIT_GRANT`, one and
+  a half times the least a frame is charged; every other profile has 64 KiB), so two small frames
+  take a device below zero. Every op in the profile is honest (`driver::honest`): no power cut,
+  reboot, corruption, restore, clone, state change, failed commit, crash or byzantine op, so
+  nothing may make a frame unacceptable, and `CreditClose` is checked. `SlowRead` holds commits,
+  so it is a gateway-only op and the differential skips every seed that holds one. On `ref`,
+  which commits at once, it runs the same exchange with no backlog. With a device that spends a
+  frame's length where the gateway takes `frame_charge`, every seed of 0..60 fails
+  `CreditClose:SlowRead`. A fault that shows only between frames of different charges does not
+  show here, since nearly every frame in the hunt costs the minimum.
   `server-identity`: impostors (`Relay`, `ForgedServer`): a device never gets past
   `AwaitChallenge` with a server that has not proved its identity on that channel
   (`ImpostorAccepted`). A `Relay` forwards every message unchanged between two TLS channels
@@ -152,13 +153,13 @@ $H shrink --profile everything --seed 42 --differential --id DIFF-001
 | Name | Meaning |
 |---|---|
 | `Phantom` | the server stores a block no device made |
-| `Duplicate` | the server stores a block twice |
+| `Duplicate` | the server stores a block twice. A block is told by its first sequence and its hash: two boots can seal the same bytes |
 | `OutOfOrder` | the server stores one device's blocks out of order (identities without clones) |
 | `StoreShrank` | stored blocks disappeared without a restore |
 | `MarkRegressed` | `committed_next` fell within one epoch, without a restore. The epoch is the server's: a gateway can commit one whose Welcome never went out |
 | `PrematureTrim` | a block left a device's readable log while no backup held it, and no gap ever declared it; the op kind is where it vanished |
 | `SilentLoss` | after the heal, a block is on neither server nor device and no gap declares it |
-| `Undelivered` | after the heal, a block is still on a device and not on the server |
+| `Undelivered` | after the heal, a block is still on a device and not on the server. A block in a frame the server set aside in quarantine counts as delivered here and in `SilentLoss`: the server has the bytes |
 | `UnexpectedAlert` | alerts in a scenario with no clone, corruption, restore, byzantine op or gateway crash. `Relay` and `ForgedServer` are deliberately not on that list: a scenario holding them stays quiet, so any alert they cause surfaces. In the control profile, also an artifact alert that no forged op, power cut or failed deferred apply explains |
 | `Diverged` | (`--differential` only) the two servers sent a device different bytes, or disagree about the oracle's verdict, marks, epochs, stored blocks or alerts |
 | `Panic` | something panicked; the detail is the message |
@@ -166,7 +167,7 @@ $H shrink --profile everything --seed 42 --differential --id DIFF-001
 | `ImpostorAccepted` | a device whose current connection is an impostor's (`Relay`, `ForgedServer`) is past `AwaitChallenge`: it took a server that never proved its identity on that channel |
 | `BadApply` | a device's sink applied something that does not verify under the trust store it held before or after the op (a forged signature, another device's configuration), is not newer than the last apply of its kind, was never published, or has another body than the one published; or its trust anchor holds a store that is neither the baseline nor one published, or older than the one it held |
 | `OfferStuck` | in the heal's last round, a device connected and active was last offered something other than the driver's ops say, or does not run, of some kind, the version that Offer holds, and has not deferred that apply |
-| `CreditClose` | in an honest scenario (`driver::honest`: only `Record`, `Flush`, `Connect`, `Deliver`, `Pump`, `Cut`, `JumpClock`, `Backup`, `CommitDelay`, `SlowRead`), the server closed a session in answer to a batch: it lost count of a device's credit |
+| `CreditClose` | in an honest scenario (`driver::honest`: only `Record`, `Flush`, `Connect`, `Deliver`, `Pump`, `Cut`, `JumpClock`, `Backup`, `CommitDelay`, `SlowRead`), the server closed a session in answer to a frame: it lost count of a device's credit |
 
 "Declared" means a `Gap` record stored on the server, from that device id, names the class and a
 sequence range covering the block. Gap ranges carry no epoch, so in a scenario that crosses an
@@ -242,14 +243,15 @@ Severity order: `data-loss` > `duplicate` > `wedge` (delivery stops) > `panic` >
 
 **link**
 - The `link` profile at volume.
-- Targeted cuts at every message boundary of a handshake plus a three-batch upload, both
+- Targeted cuts at every message boundary of a handshake plus a three-frame upload, both
   directions, combined with `Backup` and `Restore`.
 - Credit edge cases: a frame larger than the grant, a credit of exactly one frame.
 
 **storage**
 - A power cut at every byte offset across seal, ack, trim and metadata write.
-- Corruption of every frame header field.
-- Capacities from one block to four, forcing eviction in every class order.
+- Corruption of every field of a record's header and trailer.
+- Capacities from twice the declaration reserve, the least a store may have, to a few records
+  more, forcing eviction in every class order.
 - Compression `None` against `Zstd`.
 
 **adversary**
@@ -257,20 +259,20 @@ Severity order: `data-loss` > `duplicate` > `wedge` (delivery stops) > `panic` >
 - A hostile server: forged Acks (over-claim, backed above committed, marks inside holes),
   Welcomes with wrong chains, Rewinds to odd places.
 - A hostile device against `RefServer`: oversized claims, bad versions, a Resync at the wrong
-  time, batches without credit.
+  time, frames without credit.
 - The `byzantine` profile.
 
 **identity**
 - Clones at every point in the life cycle: before the first upload, after it, mid-session,
   after a restore.
 - Two clones alternating sessions.
-- Epoch churn combined with restore and a rotted newest frame.
+- Epoch churn combined with restore and a rotted newest record.
 
 **gateway**
 - `--differential` over every profile but `gateway` and `gateway-quiet`, at the close-out seed
   ranges.
 - The `gateway` and `gateway-quiet` profiles at volume on `--server gateway`.
-- Hand-built scenarios: a crash at every op boundary of a handshake plus a three-batch upload,
+- Hand-built scenarios: a crash at every op boundary of a handshake plus a three-frame upload,
   with commits held, kept and lost; a failed commit at each of those boundaries.
 - `cargo mutants -p sl-server-core`, survivors killed or judged.
 
@@ -282,7 +284,8 @@ Severity order: `data-loss` > `duplicate` > `wedge` (delivery stops) > `panic` >
 
 ## Leads from building the harness
 
-These failures showed up while the harness was being built. The first four were filed in round 1
+These failures showed up while the harness was being built. They date from format 1, and
+speak of its batches. The first four were filed in round 1
 (STOR-001 to STOR-004) and are fixed. The last was filed as ADV-003 and ADV-004 and is fixed too.
 They stay listed so their signatures are recognised if they return.
 
