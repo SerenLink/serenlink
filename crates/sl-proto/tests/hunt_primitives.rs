@@ -1,12 +1,12 @@
 //! Tests written to kill cargo-mutants survivors in `sl-proto`: every enum tag decodes to
-//! its own variant, the block size limit, column accessors, and the build without zstd.
+//! its own variant, the block size limit, and the build without zstd.
 
-use sl_proto::block::{Block, MAX_BLOCK_BYTES};
 use sl_proto::compress::{Compression, compress, decompress};
 use sl_proto::error::DecodeError;
 use sl_proto::ids::Class;
-use sl_proto::record::{AnchorSource, Define, Gap, GapReason, Kind, TimeAnchor};
-use sl_proto::value::{Value, ValueType};
+use sl_proto::record::{AnchorSource, Gap, GapReason, Kind};
+use sl_proto::v2::block::{Block, Define, Leap, MAX_BLOCK_BYTES, TimeAnchor};
+use sl_proto::value::ValueType;
 
 #[test]
 fn every_class_tag_decodes_to_its_class() {
@@ -74,7 +74,7 @@ fn every_record_tag_decodes_to_its_variant() {
 
 #[test]
 fn a_block_with_every_record_variant_round_trips() {
-    let mut block = Block::new(1, 2);
+    let mut block = Block::new(1, 2, 0);
     for (i, kind) in KINDS.into_iter().enumerate() {
         block.defines.push(Define {
             local_id: i as u32,
@@ -84,6 +84,8 @@ fn a_block_with_every_record_variant_round_trips() {
             value_type: ValueType::F64,
             unit: String::new(),
             kind,
+            scale: None,
+            heartbeat_ms: 0,
         });
     }
     for source in SOURCES {
@@ -92,6 +94,8 @@ fn a_block_with_every_record_variant_round_trips() {
             utc_ms: 2,
             source,
             quality: 3,
+            valid: true,
+            leap: Leap::None,
         });
     }
     for reason in REASONS {
@@ -106,8 +110,8 @@ fn a_block_with_every_record_variant_round_trips() {
         });
     }
     let mut encoded = Vec::new();
-    block.encode(&mut encoded);
-    assert_eq!(Block::decode(&encoded), Ok(block));
+    block.encode(&mut encoded).unwrap();
+    assert_eq!(Block::decode_bounded(&encoded, u32::MAX), Ok(block));
 }
 
 #[test]
@@ -117,20 +121,15 @@ fn the_block_limit_is_one_mebibyte() {
 }
 
 #[test]
-fn a_block_is_empty_until_it_holds_a_record() {
-    let mut block = Block::new(0, 0);
-    assert!(block.is_empty());
-    block.push_sample(7, 0, Value::Bool(true));
-    assert!(!block.is_empty());
-}
-
-#[test]
-fn a_column_reports_its_signal() {
-    let mut block = Block::new(0, 0);
-    block.push_sample(7, 0, Value::I64(1));
-    block.push_sample(0, 0, Value::I64(1));
-    let ids: Vec<u32> = block.columns.iter().map(|c| c.local_id()).collect();
-    assert_eq!(ids, [7, 0]);
+fn no_compression_is_the_identity() {
+    let data = [1, 2, 3, 4];
+    let packed = compress(Compression::None, &data).unwrap();
+    assert_eq!(packed, data);
+    assert_eq!(decompress(Compression::None, &packed, 4).unwrap(), data);
+    assert_eq!(
+        decompress(Compression::None, &packed, 3),
+        Err(DecodeError::BadLength)
+    );
 }
 
 #[cfg(not(feature = "zstd"))]

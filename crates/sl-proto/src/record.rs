@@ -1,7 +1,3 @@
-use alloc::string::String;
-
-use crate::value::ValueType;
-
 /// How a quantity behaves, which decides how deadbands and aggregates treat it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -28,20 +24,6 @@ impl Kind {
     }
 }
 
-/// Binds a small per-device id to a signal. Sent before the id is first used.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Define {
-    pub local_id: u32,
-    /// PGN and field id for table-decoded signals; 0 when the device invented the path.
-    pub stable_key: u64,
-    pub path: String,
-    /// NMEA 2000 NAME of the source; 0 when unknown.
-    pub source: u64,
-    pub value_type: ValueType,
-    pub unit: String,
-    pub kind: Kind,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum AnchorSource {
@@ -65,15 +47,6 @@ impl AnchorSource {
             _ => None,
         }
     }
-}
-
-/// Ties the monotonic clock of the block's boot to UTC.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TimeAnchor {
-    pub mono_ms: u64,
-    pub utc_ms: u64,
-    pub source: AnchorSource,
-    pub quality: u8,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

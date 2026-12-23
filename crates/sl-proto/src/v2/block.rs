@@ -3,7 +3,7 @@
 //! written as a series: the first value as a zigzag varint, then the deltas, zigzagged and bit
 //! packed. A float column given a decimal `scale` is written as integers in units of
 //! 10^scale, or, if any value is not finite or does not fit, raw (XOR with the previous
-//! value, as v1). Each column says for itself how it is written; its signal's define holds the
+//! value). Each column says for itself how it is written; its signal's define holds the
 //! signal's scale, and the decoder does not compare the two. Spec 3.1 states the whole byte
 //! layout, which this file must match field for field. Varints must be in their shortest form,
 //! so a block has exactly one encoding. For the same reason columns are written in order of
@@ -45,7 +45,8 @@ use crate::value::{Value, ValueType};
 use crate::varint::{get_u64, put_u64};
 
 pub const BLOCK_VERSION: u8 = 2;
-pub const MAX_BLOCK_BYTES: usize = crate::block::MAX_BLOCK_BYTES;
+/// Largest encoded block, before and after compression.
+pub const MAX_BLOCK_BYTES: usize = 1024 * 1024;
 pub const DEFAULT_HEARTBEAT_MS: u32 = 60_000;
 /// 10^18 is the largest power of ten an i64 holds.
 pub const MAX_SCALE: i8 = 18;

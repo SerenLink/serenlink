@@ -27,9 +27,10 @@ pub fn compress(compression: Compression, data: &[u8]) -> Result<Vec<u8>, Decode
     }
 }
 
-/// Decompress, refusing to produce more than `max_len` bytes. zstd data may be several frames,
-/// skippable ones included, and state any window libzstd takes, as v1 has always read it; v2
-/// takes [`decompress_one`].
+/// Decompress, refusing to produce more than `max_len` bytes. zstd data must be exactly one zstd
+/// frame (RFC 8878), with nothing before or after it: no second frame, no skippable frame, no
+/// trailing byte. Over `max_len`, or a window over 8 MiB, is `BadLength`; anything but one whole
+/// frame is another error.
 pub fn decompress(
     compression: Compression,
     data: &[u8],
@@ -39,20 +40,6 @@ pub fn decompress(
         Compression::None if data.len() > max_len => Err(DecodeError::BadLength),
         Compression::None => Ok(data.to_vec()),
         Compression::Zstd => zstd_decompress(data, max_len),
-    }
-}
-
-/// As [`decompress`], but zstd data must be exactly one zstd frame (RFC 8878), with nothing
-/// before or after it: no second frame, no skippable frame, no trailing byte. Over `max_len`,
-/// or a window over 8 MiB, is `BadLength`; anything but one whole frame is another error.
-pub(crate) fn decompress_one(
-    compression: Compression,
-    data: &[u8],
-    max_len: usize,
-) -> Result<Vec<u8>, DecodeError> {
-    match compression {
-        Compression::None => decompress(compression, data, max_len),
-        Compression::Zstd => zstd_decompress_one(data, max_len),
     }
 }
 
@@ -66,7 +53,7 @@ const SINGLE_SEGMENT: u8 = 1 << 5;
 /// between 32 and 64 bits. The byte is an exponent (5 bits, from 1 KiB) above a mantissa in
 /// eighths (3 bits), so a greater byte is always a larger window, and 8 MiB is exponent 13,
 /// mantissa 0. A single-segment frame has no such byte: its window is its content size, which
-/// `zstd_decompress_one` holds to `max_len` through [`stated_content_size`].
+/// `zstd_decompress` holds to `max_len` through [`stated_content_size`].
 #[cfg(feature = "zstd")]
 fn window_over_8_mib(frame: &[u8]) -> bool {
     const WINDOW_8_MIB: u8 = 13 << 3;
@@ -97,7 +84,7 @@ fn stated_content_size(frame: &[u8]) -> Option<u64> {
 }
 
 #[cfg(feature = "zstd")]
-fn zstd_decompress_one(data: &[u8], max_len: usize) -> Result<Vec<u8>, DecodeError> {
+fn zstd_decompress(data: &[u8], max_len: usize) -> Result<Vec<u8>, DecodeError> {
     use zstd::zstd_safe::{self, zstd_sys};
 
     // By its magic number: libzstd also reads skippable frames and, as the `zstd` crate builds
@@ -134,11 +121,6 @@ fn zstd_compress(data: &[u8]) -> Result<Vec<u8>, DecodeError> {
     zstd::bulk::compress(data, 1).map_err(|_| DecodeError::Unsupported)
 }
 
-#[cfg(feature = "zstd")]
-fn zstd_decompress(data: &[u8], max_len: usize) -> Result<Vec<u8>, DecodeError> {
-    zstd::bulk::decompress(data, max_len).map_err(|_| DecodeError::BadLength)
-}
-
 #[cfg(not(feature = "zstd"))]
 fn zstd_compress(_data: &[u8]) -> Result<Vec<u8>, DecodeError> {
     Err(DecodeError::Unsupported)
@@ -146,10 +128,5 @@ fn zstd_compress(_data: &[u8]) -> Result<Vec<u8>, DecodeError> {
 
 #[cfg(not(feature = "zstd"))]
 fn zstd_decompress(_data: &[u8], _max_len: usize) -> Result<Vec<u8>, DecodeError> {
-    Err(DecodeError::Unsupported)
-}
-
-#[cfg(not(feature = "zstd"))]
-fn zstd_decompress_one(_data: &[u8], _max_len: usize) -> Result<Vec<u8>, DecodeError> {
     Err(DecodeError::Unsupported)
 }

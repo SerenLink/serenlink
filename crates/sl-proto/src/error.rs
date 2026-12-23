@@ -6,7 +6,7 @@ pub enum DecodeError {
     Truncated,
     /// A number did not fit its type.
     Overflow,
-    /// An enum tag was not recognised, or a v1 version byte.
+    /// An enum tag was not recognised.
     BadTag(u8),
     /// The version byte of a v2 block this build does not read.
     UnsupportedVersion(u8),

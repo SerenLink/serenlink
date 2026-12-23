@@ -24,7 +24,7 @@ use super::refusal::Refusal;
 use super::signed::{self, Kind};
 use super::trust::TrustStore;
 use crate::auth::Signer;
-use crate::compress::{Compression, compress, decompress_one};
+use crate::compress::{Compression, compress, decompress};
 use crate::error::DecodeError;
 use crate::ids::Class;
 use crate::record::Gap;
@@ -303,7 +303,7 @@ pub fn open(signed_frame: &[u8], device_public: &[u8; 32]) -> Result<Frame, Refu
         return Err(Refusal::NonCanonical);
     }
     let body =
-        decompress_one(compression, m.bytes(10)?, MAX_FRAME_BLOCKS_BYTES).map_err(|e| match e {
+        decompress(compression, m.bytes(10)?, MAX_FRAME_BLOCKS_BYTES).map_err(|e| match e {
             DecodeError::Unsupported => Refusal::Unsupported,
             DecodeError::BadLength => Refusal::TooLarge,
             _ => Refusal::Malformed,
