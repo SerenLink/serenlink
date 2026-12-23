@@ -184,7 +184,7 @@ fn baseline_seeds_pass() {
 #[test]
 fn the_repro_syntax_compiles_and_runs() {
     #[allow(unused_imports)]
-    use sl_hunt::op::{Dir::*, Op::*};
+    use sl_hunt::op::{Dir::*, Edge::*, FrameDamage::*, Op::*};
     let s = Scenario {
         profile: Profile::Baseline,
         devices: 1,
@@ -202,6 +202,16 @@ fn the_repro_syntax_compiles_and_runs() {
                 dev: 0,
                 dir: Down,
                 n: 1,
+            },
+            DamageFrame {
+                device: 0,
+                how: OuterEnd,
+            },
+            RotEdge {
+                device: 0,
+                class: 2,
+                part: Header,
+                bits: 3,
             },
         ],
     };

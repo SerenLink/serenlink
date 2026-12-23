@@ -1,9 +1,11 @@
 //! Operations, scenarios and the seeded generators that make them.
 //!
-//! `Op`'s `Debug` output is valid Rust under `use sl_hunt::op::{Dir::*, Op::*};`, so a
-//! shrunk scenario prints as a test.
+//! `Op`'s `Debug` output is valid Rust under
+//! `use sl_hunt::op::{Dir::*, Edge::*, FrameDamage::*, Op::*};`, so a shrunk scenario prints as a
+//! test.
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
+use sl_proto::v2::frame::MAX_FRAME_BYTES;
 use sl_proto::wire::MIN_FRAME_CHARGE;
 
 /// Direction of a link queue.
@@ -13,6 +15,43 @@ pub enum Dir {
     Up,
     /// Server to device.
     Down,
+}
+
+/// How `Op::DamageFrame` damages a frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameDamage {
+    /// A bit of the signed bytes flips and the message's check stays as it was, as damage on the
+    /// way does: the server keeps nothing and closes the session.
+    Envelope,
+    /// A bit of the signature is wrong.
+    Signature,
+    /// The frame names a compression no server has, and is signed so.
+    Codec,
+    /// The message names a first sequence one above the frame's.
+    OuterFirst,
+    /// The message names an end one below the frame's, or one above where the frame ends on an
+    /// odd sequence.
+    OuterEnd,
+    /// The message names another chain than the frame's.
+    OuterChain,
+}
+
+impl FrameDamage {
+    pub const ALL: [FrameDamage; 6] = [
+        FrameDamage::Envelope,
+        FrameDamage::Signature,
+        FrameDamage::Codec,
+        FrameDamage::OuterFirst,
+        FrameDamage::OuterEnd,
+        FrameDamage::OuterChain,
+    ];
+}
+
+/// An end of a log record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Edge {
+    Header,
+    Trailer,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,6 +149,27 @@ pub enum Op {
     /// key 2, then the next version of `ROTATED_KINDS[kind % 2]` signed by key 2, and makes both
     /// the fleet defaults, the store first. Every trust store published after it keeps key 2.
     Rotate { kind: u8 },
+    /// The next good frame in `device`'s up queue is damaged: one that waits there, once the
+    /// device has queued what it has to send, or else the first to come. All but `Envelope`
+    /// leave a check that holds, as from a faulty device.
+    DamageFrame { device: usize, how: FrameDamage },
+    /// `bits` bits (2 to 8) of one edge of the newest record of class `class % 3` rot. A
+    /// scenario only ever rots one kind of edge, and `Corrupt` spares the other edge of a
+    /// record this hit: with both gone, spec 4.1 accepts that the record is lost in silence.
+    RotEdge {
+        device: usize,
+        class: u8,
+        part: Edge,
+        bits: u8,
+    },
+    /// The device restarts, the power is cut `bytes` bytes into what it writes at boot, and it
+    /// restarts again.
+    CutAtBoot { device: usize, bytes: u64 },
+    /// The operator releases what is quarantined of `device` in class `class % 3`.
+    ReleaseQuarantine { device: usize, class: u8 },
+    /// From its next connection on, `device` speaks only protocol 1, which no server does, or
+    /// (`!on`) the current one again.
+    OldProtocol { device: usize, on: bool },
 }
 
 impl Op {
@@ -150,6 +210,11 @@ impl Op {
             Op::Defer { .. } => "Defer",
             Op::FinishDeferred { .. } => "FinishDeferred",
             Op::Rotate { .. } => "Rotate",
+            Op::DamageFrame { .. } => "DamageFrame",
+            Op::RotEdge { .. } => "RotEdge",
+            Op::CutAtBoot { .. } => "CutAtBoot",
+            Op::ReleaseQuarantine { .. } => "ReleaseQuarantine",
+            Op::OldProtocol { .. } => "OldProtocol",
         }
     }
 
@@ -206,6 +271,24 @@ impl Op {
                 class,
                 at: at / 2,
             }),
+            Op::RotEdge {
+                device,
+                class,
+                part,
+                bits,
+            } if bits > 2 => out.push(Op::RotEdge {
+                device,
+                class,
+                part,
+                bits: 2,
+            }),
+            Op::CutAtBoot { device, bytes } if bytes > 0 => {
+                out.push(Op::CutAtBoot { device, bytes: 0 });
+                out.push(Op::CutAtBoot {
+                    device,
+                    bytes: bytes / 2,
+                });
+            }
             Op::CommitDelay { ops } if ops > 1 => out.push(Op::CommitDelay { ops: 1 }),
             Op::SlowRead {
                 dev,
@@ -301,6 +384,15 @@ impl Profile {
             _ => GRANT,
         }
     }
+
+    /// The quarantined bytes a server keeps per device and class before the class gets no more
+    /// credit. Where frames are damaged it is so small that a frame or two fill it.
+    pub fn quarantine_quota(self) -> u64 {
+        match self {
+            Profile::Byzantine | Profile::Storage | Profile::Everything => SMALL_QUARANTINE,
+            _ => QUARANTINE_QUOTA,
+        }
+    }
 }
 
 /// Everything needed to replay a run.
@@ -320,6 +412,11 @@ pub const GRANT: [u64; 3] = [64 * 1024; 3];
 /// so that two small frames take a device from credit to below zero.
 pub const CREDIT_GRANT: u64 = MIN_FRAME_CHARGE + MIN_FRAME_CHARGE / 2;
 
+/// The quarantine quota of a server in service, and the hunt's where frames are damaged: room for
+/// one whole frame, which is what a server asks for before it gives credit, and 1 KiB.
+pub const QUARANTINE_QUOTA: u64 = 8 << 20;
+pub const SMALL_QUARANTINE: u64 = MAX_FRAME_BYTES as u64 + 1024;
+
 /// Most devices a scenario may reach through `CloneDevice`.
 pub const MAX_DEVICES: usize = 6;
 
@@ -335,10 +432,11 @@ pub struct GenOptions {
 }
 
 /// Op family names, in the order of `weights`. Each is an `Op::kind`; `Byzantine` covers
-/// all four byzantine ops and `Impostor` both impostors. Families are only ever appended,
-/// with weight zero in every existing profile, so a seed keeps generating the scenario it
-/// always did. `DecoderRun` is a retired family: its slot stays, and generates nothing.
-pub const FAMILIES: [&str; 32] = [
+/// all four byzantine ops and `Impostor` both impostors. Families are only ever appended, with
+/// weight zero in every existing profile that does not need them, so its seeds keep generating
+/// the scenarios they always did; giving one a weight changes every seed of that profile
+/// (`HUNTING.md`, "Replay"). `DecoderRun` is a retired family: its slot stays, and generates nothing.
+pub const FAMILIES: [&str; 37] = [
     "Record",
     "Flush",
     "Connect",
@@ -371,10 +469,29 @@ pub const FAMILIES: [&str; 32] = [
     "Defer",
     "FinishDeferred",
     "Rotate",
+    "DamageFrame",
+    "RotEdge",
+    "CutAtBoot",
+    "ReleaseQuarantine",
+    "OldProtocol",
 ];
 
 /// Relative weights of op families per profile, in the order of `FAMILIES`.
-fn weights(profile: Profile) -> [u32; 32] {
+fn weights(profile: Profile) -> [u32; 37] {
+    let mut all = [0; 37];
+    all[..32].copy_from_slice(&first_weights(profile));
+    // DamageFrame, RotEdge, CutAtBoot, ReleaseQuarantine, OldProtocol.
+    all[32..].copy_from_slice(&match profile {
+        Profile::Byzantine => [8, 1, 1, 3, 2],
+        Profile::Storage => [2, 5, 5, 1, 1],
+        Profile::Everything => [3, 3, 3, 2, 2],
+        _ => [0; 5],
+    });
+    all
+}
+
+/// The weights of the first 32 families.
+fn first_weights(profile: Profile) -> [u32; 32] {
     match profile {
         Profile::Baseline => [
             50, 0, 12, 0, 18, 8, 6, 0, 0, 0, 6, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
@@ -470,6 +587,7 @@ pub fn generate(profile: Profile, seed: u64, opts: &GenOptions) -> Scenario {
         w[0] = 1;
     }
     let mut n_dev = devices;
+    let mut edge = None;
     let mut ops = Vec::with_capacity(steps);
     for _ in 0..steps {
         let dev = rng.gen_range(0..n_dev);
@@ -584,11 +702,36 @@ pub fn generate(profile: Profile, seed: u64, opts: &GenOptions) -> Scenario {
                 on: rng.gen_bool(0.5),
             },
             30 => Op::FinishDeferred { dev },
-            _ => {
+            31 => {
                 let kind = rng.gen_range(0..2);
                 unused_size(&mut rng);
                 Op::Rotate { kind }
             }
+            32 => Op::DamageFrame {
+                device: dev,
+                how: FrameDamage::ALL[rng.gen_range(0..6)],
+            },
+            33 => {
+                let drawn = [Edge::Header, Edge::Trailer][rng.gen_range(0..2)];
+                Op::RotEdge {
+                    device: dev,
+                    class: rng.gen_range(0..3),
+                    part: *edge.get_or_insert(drawn),
+                    bits: rng.gen_range(2..=8),
+                }
+            }
+            34 => Op::CutAtBoot {
+                device: dev,
+                bytes: rng.gen_range(0..600),
+            },
+            35 => Op::ReleaseQuarantine {
+                device: dev,
+                class: rng.gen_range(0..3),
+            },
+            _ => Op::OldProtocol {
+                device: dev,
+                on: rng.gen_bool(0.5),
+            },
         };
         ops.push(op);
     }
@@ -619,7 +762,7 @@ impl Scenario {
             ops.push_str(&format!("            {op:?},\n"));
         }
         format!(
-            "#[test]\n#[ignore = \"{id}\"]\nfn {name}() {{\n    #[allow(unused_imports)]\n    use sl_hunt::op::{{Dir::*, Op::*, Profile, Scenario}};\n    \
+            "#[test]\n#[ignore = \"{id}\"]\nfn {name}() {{\n    #[allow(unused_imports)]\n    use sl_hunt::op::{{Dir::*, Edge::*, FrameDamage::*, Op::*, Profile, Scenario}};\n    \
              let s = Scenario {{\n        profile: Profile::{:?},\n        devices: {},\n        capacity: {},\n        \
              zstd: {},\n        ops: vec![\n{ops}        ],\n    }};\n    {check};\n}}\n",
             self.profile, self.devices, self.capacity, self.zstd

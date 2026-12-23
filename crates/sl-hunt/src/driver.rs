@@ -1,6 +1,6 @@
 //! Runs a scenario: devices, a server and the links between them, one op at a time, with the
 //! oracle checking after each. The server is the reference server or the gateway.
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use prost::Message;
@@ -8,13 +8,17 @@ use sha2::{Digest, Sha256};
 use sl_core::session::Phase;
 use sl_proto::artifact::{ArtifactKind, MAX_CHUNK};
 use sl_proto::ids::Class;
-use sl_proto::v2::frame;
+use sl_proto::record::Gap;
+use sl_proto::v2::block::Block;
+use sl_proto::v2::cbor;
+use sl_proto::v2::frame::{self, SealedBlock};
 use sl_proto::v2::manifest::Manifest;
 use sl_proto::v2::refusal::Refusal;
+use sl_proto::v2::signed::{Kind, payload_one_unverified};
 use sl_proto::wire::{
     Body, Challenge, Chunk, DeviceState, Envelope, Mark, PROTOCOL_VERSION, Welcome,
 };
-use sl_server_core::store::FrameStatus;
+use sl_server_core::store::{FrameRow, FrameStatus};
 use sl_server_core::test_identity::{self, HARDWARE_ID, RELEASE_SEED, ROGUE_SEED};
 use sl_sim::gateway::SimGateway;
 use sl_sim::refserver::RefServer;
@@ -25,8 +29,11 @@ use crate::device::{
     BlockKey, HOSTNAME, HuntDevice, is_unverified, manifests, read_manifest, verify_manifest,
 };
 use crate::link::Link;
-use crate::op::{Dir, MAX_DEVICES, Op, Profile, Scenario};
-use crate::oracle::{DevKey, DeviceView, Event, Expected, Failure, Invariant, Oracle, Snapshot};
+use crate::op::{Dir, FrameDamage, MAX_DEVICES, Op, Profile, Scenario};
+use crate::oracle::{
+    DevKey, DeviceView, Event, Expected, Failure, Invariant, Missing, OpenedFrame, Oracle,
+    Snapshot, Span,
+};
 
 pub use crate::op::GRANT;
 /// Rounds of connect, pump and backup in the heal.
@@ -148,6 +155,48 @@ impl Sent {
     }
 }
 
+/// A block the server has, though not in `stored`: in quarantine, or released from it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SetAside {
+    key: BlockKey,
+    boot_id: u32,
+    gaps: Vec<Gap>,
+    /// The epoch of the frame it was in, if `DamageFrame` damaged that frame.
+    damaged_in: Option<[u8; 16]>,
+}
+
+/// What one `DamageFrame` did: the message as it went on, field for field, and the blocks of the
+/// good frame it was made from.
+#[derive(Clone, Debug)]
+struct Damaged {
+    device_id: DevKey,
+    class: Class,
+    first_seq: u64,
+    end_seq: u64,
+    chain_after: Vec<u8>,
+    frame: Vec<u8>,
+    blocks: Vec<SetAside>,
+}
+
+impl Damaged {
+    /// Whether a row holds this message and no other. An outer field's damage leaves the frame as
+    /// it was, so the frame alone would also name the good message it was made from.
+    fn is(&self, device_id: &DevKey, row: &FrameRow) -> bool {
+        self.device_id == *device_id
+            && self.class == row.class
+            && self.first_seq == row.first_seq
+            && self.end_seq == row.end_seq
+            && self.chain_after == row.chain_after
+            && self.frame == row.frame
+    }
+}
+
+/// The blocks released from quarantine, per device id and class.
+type Released = BTreeMap<DevKey, [Vec<SetAside>; 3]>;
+
+/// The stored frames of a class already opened, in order: their bytes, and what they gave.
+type Opened = Vec<(Vec<u8>, OpenedFrame)>;
+
 pub struct Driver<S: ProtocolServer = RefServer> {
     pub server: S,
     pub devices: Vec<HuntDevice>,
@@ -169,6 +218,17 @@ pub struct Driver<S: ProtocolServer = RefServer> {
     published: Published,
     /// Set in the heal by a device that does not run what it was last offered (`OfferStuck`).
     stuck: Option<String>,
+    /// The devices whose next good frame `DamageFrame` damages, and how.
+    to_damage: BTreeMap<usize, FrameDamage>,
+    /// Every frame `DamageFrame` has damaged, but for `Envelope`'s, which no server keeps.
+    damaged: Vec<Damaged>,
+    /// What an operator let go of that had counted as delivered, now and in the last backup.
+    released: Released,
+    released_backed: Released,
+    /// Stored frames opened so far, so that a snapshot opens each once.
+    opened: BTreeMap<(DevKey, usize), Opened>,
+    /// The devices that speak the old protocol.
+    old_protocol: BTreeSet<usize>,
 }
 
 /// Run a scenario to the end and through the heal, on the reference server.
@@ -189,18 +249,22 @@ pub fn run_traced_on(s: &Scenario, target: Target) -> Result<Report, Failure> {
     run_with(s, target, true)
 }
 
+/// The server a profile's scenarios run against: its grant, and its quarantine quota.
+pub fn server_for<S: NewServer>(profile: Profile) -> S {
+    S::with_quarantine_quota(HOSTNAME, profile.grant(), profile.quarantine_quota())
+}
+
 fn run_with(s: &Scenario, target: Target, trace: bool) -> Result<Report, Failure> {
-    let grant = s.profile.grant();
     match target {
         Target::Ref => Driver::with_server(
-            RefServer::new(HOSTNAME, grant),
+            server_for::<RefServer>(s.profile),
             s.devices,
             s.capacity,
             s.zstd,
         )
         .run_ops(s, trace),
         Target::Gateway => Driver::with_server(
-            SimGateway::with_grant(HOSTNAME, grant),
+            server_for::<SimGateway>(s.profile),
             s.devices,
             s.capacity,
             s.zstd,
@@ -253,9 +317,68 @@ pub fn quiet(s: &Scenario) -> bool {
         op.is_byzantine()
             || matches!(
                 op,
-                Op::CloneDevice { .. } | Op::Corrupt { .. } | Op::Restore | Op::GatewayCrash { .. }
+                Op::CloneDevice { .. }
+                    | Op::Corrupt { .. }
+                    | Op::Restore
+                    | Op::GatewayCrash { .. }
+                    | Op::DamageFrame { .. }
+                    | Op::RotEdge { .. }
             )
     })
+}
+
+/// A block of a good frame.
+fn set_aside(block: &SealedBlock) -> SetAside {
+    let decoded = Block::decode_bounded(&block.encoded, block.count).expect("the frame opened");
+    SetAside {
+        key: (block.first_seq, frame::block_hash(&block.encoded)),
+        boot_id: decoded.boot_id,
+        gaps: decoded.gaps,
+        damaged_in: None,
+    }
+}
+
+/// The blocks of a signed frame, if it opens as one of this device and class.
+fn open_as(id: &DevKey, class: Class, public_key: &[u8; 32], signed: &[u8]) -> OpenedFrame {
+    let opened = frame::open(signed, public_key).map_err(|refusal| format!("{refusal:?}"))?;
+    if opened.header.device_id != *id || opened.header.class != class {
+        return Err("it is another device's or class's".into());
+    }
+    Ok(opened
+        .blocks
+        .iter()
+        .map(|b| (b.first_seq, frame::block_hash(&b.encoded)))
+        .collect())
+}
+
+/// What the gaps of one P0 block declare: the sequences lost, per class, and the time missing.
+fn note_gaps(
+    block: BlockKey,
+    boot_id: u32,
+    gaps: &[Gap],
+    declared: &mut [Vec<(u64, u64)>; 3],
+    missing: &mut Vec<Missing>,
+) {
+    for gap in gaps {
+        // Time the device was off loses no records.
+        if gap.lost_records > 0
+            && let Some(ranges) = declared.get_mut(usize::from(gap.lost_class))
+        {
+            ranges.push((
+                gap.lost_first_seq,
+                gap.lost_first_seq.saturating_add(gap.lost_records),
+            ));
+        }
+        if gap.lost_records == 0 || usize::from(gap.lost_class) == Class::P0.index() {
+            missing.push(Missing {
+                block,
+                span: Span {
+                    from: (gap.from_boot, gap.from_mono_ms),
+                    to: (boot_id, gap.to_mono_ms),
+                },
+            });
+        }
+    }
 }
 
 fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
@@ -357,6 +480,12 @@ impl<S: ProtocolServer> Driver<S> {
             connections: 0,
             published: Published::default(),
             stuck: None,
+            to_damage: BTreeMap::new(),
+            damaged: Vec::new(),
+            released: Released::new(),
+            released_backed: Released::new(),
+            opened: BTreeMap::new(),
+            old_protocol: BTreeSet::new(),
         }
     }
 
@@ -407,35 +536,69 @@ impl<S: ProtocolServer> Driver<S> {
         self.step(index, "Heal", |d| d.heal())
     }
 
-    /// The blocks of every quarantined frame that opens under its device's key and was signed
-    /// for another epoch than the server's current one. A frame of the current epoch that opens
-    /// belonged in `stored`: a server that set it aside has not taken it, whatever it calls it.
-    /// A row does not say which epoch it arrived under, so one set aside before the epoch last
-    /// changed does count.
-    fn quarantined_blocks(&self) -> BTreeMap<DevKey, [Vec<BlockKey>; 3]> {
+    /// The blocks the server has in quarantine, of a device and class whose rows are `rows`. Two
+    /// kinds of row count, and no other:
+    ///
+    /// - A frame that opens under its device's key and was signed for another epoch than the
+    ///   server's current one. A row does not say which epoch it arrived under, so one set aside
+    ///   before the epoch last changed does count. Its gaps are not read.
+    /// - A message `DamageFrame` damaged, by the driver's own record of it, whatever the server
+    ///   says of the row. It counts for the blocks of the good frame it was made from.
+    ///
+    /// A frame of the current epoch that nobody damaged belonged in `stored`: a server that set
+    /// it aside has not taken it, whatever it calls it.
+    fn set_aside_blocks(&self, id: &DevKey, class: Class, rows: &[FrameRow]) -> Vec<SetAside> {
+        if rows.iter().all(|row| row.status == FrameStatus::Stored) {
+            return Vec::new();
+        }
+        let current = self.server.epoch(id);
+        let mut blocks = Vec::new();
+        for row in rows.iter().filter(|r| r.status != FrameStatus::Stored) {
+            if let Some(made) = self.damaged.iter().find(|d| d.is(id, row)) {
+                blocks.extend(made.blocks.iter().cloned());
+            } else if let Ok(opened) = frame::open(&row.frame, &self.public_key(id))
+                && opened.header.class == class
+                && Some(opened.header.epoch) != current
+            {
+                blocks.extend(opened.blocks.iter().map(|b| SetAside {
+                    gaps: Vec::new(),
+                    ..set_aside(b)
+                }));
+            }
+        }
+        blocks
+    }
+
+    /// The key every device of this id signs with.
+    fn public_key(&self, id: &DevKey) -> [u8; 32] {
         self.devices
             .iter()
-            .map(|d| {
-                let current = self.server.epoch(&d.device_id);
-                let blocks = Class::ALL.map(|class| {
-                    if self.server.quarantined(&d.device_id, class) == 0 {
-                        return Vec::new();
-                    }
-                    self.server
-                        .frames(&d.device_id, class)
-                        .iter()
-                        .filter(|row| row.status != FrameStatus::Stored)
-                        .filter_map(|row| frame::open(&row.frame, &d.public_key()).ok())
-                        .filter(|opened| {
-                            opened.header.class == class && Some(opened.header.epoch) != current
-                        })
-                        .flat_map(|opened| opened.blocks)
-                        .map(|block| (block.first_seq, frame::block_hash(&block.encoded)))
-                        .collect()
-                });
-                (d.device_id, blocks)
-            })
-            .collect()
+            .find(|d| d.device_id == *id)
+            .expect("the id is a device's")
+            .public_key()
+    }
+
+    /// What each stored frame of a device and class opens to, in order. A frame opened before, at
+    /// the same place, is not opened again: frames are only ever added, but for a restore or a
+    /// release, after which the bytes differ from there on.
+    fn open_stored(&mut self, id: &DevKey, class: Class, rows: &[FrameRow]) -> Vec<OpenedFrame> {
+        let public_key = self.public_key(id);
+        let known = self.opened.entry((*id, class.index())).or_default();
+        let stored = rows.iter().filter(|r| r.status == FrameStatus::Stored);
+        let mut n = 0;
+        for (at, row) in stored.enumerate() {
+            n = at + 1;
+            if known.get(at).is_some_and(|(bytes, _)| *bytes == row.frame) {
+                continue;
+            }
+            known.truncate(at);
+            known.push((
+                row.frame.clone(),
+                open_as(id, class, &public_key, &row.frame),
+            ));
+        }
+        known.truncate(n);
+        known.iter().map(|(_, opened)| opened.clone()).collect()
     }
 
     /// Check what must hold once the world has healed.
@@ -535,6 +698,7 @@ impl<S: ProtocolServer> Driver<S> {
             Op::Backup => self.backup(),
             Op::Restore => {
                 self.server.restore_from_backup();
+                self.released = self.released_backed.clone();
                 self.drop_all_links();
                 self.events.push(Event::Restore);
             }
@@ -636,8 +800,141 @@ impl<S: ProtocolServer> Driver<S> {
             }
             Op::FinishDeferred { dev } if valid(dev, self) => self.finish_deferred(dev),
             Op::Rotate { kind } => self.rotate(kind),
+            Op::DamageFrame { device, how } if valid(device, self) => {
+                self.to_damage.insert(device, how);
+                self.queue_up(device);
+            }
+            Op::RotEdge {
+                device,
+                class,
+                part,
+                bits,
+            } if valid(device, self) => {
+                let class = Class::ALL[usize::from(class) % 3];
+                self.devices[device].rot_edge(class, part, bits);
+            }
+            Op::CutAtBoot { device, bytes } if valid(device, self) => {
+                self.devices[device].cut_at_boot(bytes)
+            }
+            Op::ReleaseQuarantine { device, class } if valid(device, self) => {
+                let id = self.devices[device].device_id;
+                self.release_quarantine(&id, Class::ALL[usize::from(class) % 3]);
+            }
+            Op::OldProtocol { device, on } if valid(device, self) => {
+                if on {
+                    self.old_protocol.insert(device);
+                } else {
+                    self.old_protocol.remove(&device);
+                }
+            }
             _ => {}
         }
+    }
+
+    /// `Op::DamageFrame`: the first frame in device `i`'s up queue that opens and that its
+    /// message describes truly. False if none waits there.
+    fn damage_frame(&mut self, i: usize, how: FrameDamage) -> bool {
+        if !self.links[i].is_open() || self.links[i].server_closed {
+            return false;
+        }
+        let public_key = self.devices[i].public_key();
+        let good = self.links[i].up.iter().enumerate().find_map(|(at, bytes)| {
+            let Body::Frame(msg) = Envelope::decode(bytes.as_slice()).ok()?.body? else {
+                return None;
+            };
+            let opened = frame::open(&msg.frame, &public_key).ok()?;
+            let h = &opened.header;
+            let true_to_it = msg.check == msg.clone().with_check().check
+                && msg.class == h.class as u32
+                && (msg.first_seq, msg.end_seq) == (h.first_seq, h.end_seq)
+                && msg.chain_after == h.chain_after;
+            true_to_it.then_some((at, msg, opened))
+        });
+        let Some((at, mut msg, opened)) = good else {
+            return false;
+        };
+        match how {
+            FrameDamage::Envelope => {
+                let middle = msg.frame.len() / 2;
+                msg.frame[middle] ^= 1;
+            }
+            // The signature ends the object.
+            FrameDamage::Signature => *msg.frame.last_mut().expect("a frame has bytes") ^= 1,
+            FrameDamage::Codec => msg.frame = self.unknown_codec(i, &msg.frame),
+            FrameDamage::OuterFirst => msg.first_seq += 1,
+            FrameDamage::OuterEnd if msg.end_seq.is_multiple_of(2) => msg.end_seq -= 1,
+            FrameDamage::OuterEnd => msg.end_seq += 1,
+            FrameDamage::OuterChain => msg.chain_after[0] ^= 1,
+        }
+        if how != FrameDamage::Envelope {
+            msg = msg.with_check();
+            self.damaged.push(Damaged {
+                device_id: self.devices[i].device_id,
+                class: opened.header.class,
+                first_seq: msg.first_seq,
+                end_seq: msg.end_seq,
+                chain_after: msg.chain_after.clone(),
+                frame: msg.frame.clone(),
+                blocks: opened
+                    .blocks
+                    .iter()
+                    .map(|b| SetAside {
+                        damaged_in: Some(opened.header.epoch),
+                        ..set_aside(b)
+                    })
+                    .collect(),
+            });
+        }
+        let damaged = Envelope::of(Body::Frame(msg));
+        if self.trace {
+            println!("    dev {i} damaged ({how:?}) {}", describe(&damaged));
+        }
+        self.links[i].up[at] = damaged.encode_to_vec();
+        true
+    }
+
+    /// `signed`, a frame of device `i`, naming a compression that does not exist, and signed again.
+    fn unknown_codec(&self, i: usize, signed: &[u8]) -> Vec<u8> {
+        /// The payload's field for the compression (spec 3.3).
+        const COMPRESSION: u64 = 8;
+        const FIELDS: [u64; 10] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+        let payload = payload_one_unverified(signed, Kind::Frame, frame::MAX_FRAME_BYTES)
+            .expect("a good frame has a payload");
+        let fields =
+            cbor::decode(&payload, frame::MAX_FRAME_BYTES, &FIELDS).expect("a good payload");
+        let changed = FIELDS
+            .into_iter()
+            .map(|key| {
+                let value = match key {
+                    COMPRESSION => cbor::uint(9),
+                    _ => fields.req(key).expect("every field is there").clone(),
+                };
+                (key, value)
+            })
+            .collect();
+        self.devices[i].sign_frame(cbor::encode(&cbor::map(changed)))
+    }
+
+    /// The operator lets go of what is quarantined of a device and class. The server had those
+    /// bytes, so what counted as delivered still does.
+    fn release_quarantine(&mut self, id: &DevKey, class: Class) {
+        if self.server.quarantined(id, class) == 0 {
+            return;
+        }
+        let rows = self.server.frames(id, class);
+        let gone = self.set_aside_blocks(id, class, &rows);
+        self.released.entry(*id).or_default()[class.index()].extend(gone);
+        for (sid, msg) in self.server.release_quarantined(id, class) {
+            self.record(sid, std::slice::from_ref(&msg), false);
+            if let Some(i) = self
+                .links
+                .iter()
+                .position(|l| l.sid == Some(sid) && !l.server_closed)
+            {
+                self.send_down_unrecorded(i, &msg);
+            }
+        }
+        self.route_deferred();
     }
 
     /// Publish the next version of `kind`, signed by release key `signer`, and return it.
@@ -955,14 +1252,24 @@ impl<S: ProtocolServer> Driver<S> {
         self.cut(i);
         self.connections += 1;
         let binding = sl_sim::binding(i as u32, self.connections);
-        let Some(hello) = self.devices[i].connect(binding) else {
+        let Some(mut hello) = self.devices[i].connect(binding) else {
             return;
         };
+        self.speak_old(i, &mut hello);
         let sid = self.server.connect(binding);
         self.session_device.insert(sid, i);
         self.links[i].sid = Some(sid);
         self.links[i].hello_running = ArtifactKind::ALL.map(|k| self.devices[i].running(k));
         self.send(i, Dir::Up, &hello);
+    }
+
+    /// The Hello of a device that `OldProtocol` holds back names protocol 1 alone.
+    fn speak_old(&self, i: usize, hello: &mut Envelope) {
+        if self.old_protocol.contains(&i)
+            && let Some(Body::Hello(h)) = &mut hello.body
+        {
+            h.protocol_versions = vec![PROTOCOL_VERSION - 1];
+        }
     }
 
     /// A man in the middle: the device's TLS channel ends at the relay, which opens another to
@@ -971,9 +1278,10 @@ impl<S: ProtocolServer> Driver<S> {
         self.cut(i);
         self.connections += 1;
         let binding = sl_sim::binding(i as u32, self.connections);
-        let Some(hello) = self.devices[i].connect(binding) else {
+        let Some(mut hello) = self.devices[i].connect(binding) else {
             return;
         };
+        self.speak_old(i, &mut hello);
         let mut server_side = binding;
         server_side[0] ^= 0xff;
         let sid = self.server.connect(server_side);
@@ -1133,6 +1441,20 @@ impl<S: ProtocolServer> Driver<S> {
         }
     }
 
+    /// Queue whatever device `i` has to send.
+    fn queue_up(&mut self, i: usize) {
+        if self.devices[i].connected() {
+            for msg in self.devices[i].poll() {
+                self.send(i, Dir::Up, &msg);
+            }
+        }
+        if let Some(how) = self.to_damage.get(&i).copied()
+            && self.damage_frame(i, how)
+        {
+            self.to_damage.remove(&i);
+        }
+    }
+
     /// Deliver up to `n` messages from device `i` to the server, after queueing whatever
     /// the device has to send. Returns how many were delivered.
     fn deliver_up(&mut self, i: usize, n: usize) -> usize {
@@ -1142,11 +1464,7 @@ impl<S: ProtocolServer> Driver<S> {
         if self.links[i].server_closed {
             return 0;
         }
-        if self.devices[i].connected() {
-            for msg in self.devices[i].poll() {
-                self.send(i, Dir::Up, &msg);
-            }
-        }
+        self.queue_up(i);
         let mut delivered = 0;
         while delivered < n {
             let Some(bytes) = self.links[i].up.pop_front() else {
@@ -1267,6 +1585,7 @@ impl<S: ProtocolServer> Driver<S> {
             }
         }
         self.route_deferred();
+        self.released_backed = self.released.clone();
         self.events.push(Event::Backup);
     }
 
@@ -1280,8 +1599,9 @@ impl<S: ProtocolServer> Driver<S> {
     }
 
     /// Faults stop: the server finishes what it holds, power is steady, every device is
-    /// active and seals what it has, and everyone connects, uploads and backs up until
-    /// nothing changes.
+    /// active, speaks the current protocol and seals what it has, every quarantine is released
+    /// (or a full one would hold its class for good), and everyone connects, uploads and backs up
+    /// until nothing changes.
     fn heal(&mut self) {
         self.server.quiesce();
         self.route_deferred();
@@ -1292,7 +1612,12 @@ impl<S: ProtocolServer> Driver<S> {
                 device_id: *id,
                 revoked: false,
             });
+            for class in Class::ALL {
+                self.release_quarantine(id, class);
+            }
         }
+        self.old_protocol.clear();
+        self.to_damage.clear();
         for i in 0..self.devices.len() {
             self.cut(i);
             self.devices[i].power_steady();
@@ -1351,24 +1676,42 @@ impl<S: ProtocolServer> Driver<S> {
                 applied: d.applied().to_vec(),
                 trust: d.trust_store().clone(),
             });
+            snap.restarts.push(d.restarts.clone());
         }
         let ids: BTreeSet<DevKey> = self.devices.iter().map(|d| d.device_id).collect();
         for id in ids {
             let mut stored: [Vec<BlockKey>; 3] = Default::default();
             let mut declared: [Vec<(u64, u64)>; 3] = Default::default();
             let mut committed = [0u64; 3];
+            let mut missing: Vec<Missing> = Vec::new();
+            let mut frames: [Vec<OpenedFrame>; 3] = Default::default();
+            let mut aside: [Vec<BlockKey>; 3] = Default::default();
+            let mut damaged_before: [HashSet<BlockKey>; 3] = Default::default();
+            let epoch = self.server.epoch(&id);
             for class in Class::ALL {
                 for block in self.server.stored(&id, class).iter() {
                     stored[class.index()].push((block.first_seq, block.hash));
-                    // Time the device was off loses no records.
-                    for gap in &block.block.gaps {
-                        if gap.lost_records > 0 && usize::from(gap.lost_class) < 3 {
-                            declared[usize::from(gap.lost_class)].push((
-                                gap.lost_first_seq,
-                                gap.lost_first_seq.saturating_add(gap.lost_records),
-                            ));
-                        }
+                    let key = (block.first_seq, block.hash);
+                    note_gaps(
+                        key,
+                        block.block.boot_id,
+                        &block.block.gaps,
+                        &mut declared,
+                        &mut missing,
+                    );
+                }
+                let rows = self.server.frames(&id, class);
+                frames[class.index()] = self.open_stored(&id, class, &rows);
+                let mut others = self.set_aside_blocks(&id, class, &rows);
+                if let Some(released) = self.released.get(&id) {
+                    others.extend(released[class.index()].iter().cloned());
+                }
+                for b in others {
+                    aside[class.index()].push(b.key);
+                    if b.damaged_in.is_some_and(|e| Some(e) != epoch) {
+                        damaged_before[class.index()].insert(b.key);
                     }
+                    note_gaps(b.key, b.boot_id, &b.gaps, &mut declared, &mut missing);
                 }
                 committed[class.index()] = self.server.committed_next(&id, class);
             }
@@ -1384,9 +1727,12 @@ impl<S: ProtocolServer> Driver<S> {
             snap.stored.insert(id, stored);
             snap.declared.insert(id, declared);
             snap.committed.insert(id, committed);
-            snap.epochs.insert(id, self.server.epoch(&id));
+            snap.epochs.insert(id, epoch);
+            snap.quarantined.insert(id, aside);
+            snap.damaged_before.insert(id, damaged_before);
+            snap.frames.insert(id, frames);
+            snap.missing.insert(id, missing);
         }
-        snap.quarantined = self.quarantined_blocks();
         for d in &snap.devices {
             self.digest.update((d.ledger.len() as u64).to_le_bytes());
         }

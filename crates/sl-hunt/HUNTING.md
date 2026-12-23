@@ -119,6 +119,22 @@ $H shrink --profile everything --seed 42 --differential --id DIFF-001
   a storage failure by a power cut on that device. Any other is `UnexpectedAlert`.
   In every profile `Alert::RevokedDevice` is explained only while a `SetState` has that device
   id revoked.
+  `storage`, `byzantine` and `everything` also hold the faults of protocol 2 (tests in
+  `tests/protocol2.rs`). `DamageFrame` takes the next good frame in the up queue, one that waits
+  there or else the first to come. `Envelope` flips a bit in it and leaves the check, as damage
+  on the way would: the server keeps nothing and closes. The others take the check again, as a
+  faulty device would, so the server quarantines the frame: `Signature` flips a bit of the
+  signature, `Codec` names a compression that does not exist and signs the frame again, and
+  `OuterFirst`, `OuterEnd` and `OuterChain` change one field beside the frame. `RotEdge` rots 2
+  to 8 bits of the header or the trailer of a class's newest record, and one scenario draws only
+  one of the two. No op rots both edges of one record: with both gone nothing says that the
+  record existed, and the format accepts that silence. `Corrupt` keeps off the other edge too.
+  `CutAtBoot` restarts the device with a power cut after some bytes more, then restarts it again.
+  `ReleaseQuarantine` is the operator letting go of what a class has in quarantine, after which
+  the credit held back for it goes out. These three profiles have a quota of little over one full
+  frame per class (`SMALL_QUARANTINE`; the others have the reference's 8 MiB), or no scenario
+  would ever fill it. `OldProtocol` makes the device's next Hellos name protocol 1 alone, so its
+  sessions can only update. The heal ends it, and releases every quarantine.
 - `--server ref|gateway` (default `ref`) picks the server for `run`, `replay` and `shrink`. The
   gateway is `SyncGateway<MemStore>` with the reference limits (`sl_sim::gateway::SimGateway`).
 - `--differential` (on `run`, `replay` and `shrink`) runs each seed on both servers in lockstep
@@ -144,7 +160,13 @@ $H shrink --profile everything --seed 42 --differential --id DIFF-001
   `Connect`, `Deliver`, `Pump`, `Cut`, `PowerCut`, `Reboot`, `Corrupt`, `JumpClock`, `Backup`,
   `Restore`, `ServerRestart`, `SetState`, `CloneDevice`, `Byzantine`, `CommitDelay`,
   `CommitFail`, `GatewayCrash`, `SlowRead`, `Impostor` (`Relay` and `ForgedServer`), `Publish`, `Fleet`, `Pin`, `ConfigSet`, `ForgeOffer`, `ForgeChunk`,
-  `SinkLoss`, `Defer` and `FinishDeferred`.
+  `SinkLoss`, `Defer`, `FinishDeferred`, `DamageFrame`, `RotEdge`, `CutAtBoot`,
+  `ReleaseQuarantine` and `OldProtocol`.
+- **Replay.** A seed names a scenario only for one set of weights. Families are appended with
+  weight zero, which changes no seed; giving one a weight changes every seed of that profile.
+  Since `DamageFrame` and the four after it, a seed of `storage`, `byzantine` or `everything` in
+  an older finding or run no longer gives the scenario it did. Check out the commit it was found
+  on, or use the shrunk scenario; that is why a finding keeps its scenario and not its seed.
 - `run` prints one line per failing seed and a summary: each signature, its seed count and
   share, and its first seed. A signature is `<Invariant>:<OpKind>`, where OpKind is the op after
   which the failure showed (`Heal` for the end-of-run check).
@@ -156,12 +178,14 @@ $H shrink --profile everything --seed 42 --differential --id DIFF-001
 |---|---|
 | `Phantom` | the server stores a block no device made |
 | `Duplicate` | the server stores a block twice. A block is told by its first sequence and its hash: two boots can seal the same bytes |
-| `OutOfOrder` | the server stores one device's blocks out of order (identities without clones) |
+| `OutOfOrder` | the server stores one device's blocks out of order (identities without clones). A block whose frame `DamageFrame` damaged is not judged once the epoch of that frame is retired: it arrived in its turn, was quarantined, and the device uploads it again in the new epoch |
 | `StoreShrank` | stored blocks disappeared without a restore |
 | `MarkRegressed` | `committed_next` fell within one epoch, without a restore. The epoch is the server's: a gateway can commit one whose Welcome never went out |
 | `PrematureTrim` | a block left a device's readable log while no backup held it, and no gap ever declared it; the op kind is where it vanished |
 | `SilentLoss` | after the heal, a block is on neither server nor device and no gap declares it |
-| `Undelivered` | after the heal, a block is still on a device and not on the server. A block in a frame of an earlier epoch that the server set aside in quarantine counts as delivered here and in `SilentLoss`: the server has the bytes. One in a frame of the current epoch does not: that frame should have been stored |
+| `Undelivered` | after the heal, a block is still on a device and not on the server. Two kinds of quarantined frame count as delivered here and in `SilentLoss`, for the server has the bytes, and still count once released: one of an earlier epoch, and one `DamageFrame` damaged, by the driver's own record of what it did. Any other frame of the current epoch does not: it should have been stored |
+| `UnopenedFrame` | a frame the server holds as `Stored` does not open under its device's key, or holds a block that device never sealed in that class |
+| `HiddenOutage` | after the heal, a device was off for some time after sealing something, and no gap in its own P0 blocks on the server, of time missing or of lost P0 records, spans it, compared as `(boot, ms)` |
 | `UnexpectedAlert` | alerts in a scenario with no clone, corruption, restore, byzantine op or gateway crash. `Relay` and `ForgedServer` are deliberately not on that list: a scenario holding them stays quiet, so any alert they cause surfaces. In every profile, a device refused as revoked while it was not. In the control profile, also an artifact alert that no forged op, power cut or failed deferred apply explains |
 | `Diverged` | (`--differential` only) the two servers sent a device different bytes, or disagree about the oracle's verdict, marks, epochs, stored blocks or alerts |
 | `Panic` | something panicked; the detail is the message |
