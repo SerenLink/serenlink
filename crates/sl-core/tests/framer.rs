@@ -306,6 +306,34 @@ fn a_frame_is_compressed_when_asked_and_smaller() {
     assert_eq!(used(Compression::Zstd), zstd, "none in a build without it");
 }
 
+/// Zeros after noise, one more each time, until zstd saves exactly what it costs.
+#[cfg(feature = "zstd")]
+#[test]
+fn a_frame_that_compression_leaves_as_long_goes_uncompressed() {
+    let tie = (0..200).find_map(|zeros| {
+        let mut blob = noise(100, 1);
+        blob.resize(100 + zeros, 0);
+        let mut b = Block::new(1, 0, 0);
+        b.push_sample(1, None, 0, Value::Blob(blob));
+        let (count, bytes) = encoded(&b);
+        let mut log = mem_log();
+        log.append(Class::P2, 1, 0, count, &bytes).unwrap();
+        let plain = next_as(&mut log, Class::P2, &Limits::default(), Compression::None).unwrap();
+        let mut header = opened(&plain).header;
+        header.compression = Compression::Zstd;
+        let blocks = [SealedBlock {
+            first_seq: 0,
+            count,
+            encoded: bytes,
+        }];
+        let packed = seal(&header, &blocks, &key()).unwrap();
+        (packed.len() == plain.signed.len()).then_some(log)
+    });
+    let mut log = tie.expect("a blob that zstd leaves as long");
+    let built = next_as(&mut log, Class::P2, &Limits::default(), Compression::Zstd).unwrap();
+    assert_eq!(opened(&built).header.compression, Compression::None);
+}
+
 #[test]
 fn asking_for_a_frame_does_not_move_the_cursor() {
     let mut log = mem_log();
