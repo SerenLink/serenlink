@@ -28,13 +28,13 @@ flowchart LR
 
 | Crate | Runs on | Purpose | Status |
 | --- | --- | --- | --- |
-| `sl-proto` | everywhere (`no_std`) | session messages (protobuf), signed objects (COSE over deterministic CBOR), block codec, frames, Merkle log and receipt verification | v1 ported; format 2 is milestone M1 |
-| `sl-core` | device (`no_std`) | durable log (the queue), recorder (5 s seals, 60 s frames, record on change with heartbeat), upload session, control lane, trust store | v1 ported; format 2 is M2 |
-| `sl-server-core` | server (sans-IO) | the server half of the protocol as a pure state machine over a storage trait, with an in-memory store | ported from v2, on protocol 1; protocol 2 is M2 |
-| `sl-sim` | CI | reference server, a second statement of the protocol, and the simulated boat | ported from v2, on protocol 1; protocol 2 is M2 |
-| `sl-hunt` | CI | seeded fault-finding against both servers, with invariants, a differential and a shrinker | ported from v2, on protocol 1; protocol 2 is M2 |
+| `sl-proto` | everywhere (`no_std`) | session messages (protobuf), signed objects (COSE over deterministic CBOR), block codec, frames, Merkle log and receipt verification | here: format 2 and protocol 2 |
+| `sl-core` | device (`no_std`) | durable log (the queue), recorder (5 s seals, record on change with heartbeat), framer (60 s frames), upload session, control lane, trust store | here, on in-memory storage; storage on disk comes with its shell |
+| `sl-server-core` | server (sans-IO) | the server half of the protocol as a pure state machine over a storage trait, with the store's contract tests and an in-memory store | here |
+| `sl-sim` | CI | reference server, a second statement of the protocol, and the simulated boat | here |
+| `sl-hunt` | CI | seeded fault-finding against both servers, with invariants, a differential and a shrinker | here |
 | `sl-plugin` | the boat's Pi, inside SignalK | `wasm32-wasip1` shell around `sl-core`: SignalK deltas in, TLS upload out | M2 |
-| `sl-verify` + Python verifier | anywhere | check evidence from a pinned trust root; the Python one shares no code with Rust | M1 (Python), M5 (Rust CLI) |
+| `sl-verify` + Python verifier | anywhere | check evidence from a pinned trust root; the Python one shares no code with Rust | Python here (`tools/verify_evidence.py`); Rust CLI M5 |
 | `sl-firmware` | appliance | ESP32-S3 shell around `sl-core` | M7 |
 
 Hardware is reached only through traits (`Storage`, clock, entropy, transport), so a shell is
@@ -42,20 +42,25 @@ glue: `sl-core` compiles unchanged for Linux, WASI and the ESP32.
 
 ## The record's journey
 
-1. **Record.** SignalK deltas (or bus frames on the appliance) become samples: recorded when a
-   value changes or its heartbeat passes, so silence always means "no data".
+1. **Record.** SignalK deltas (or bus frames on the appliance) become samples: every position,
+   and any other value when it changes or its heartbeat passes, so silence longer than the
+   heartbeat always means "no data".
 2. **Seal.** Every 5 s each class seals a block: columnar, scaled integers, bit packed, with time
    anchors (GNSS when present) and gap records. It is written and synced to the durable log with a
    CRC and a chain hash. A power cut loses at most 5 s.
-3. **Frame.** Every 60 s each class's sealed blocks (plus backlog, up to 256 KiB) become one frame,
-   built from the log when it is sent, compressed and signed by the device key (COSE_Sign1). The chain hashes in the header bind
-   content, order and continuity under one signature.
+3. **Frame.** Every 60 s each class's sealed blocks (up to 256 KiB) become one frame, built from
+   the log when it is sent, compressed and signed by the device key (COSE_Sign1). A backlog goes in
+   full frames, without waiting. The chain hashes in the header bind content, order and
+   continuity under one signature.
 4. **Upload.** The session sends frames within a byte credit the server grants. Each class goes
-   oldest first, and position and states (P0) go ahead of sensors (P1).
-5. **Acknowledge.** The server acknowledges a frame only after it has committed it, registered it
-   in the transparency log (M5), and returns the log index and registration time.
+   oldest first, and P0 goes ahead of P1, and P1 ahead of P2.
+5. **Acknowledge.** The server acknowledges a frame only after it has committed it. One that
+   arrives intact but cannot be accepted is kept in quarantine, with an alert, and then
+   acknowledged. From M5 the server also registers a frame in the transparency log first, and the
+   acknowledgement returns the log index and registration time.
 6. **Trim.** The device trims only what the server reports as backed up. Until then the log is the
-   queue: a weeks-long outage is a backlog, not a loss.
+   queue: a weeks-long outage is a backlog, not a loss. When the log is full it evicts its oldest
+   records, the lowest class first, and declares them in a gap before they go.
 
 ## Trust
 
@@ -76,9 +81,12 @@ The reasons for each choice are in `docs/adr/`.
 
 - Signed objects: a device refuses anything it does not fully understand (`crit`, payload keys
   below 1000). Informational fields use keys from 1000 and are ignored when unknown.
-- Session messages: unknown fields and enum values are logged and skipped, never fatal.
-- A frozen **update-me floor** (minimal hello, identity proof, update required, artifact download)
-  stays byte-for-byte on every future server, so any device can always update.
+- Session messages: once a session is open, unknown messages, fields and enum values are skipped.
+  An unknown device state counts as `Hold`. An upload of an unknown class closes the session: the
+  server can neither store nor acknowledge it.
+- An **update-me floor** (minimal hello, identity proof, update required, artifact download),
+  frozen from milestone M6, stays byte-for-byte on every later server, so any device can always
+  update.
 - A protocol version keeps full service for 3 years after its successor ships.
 - Until the first device outside the owner's control exists, formats may break; from milestone M6
   on, every change is backward compatible and tested in the old × new matrix.
