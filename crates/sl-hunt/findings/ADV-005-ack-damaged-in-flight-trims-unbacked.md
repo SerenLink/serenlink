@@ -4,7 +4,7 @@
 - **Severity:** data-loss (silent until a restore; no alert)
 - **Signature:** `PrematureTrim:Pump`
 - **Found with:** `sl-hunt run --profile byzantine --seeds 5000..30000 --stop-after 99` after the ADV-001 to ADV-004 fixes: seed 8117, 1 of 25 000 (0..5000 is clean)
-- **Test:** `tests/findings_adversary.rs::adv_005_an_ack_damaged_in_flight_trims_a_frame_not_backed_up`, `tests/explore_adversary_r2.rs::adv_005_one_bit_flipped_anywhere_in_a_server_message_loses_nothing`
+- **Test:** `tests/findings_adversary.rs::adv_005_an_ack_damaged_in_flight_trims_records_not_backed_up`, `tests/explore_adversary_r2.rs::adv_005_one_bit_flipped_anywhere_in_a_server_message_loses_nothing`
 - **Fixed:** `Welcome`, `Ack` and `Rewind` carry a check over their fields and the device acts on none that fails it
 
 ## Reproduction

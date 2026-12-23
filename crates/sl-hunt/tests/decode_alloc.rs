@@ -118,13 +118,7 @@ fn check(what: &str, input: &[u8]) {
         block <= LIMIT + BLOCK_LIMIT,
         "{what}: a block's decode allocated {block} bytes"
     );
-    let zstd = peak_during(|| {
-        drop(decompress(
-            Compression::Zstd,
-            input,
-            MAX_FRAME_BLOCKS_BYTES,
-        ))
-    });
+    let zstd = peak_during(|| drop(decompress(Compression::Zstd, input, MAX_FRAME_BLOCKS_BYTES)));
     assert!(zstd <= LIMIT, "{what}: decompress allocated {zstd} bytes");
     let env = peak_during(|| drop(Envelope::decode(input)));
     assert!(
@@ -185,7 +179,10 @@ fn no_decode_allocates_beyond_its_bound() {
         let raw = encoded(&block);
         assert!(raw.len() <= MAX_FRAME_BLOCKS_BYTES, "{name}");
         let peak = peak_during(|| {
-            assert!(Block::decode_bounded(&raw, MAX_FRAME_RECORDS).is_ok(), "{name}")
+            assert!(
+                Block::decode_bounded(&raw, MAX_FRAME_RECORDS).is_ok(),
+                "{name}"
+            )
         });
         assert!(
             peak <= BLOCK_LIMIT,
@@ -194,7 +191,10 @@ fn no_decode_allocates_beyond_its_bound() {
         );
         let frame = signed(block);
         let peak = peak_during(|| {
-            assert!(frame::open(&frame, &signer().public_key()).is_ok(), "{name}")
+            assert!(
+                frame::open(&frame, &signer().public_key()).is_ok(),
+                "{name}"
+            )
         });
         assert!(
             peak <= LIMIT + BLOCK_LIMIT,

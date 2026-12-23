@@ -1,7 +1,8 @@
 //! Ground the storage hunter covered that passes: power cuts at every byte offset across seal,
-//! flush, ack, trim and metadata writes, and corruption of every byte of every frame but the
-//! newest (STOR-002) when followed by a reboot (without one it is STOR-001). Large stores
-//! only: any eviction runs into STOR-003 and STOR-004.
+//! flush, ack, trim and metadata writes, and corruption of every byte of every record but
+//! the newest (STOR-002) when followed by a reboot (without one it is STOR-001). Then, in
+//! small stores, power cuts across an eviction and every capacity around the reserve.
+use sl_core::log::DECLARATION_RESERVE;
 use sl_core::storage::Storage;
 use sl_hunt::driver::{Driver, run};
 use sl_hunt::op::{Op, Op::*, Profile, Scenario};
@@ -31,7 +32,7 @@ fn sweep(name: &str, cuts: u64, mk: impl Fn(u64) -> Vec<Op>) {
 
 #[test]
 fn power_cut_at_every_offset_while_sealing() {
-    sweep("seal", 1200, |k| {
+    sweep("seal", 1900, |k| {
         vec![
             Record {
                 dev: 0,
@@ -61,7 +62,7 @@ fn power_cut_at_every_offset_while_sealing() {
 
 #[test]
 fn power_cut_at_every_offset_across_ack_trim_and_metadata() {
-    sweep("ack", 400, |k| {
+    sweep("ack", 1200, |k| {
         vec![
             Record {
                 dev: 0,
@@ -76,41 +77,71 @@ fn power_cut_at_every_offset_across_ack_trim_and_metadata() {
             },
             Backup,
             Pump { dev: 0 },
-            Record { dev: 0, seconds: 5 },
+            Record { dev: 0, seconds: 6 },
         ]
     });
-    // Enough frames that the trims cross the metadata's once-per-64 write.
-    sweep("many trims", 400, |k| {
-        vec![
+}
+
+/// While records stay in a class, a trim rewrites the metadata only once in 64. Each round here
+/// leaves records behind in every class, so the rounds count up to that write, and it is cut at
+/// every byte.
+#[test]
+fn power_cut_at_every_offset_of_the_metadata_write_after_many_trims() {
+    let rounds = |n: usize, k: u64| {
+        let round = [
             Record {
                 dev: 0,
-                seconds: 120,
+                seconds: 65,
             },
-            Connect { dev: 0 },
-            Pump { dev: 0 },
-            Backup,
             Pump { dev: 0 },
             Record {
                 dev: 0,
-                seconds: 30,
+                seconds: 16,
             },
-            Pump { dev: 0 },
+        ];
+        let mut ops = vec![Connect { dev: 0 }];
+        for _ in 0..n {
+            ops.extend(round.clone());
+            ops.extend([Backup, Pump { dev: 0 }]);
+        }
+        ops.extend(round);
+        ops.extend([
             PowerCut {
                 dev: 0,
                 after_bytes: k,
             },
             Backup,
             Pump { dev: 0 },
-            Record { dev: 0, seconds: 3 },
-        ]
-    });
+        ]);
+        ops
+    };
+    let writes = |n: usize| {
+        let mut d = Driver::new(1, BIG, false);
+        for op in &rounds(n, 0) {
+            d.apply(op);
+        }
+        d.devices[0].boot_id > 1
+    };
+    assert!(!writes(5), "most trims write no metadata");
+    let n = (6..30)
+        .find(|n| writes(*n))
+        .expect("one trim in 64 writes the metadata");
+    for zstd in [true, false] {
+        for k in 0..250 {
+            let mut ops = rounds(n, k);
+            ops.push(Record { dev: 0, seconds: 6 });
+            if let Err(f) = run(&scenario(zstd, ops)) {
+                panic!("round {n}, cut after {k} bytes, zstd {zstd}: {f}");
+            }
+        }
+    }
 }
 
 #[test]
 fn power_cut_at_every_offset_around_a_welcome() {
-    sweep("first welcome", 400, |k| {
+    sweep("first welcome", 500, |k| {
         vec![
-            Record { dev: 0, seconds: 5 },
+            Record { dev: 0, seconds: 6 },
             PowerCut {
                 dev: 0,
                 after_bytes: k,
@@ -119,14 +150,14 @@ fn power_cut_at_every_offset_around_a_welcome() {
             Pump { dev: 0 },
         ]
     });
-    sweep("second welcome", 400, |k| {
+    sweep("second welcome", 500, |k| {
         vec![
-            Record { dev: 0, seconds: 5 },
+            Record { dev: 0, seconds: 6 },
             Connect { dev: 0 },
             Pump { dev: 0 },
             Backup,
             Pump { dev: 0 },
-            Record { dev: 0, seconds: 5 },
+            Record { dev: 0, seconds: 6 },
             PowerCut {
                 dev: 0,
                 after_bytes: k,
@@ -140,7 +171,7 @@ fn power_cut_at_every_offset_around_a_welcome() {
 }
 
 #[test]
-fn corruption_of_any_byte_but_the_newest_frame_is_reported_after_a_reboot() {
+fn corruption_of_any_byte_but_the_newest_record_is_reported_after_a_reboot() {
     for zstd in [true, false] {
         for class in 0..3u8 {
             let mut d = Driver::new(1, BIG, zstd);
@@ -208,13 +239,12 @@ fn small(capacity: u64, zstd: bool, ops: Vec<Op>) -> Scenario {
 }
 
 /// A power cut at every byte offset of the writes in a `Record` that fills a small store: the
-/// plan, the declaration, the eviction's trims and their metadata writes are each cut. The
-/// storage hunt swept 153,600 of these (four capacities, four prefixes, four shapes).
+/// plan, the declaration, the eviction's trims and their metadata writes are each cut.
 #[test]
 fn power_cut_at_every_offset_across_eviction() {
     for zstd in [false, true] {
-        for capacity in [1024u64, 2048] {
-            for b in 0..1200 {
+        for capacity in [4096u64, 6144] {
+            for b in 0..1800 {
                 for tail in [
                     Record {
                         dev: 0,
@@ -246,12 +276,13 @@ fn power_cut_at_every_offset_across_eviction() {
     }
 }
 
-/// Every capacity from just above the reserve to a few frames past it, with no rot: eviction in
+/// Every capacity from the smallest a store may have, twice the reserve, to a few records past
+/// it, with no rot: eviction in
 /// every class order, declarations evicting declarations, a flush, an upload and reboots.
 #[test]
 fn every_capacity_around_the_declaration_reserve() {
     for zstd in [false, true] {
-        for capacity in 520u64..1700 {
+        for capacity in 2 * DECLARATION_RESERVE..5200 {
             for shape in 0..3 {
                 let mut ops = vec![Record {
                     dev: 0,

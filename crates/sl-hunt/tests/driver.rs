@@ -19,7 +19,7 @@ fn recorded_data_reaches_the_server_and_is_trimmed_after_backup() {
     let s = scenario(vec![
         Op::Record {
             dev: 0,
-            seconds: 20,
+            seconds: 40,
         },
         Op::Flush { dev: 0 },
         Op::Connect { dev: 0 },

@@ -4,7 +4,7 @@
 - **Severity:** data-loss (alerted as `Quarantined`, but the good copy is gone)
 - **Signature:** `PrematureTrim:Deliver`, `PrematureTrim:Heal` (and `PrematureTrim:Pump`)
 - **Found with:** `sl-hunt run --profile byzantine --seeds 0..3000 --stop-after 99`: seeds 743, 122 shrunk (byzantine failures total 27 of 3000, 0.9%, shared with ADV-003)
-- **Test:** `tests/findings_adversary.rs::adv_004_a_batch_damaged_in_flight_is_acked_and_the_intact_copy_trimmed`, `adv_004_variant_lost_at_heal`
+- **Test:** `tests/findings_adversary.rs::adv_004_a_frame_damaged_in_flight_is_acked_and_the_intact_copy_trimmed`, `adv_004_variant_lost_at_heal` (rebuilt with format 2, where a frame takes the place of a batch)
 - **Fixed:** a batch that fails its hash closes the session and is neither kept nor acknowledged
 
 ## Reproduction
@@ -50,4 +50,4 @@ for a shell, proxy or storage path between TLS termination and the gateway that 
 - Found while fixing: one bit flipped in `format_version`, or in its field tag, in flight. The
   batch reads as a frame format the server does not know and is quarantined and acknowledged.
   Fixed with the header check (`Batch.check`); test
-  `tests/explore_adversary_r2.rs::adv_003_adv_004_variant_one_bit_flipped_anywhere_in_a_batch_loses_nothing`.
+  `tests/explore_adversary_r2.rs::adv_003_adv_004_variant_one_bit_flipped_anywhere_in_a_frame_loses_nothing`.
