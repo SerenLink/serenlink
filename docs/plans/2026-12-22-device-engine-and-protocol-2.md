@@ -2216,6 +2216,17 @@ Run: `nix develop -c scripts/ci-checks.sh hunt`; expected: exit 0. Then the four
 git add -A crates && git commit -m "protocol: trust stores, certificates and manifests are format 2, in the device and both servers"
 ```
 
+> **Amended 2026-12-23 (#167).** The switch is as above. Where the steps were silent, or their text could not stand as written:
+> 1. **The versions a server speaks (Step 4).** `Welcome` gets its list with Task 10. Until then `Device` gives the control lane `[PROTOCOL_VERSION]`, the version the session is on, and test manifests list protocols 1 and 2.
+> 2. **"Marked valid" (Step 4).** The live `record::TimeAnchor` has no validity flag: the anchor that has one goes live with Task 9. So every anchor of source `Gnss` counts here, and no other source. **Task 9 must make `Device::anchor` keep only those marked valid.**
+> 3. **Refusals of a trust store's body (Step 4).** A body that does not parse, or is no successor, is refused with its own code. One whose version is not its manifest's is refused as `Malformed`: the spec names no code for it. So is a `ServerIdentity::new` whose certificate names another key, as `BadSignature`; that one never crosses the wire.
+> 4. **`Control`.** `skipped()` counts what does not parse. A deferred apply keeps its signed bytes, so that it can be judged again when the store changes. `SessionConfig` has a `hardware_id` too.
+> 5. **The servers (Step 5).** They keep a report's reason as the number the device sent (`u32`), since its meaning depends on the outcome (P4). The hardware id comes from the registration, not from the Hello, whose field is Task 10's; `DeviceRecord` holds it and the certificate. `Store::register` still returns its `Result`. A pin stays when a device registers again with other hardware: the device refuses the artifact. The reference server does not keep the certificate, which nothing reads before Task 10.
+> 6. **The generic `sl-sim` tests (Step 5)** were changed after the servers, so they were seen to fail another way: with both servers made to ignore a default's hardware id and to clamp the reason, the tests of each failed on both.
+> 7. **The hunt (Step 6).** `Publish` and `Rotate` lose `size_kb`, and `Publish` its device: a body's size follows from (kind, version), and version 2 of each kind is three chunks. The generator still draws the size and drops it, so that each seed stands for the same ops. A configuration's version now comes from one counter for all devices, and `ConfigSet` pins its device to the newest. A `Manifest` no longer carries its signature, so the oracle checks the signed bytes published under the version that was applied, and that the manifest applied is the one in them.
+> 8. **One hunt test flips fewer bits.** `adv_005_one_bit_flipped_anywhere_in_a_server_message_loses_nothing` ran a session for every bit the server sent, and a Challenge is now 8 KiB, nearly all of it one SLH-DSA signature. It flips every bit outside that signature and one in 257 inside it; `sl-proto`'s tests flip every byte of a certificate. It also no longer runs sessions for messages of the heal, which its flips never reached.
+> 9. **Deleted beyond Step 7's list:** `ArtifactKind::is_release`, true of every kind now that a configuration is one.
+
 ---
 
 ### Task 9: The switch, 2 of 3: frames
