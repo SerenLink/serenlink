@@ -14,7 +14,7 @@ IPs, personal names, ops detail, production data, keys. CI's public guard checks
 
 | Path | What |
 | --- | --- |
-| `crates/sl-proto` | wire types, codecs, signed objects (`no_std`). Format v2 lands in `sl_proto::v2` |
+| `crates/sl-proto` | wire types, codecs, signed objects, frames (`no_std`) |
 | `crates/sl-core` | device engine: durable log, recorder, session, control lane, trust (`no_std`) |
 | `crates/sl-server-core` | the server half of the protocol as a sans-IO state machine, the store contract, an in-memory store |
 | `crates/sl-sim` | the reference server and the simulated boat, for tests |
@@ -72,5 +72,5 @@ python3 scripts/check-agent-docs.py
 
 - Design invariants: `//!` module docs of the code they govern, then `docs/specs/`.
 - Why a format is the way it is: `docs/adr/`.
-- Glossary: product **V3** speaks **format 2 / protocol 2** (the first COSE formats; v1 is the
-  protobuf generation). The numbers are in committed vectors: do not renumber.
+- Glossary: product **V3** speaks **format 2 / protocol 2** (the first COSE formats; v1, the
+  protobuf generation, is gone from the code). The numbers are in committed vectors: do not renumber.
