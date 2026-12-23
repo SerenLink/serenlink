@@ -1285,6 +1285,18 @@ fn damaged_tail<S: Storage>(
 - `unsent` replaces `peek_unsent`'s header half. It first moves the cursor past every record at the cursor that is noted as rotted, as `peek_unsent` does today when it meets one, so a caller that asks again after a failed read always gets something later. Then, from the cursor, stop after 257 KiB of blocks or 65,536 records. A tail that holds no readable header is examined with `damaged_tail` and noted as undeclared rot.
 - `last_boot` is the greatest `(boot_id, sealed_at_ms)` over every record the scan reads and `meta.newest`, taken once in `open`. The newest record of a class is not enough: a re-declared outage is written under an earlier boot's id (P2).
 
+> **Amended 2026-12-23 (#164).** The interface is as above. Where the code of Steps 2, 5 and 6 fell short of spec 4.1, it differs:
+>
+> 1. *Another version is refused, never cut.* `Header::parse` returns a header of another version whose checksum holds, whatever count and length it states, so that `open` answers `Version` instead of taking it for a torn write. `open` cuts nothing before all three classes are known to be this version's. In the metadata, a slot of another version counts only when no slot holds a valid copy of this one.
+> 2. *A sound header over less than its record is a torn write*, and is cut without looking for trailers in the part of the block it left.
+> 3. *Repair repeats.* One-bit repair and the trailer search run again from where the last damage ended, in `open` and in `unsent`, until neither finds anything. Once was not enough when the newest records rotted in different ways.
+> 4. *A failed append is cut at once, or before the next append.* The storage may go on after an error, and a record appended behind the remains could be hidden inside the length a torn header states: lost without a word at the next start. `unsent` offers no record at or past the next sequence number for the same reason.
+> 5. *`unsent` stops once the headers are past 256 KiB of blocks or 65,536 records*, not at them, so the framer sees that the frame is full. It also moves the cursor past a damaged tail it has noted, when nothing before it is unsent.
+> 6. *The metadata is written when a trim removes the newest record of all*, also while its class keeps others, and when only unreadable bytes stay behind. An outage declared again is written under an earlier boot, so what stays need not name the last one. A metadata write that failed is tried again over the same slot, so the only good copy is never the one overwritten.
+> 7. *Two v1 tests are not ported*: v1 kept and offered records of an unknown version, and stepped over a longer header. Here another version is an error at open, and tests for that take their place. `MemStorage`'s own tests stay where they are.
+>
+> `v2_log_props.rs` has one property more: through any order of sealing, sending, acking, rot, declaring and reopening, each sealed record is held, with the server or noted as lost.
+
 - [ ] **Step 7: Run and commit**
 
 Run: `nix develop -c bash -c 'cargo nextest run -p sl-core && cargo check --no-default-features -p sl-core'`
