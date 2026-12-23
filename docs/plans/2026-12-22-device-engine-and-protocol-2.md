@@ -241,6 +241,7 @@ Expected: all pass; `#[ignore]`d tests are those ignored in v2.
 > - A profile's number is part of its seeds, so with the decoder's profile gone `Credit` is numbered 9 by hand: `credit`, `server-identity` and `control` keep the scenarios they had.
 > - `plants/`: the patches are made again for this code, two of the four no longer applied in v2 either. `plants/check.sh` copies this workspace, gives the control and the plants a target directory each (sharing one, cargo ran one tree's build for another's, and a planted bug hid another), and takes `PrematureTrim` too for `resume-from-sent`, which is how that bug shows since a batch states its cursor.
 > - The root `Cargo.toml` optimises, in dev, the crates the hunt's tests drive, as Task 2 Step 3 planned if the simulator's tests were slow: they were not, the hunt's are.
+> - The root `Cargo.toml` no longer sets `panic = "abort"` for release builds. The hunt catches a panic and reports it as the seed's failure; built to abort, it stopped at the first one without saying which seed or why. Only the hunt is built for release here, and it now refuses to compile with `abort`. A crate that needs `abort` later gets a profile of its own.
 
 - [ ] **Step 5: The CI job**
 
