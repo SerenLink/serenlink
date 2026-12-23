@@ -4,19 +4,23 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
+use sl_core::framer::Limits;
 use sl_core::log::DurableLog;
 use sl_core::mem_storage::MemStorage;
 use sl_core::session::{Session, SessionConfig, SessionError};
 use sl_proto::auth::{KeySigner, Signer, auth_message};
-use sl_proto::block::{Block, MAX_BLOCK_BYTES, block_hash};
-use sl_proto::compress::{Compression, compress};
+use sl_proto::compress::Compression;
 use sl_proto::ids::Class;
+use sl_proto::v2::block::Block;
+use sl_proto::v2::frame::{MAX_FRAME_BLOCKS_BYTES, MAX_FRAME_BYTES, MAX_FRAME_RECORDS};
+use sl_proto::v2::refusal::Refusal;
+use sl_proto::v2::signed::{Kind, open_one, seal_one};
 use sl_proto::value::Value;
-use sl_proto::varint::put_u64;
 use sl_proto::wire::{
-    Ack, Auth, Batch, Body, Credit, DeviceState, Envelope, Hello, Rewind, Welcome,
+    Ack, Auth, Body, Credit, DeviceState, Envelope, Frame, Hello, Rewind, Welcome,
 };
-use sl_server_core::test_identity;
+use sl_server_core::check::QuarantineReason;
+use sl_server_core::test_identity::{self, SealAs, frame_of};
 use sl_sim::refserver::{Alert, RefServer, SessionId};
 
 /// Counts live heap bytes, so a test can measure the high point of one call. Other tests in
@@ -71,23 +75,22 @@ const ID: [u8; 16] = [4; 16];
 const SEED: [u8; 32] = [9; 32];
 
 fn sample_block(n: u64) -> Vec<u8> {
-    let mut b = Block::new(3, 1);
+    let mut b = Block::new(3, 1, 0);
     for i in 0..n {
-        b.push_sample(1, i * 1000, Value::F64(i as f64 * 0.5));
-        b.push_sample(2, i * 1000, Value::I64(i as i64));
+        b.push_sample(1, None, i * 1000, Value::F64(i as f64 * 0.5));
+        b.push_sample(2, None, i * 1000, Value::I64(i as i64));
     }
     let mut out = Vec::new();
-    b.encode(&mut out);
+    b.encode(&mut out).unwrap();
     out
 }
 
-/// P0 holds four frames: [0,2) [2,6) [6,12) [12,20).
+/// P0 holds four records: [0,2) [2,6) [6,12) [12,20).
 fn filled_log() -> DurableLog<MemStorage> {
     let (mut log, _) = DurableLog::open(MemStorage::new(1 << 20)).unwrap();
     for n in 1..5 {
         let raw = sample_block(n);
-        log.append(Class::P0, 0, block_hash(&raw), (2 * n) as u32, &raw)
-            .unwrap();
+        log.append(Class::P0, 3, 0, (2 * n) as u32, &raw).unwrap();
     }
     log
 }
@@ -107,7 +110,10 @@ fn active_session(log: &mut DurableLog<MemStorage>) -> Session<KeySigner> {
             firmware_version: 1,
             config_version: 1,
             table_version: 1,
-            max_batches_per_poll: 64,
+            boot_id: 3,
+            limits: Limits::default(),
+            compression: Compression::None,
+            max_frames_per_poll: 64,
         },
         KeySigner::from_seed(SEED),
         test_identity::trust(),
@@ -150,19 +156,19 @@ fn held(log: &DurableLog<MemStorage>, class: Class) -> Vec<(u64, u64)> {
         .collect()
 }
 
-/// Sequence ranges of every Batch in `out`.
+/// Sequence ranges of every Frame in `out`.
 fn sent(out: &[Envelope]) -> Vec<(u64, u64)> {
     out.iter()
         .filter_map(|e| match &e.body {
-            Some(Body::Batch(b)) => Some((b.first_seq, b.first_seq + u64::from(b.count))),
+            Some(Body::Frame(f)) => Some((f.first_seq, f.end_seq)),
             _ => None,
         })
         .collect()
 }
 
 /// The rule: a server can make a device discard only what it has actually been sent. A Rewind
-/// forward moved the upload cursor past frames that were never sent; the next batch raised
-/// `sent_next` above them, and an Ack up to that batch trimmed them. The device now refuses such a
+/// forward moved the upload cursor past records that were never sent; the next frame raised
+/// `sent_next` above them, and an Ack up to that frame trimmed them. The device now refuses such a
 /// Rewind, which closes the connection. This test goes on as a server would that kept talking to a
 /// shell that did not close: the cursor has not moved, so nothing leaves the log that was not sent
 /// first.
@@ -174,7 +180,7 @@ fn adv_001_rewind_forward_then_ack_trims_frames_never_sent() {
     let all = vec![(0, 2), (2, 6), (6, 12), (12, 20)];
     assert_eq!(held(&log, Class::P0), all);
 
-    // The hostile server tries to skip the cursor to the last frame, or past the end.
+    // The hostile server tries to skip the cursor to the last record, or past the end.
     for from_seq in [12, 20, u64::MAX] {
         // A hostile server takes the check over whatever it chooses to claim.
         let rewind = Body::Rewind(
@@ -191,7 +197,7 @@ fn adv_001_rewind_forward_then_ack_trims_frames_never_sent() {
             "a Rewind to {from_seq} with nothing sent"
         );
     }
-    // An Ack for frames the Rewind would have stepped over is refused as before.
+    // An Ack for records the Rewind would have stepped over is refused as before.
     let ack = Body::Ack(
         Ack {
             class: 0,
@@ -208,7 +214,7 @@ fn adv_001_rewind_forward_then_ack_trims_frames_never_sent() {
         "nothing was sent, so nothing may go"
     );
 
-    // It grants credit all the same. The upload starts from the first frame, not the last.
+    // It grants credit all the same. The upload starts from the first record, not the last.
     send(
         &mut s,
         &mut log,
@@ -217,8 +223,8 @@ fn adv_001_rewind_forward_then_ack_trims_frames_never_sent() {
             bytes: 1 << 20,
         }),
     );
-    let out = s.poll(&mut log).unwrap();
-    assert_eq!(sent(&out), all, "every frame went out, in order");
+    let out = s.poll(&mut log, 0).unwrap();
+    assert_eq!(sent(&out), [(0, 20)], "every record went out, in one frame");
 
     // Now the same Ack names only what was sent.
     let accepted = s.on_message(Envelope::of(ack), &mut log).is_ok();
@@ -226,16 +232,19 @@ fn adv_001_rewind_forward_then_ack_trims_frames_never_sent() {
     let still_held = held(&log, Class::P0);
     let lost: Vec<_> = all
         .iter()
-        .filter(|r| !still_held.contains(r) && !was_sent.contains(r))
+        .filter(|r| {
+            let within = |s: &&(u64, u64)| s.0 <= r.0 && r.1 <= s.1;
+            !still_held.contains(r) && was_sent.iter().find(within).is_none()
+        })
         .collect();
     assert!(
         lost.is_empty(),
-        "Ack accepted: {accepted}; frames trimmed although never sent: {lost:?}"
+        "Ack accepted: {accepted}; records trimmed although never sent: {lost:?}"
     );
 }
 
 /// A server with one registered device whose session is Active, as a real handshake leaves it.
-fn active_server() -> (RefServer, SessionId) {
+fn active_server() -> (RefServer, SessionId, [u8; 16]) {
     let mut server = RefServer::new("h", [64 << 10; 3]);
     server.register(
         ID,
@@ -266,269 +275,254 @@ fn active_server() -> (RefServer, SessionId) {
         .to_vec();
     let reply = server.on_message(sid, Envelope::of(Body::Auth(Auth { signature })));
     assert!(!reply.close, "handshake completes");
-    (server, sid)
-}
-
-/// A valid block just under `MAX_BLOCK_BYTES`: one Bool column of `n` samples, two bytes each.
-fn widest_block() -> (Vec<u8>, u32) {
-    let n = (MAX_BLOCK_BYTES - 32) / 2;
-    let mut raw = vec![1u8];
-    for _ in 0..5 {
-        put_u64(&mut raw, 0); // boot, table, defines, anchors, gaps
-    }
-    put_u64(&mut raw, 1); // one column
-    put_u64(&mut raw, 1); // local id
-    raw.push(4); // Bool
-    put_u64(&mut raw, n as u64);
-    raw.extend(std::iter::repeat_n(0u8, 2 * n)); // time deltas, then values
-    assert!(raw.len() <= MAX_BLOCK_BYTES);
-    (raw, n as u32)
-}
-
-/// Decoding hostile bytes may allocate at most 4 x MAX_BLOCK_BYTES, and a batch's record count is
-/// held to its limit before anything is decompressed. A batch that claims one record but carries a
-/// zstd-packed block of half a million passed the claim check, was decompressed, and was decoded
-/// into per-sample structures ~40x the input's size. The block is now decoded only as far as the
-/// claim.
-#[test]
-fn adv_002_a_lying_record_count_lets_a_small_batch_allocate_40x_max_block() {
-    let (raw, n) = widest_block();
-    let block = compress(Compression::Zstd, &raw).unwrap();
-    let wire_len = block.len();
-    let (mut server, sid) = active_server();
-    let mut batch = Batch {
-        class: 0,
-        first_seq: 0,
-        count: 1, // the claim the limit checks; the block holds `n`
-        format_version: 1,
-        compression: Compression::Zstd as u32,
-        hash: block_hash(&raw).to_vec(),
-        block,
-        chain: vec![0; 16],
-        cursor_seq: Some(0),
-        check: Vec::new(),
+    let Some(Body::Welcome(w)) = &reply.out[0].body else {
+        panic!("no welcome")
     };
-    batch.check = batch.header_check().to_vec();
-    let (reply, peak) = peak_during(|| server.on_message(sid, Envelope::of(Body::Batch(batch))));
+    let epoch = w.epoch.as_slice().try_into().unwrap();
+    (server, sid, epoch)
+}
+
+/// Decoding hostile bytes may allocate at most four times what the blocks of a frame may take,
+/// beyond what the records they claim to hold need. A batch that claimed one record but carried a
+/// packed block of half a million passed the claim check, was decompressed, and was decoded into
+/// per-sample structures ~40x the input's size. A block is now decoded only as far as the claim
+/// of the frame it is in, and a run of equal values makes a block of tens of thousands of records
+/// some tens of bytes long, so nothing but the claim bounds it.
+#[test]
+fn adv_002_a_lying_record_count_lets_a_small_frame_allocate_40x_its_blocks() {
+    let mut wide = Block::new(3, 1, 0);
+    for _ in 0..MAX_FRAME_RECORDS {
+        wide.push_sample(1, Some(0), 0, Value::F64(1.0));
+    }
+    let (mut server, sid, epoch) = active_server();
+    let signer = KeySigner::from_seed(SEED);
+    let seal_as = SealAs {
+        device: ID,
+        epoch,
+        class: Class::P0,
+        first_seq: 0,
+        chain_before: [0; 32],
+    };
+    let honest = frame_of(&signer, &seal_as, &[wide]);
+    let mut payload = open_one(
+        &honest.frame,
+        Kind::Frame,
+        MAX_FRAME_BYTES,
+        &signer.public_key(),
+    )
+    .unwrap();
+    // The one block's count, 65,536 as a varint, is made 16,384: as long, and a lie.
+    let count = [0x80, 0x80, 0x04];
+    let at = payload.windows(3).rposition(|w| w == count).unwrap();
+    payload[at + 2] = 0x01;
+    let lying = Frame {
+        frame: seal_one(Kind::Frame, payload, &signer),
+        check: Vec::new(),
+        ..honest
+    }
+    .with_check();
+    let wire_len = lying.frame.len();
+    assert!(wire_len < 1024, "a frame of {wire_len} bytes");
+
+    let (reply, peak) = peak_during(|| server.on_message(sid, Envelope::of(Body::Frame(lying))));
     assert!(!reply.close);
+    let refused = QuarantineReason::Refused(Refusal::Malformed);
     assert!(
         server
             .alerts
-            .contains(&Alert::Quarantined(ID, Class::P0, 0)),
-        "the count mismatch is caught"
+            .contains(&Alert::Quarantined(ID, Class::P0, 0, refused)),
+        "the count mismatch is caught: {:?}",
+        server.alerts
     );
-    let limit = 4 * MAX_BLOCK_BYTES;
+    let limit = 4 * MAX_FRAME_BLOCKS_BYTES;
     assert!(
         peak <= limit,
-        "a {wire_len}-byte batch claiming 1 record (holding {n}) made the server allocate \
-         {peak} bytes, limit {limit}"
+        "a {wire_len}-byte frame claiming 16384 records (holding {MAX_FRAME_RECORDS}) made the \
+         server allocate {peak} bytes, limit {limit}"
     );
 }
 
-/// Byzantine: two batches swapped in flight. The later one was taken as a gap left by eviction
-/// (`first_seq > committed_next`), so the earlier one then looked like a resend
-/// (`end <= committed_next`) and was acknowledged without being stored. After a backup the
-/// device trimmed it: lost, with no gap and no alert. The later batch now states a cursor
-/// that is not the server's mark, and the session is closed instead.
-#[test]
-fn adv_003_reordered_batches_ack_the_earlier_one_unstored() {
-    #[allow(unused_imports)]
-    use sl_hunt::op::{Dir::*, Op::*, Profile, Scenario};
-    let s = Scenario {
-        profile: Profile::Byzantine,
-        devices: 2,
-        capacity: 67108864,
-        zstd: true,
-        ops: vec![
-            Connect { dev: 1 },
-            Pump { dev: 1 },
-            Record { dev: 1, seconds: 6 },
-            Deliver {
-                dev: 1,
-                dir: Up,
-                n: 1,
-            },
-            Reorder { dev: 1, dir: Up },
-            Pump { dev: 1 },
-            Backup,
-            Pump { dev: 1 },
-        ],
-    };
-    check(&s);
+/// A device back from `boots` boots offline, connected, with everything it holds on the link and
+/// none of it delivered. A frame covers at most 16 boots, so the first two are both P0's.
+fn boots_on_the_link(boots: usize) -> Vec<sl_hunt::op::Op> {
+    use sl_hunt::op::{Dir::*, Op::*};
+    let (up, down) = (
+        |n| Deliver { dev: 0, dir: Up, n },
+        |n| Deliver {
+            dev: 0,
+            dir: Down,
+            n,
+        },
+    );
+    let mut ops = Vec::new();
+    for _ in 0..boots {
+        ops.extend([
+            Record { dev: 0, seconds: 2 },
+            Flush { dev: 0 },
+            Reboot { dev: 0 },
+        ]);
+    }
+    // Hello, Challenge, Auth; then the Welcome with the credit, and one poll.
+    ops.extend([
+        Connect { dev: 0 },
+        up(1),
+        down(1),
+        up(1),
+        down(u32::MAX),
+        up(0),
+    ]);
+    ops
 }
 
-/// ADV-003 variant: the same swap, then a fresh epoch (a flipped bit in the next Hello's epoch)
-/// makes the device upload everything again, and the skipped block lands after its successor.
-#[test]
-fn adv_003_variant_out_of_order_after_fresh_epoch() {
-    #[allow(unused_imports)]
-    use sl_hunt::op::{Dir::*, Op::*, Profile, Scenario};
-    let s = Scenario {
-        profile: Profile::Byzantine,
-        devices: 3,
-        capacity: 67108864,
-        zstd: true,
-        ops: vec![
-            Connect { dev: 2 },
-            Record {
-                dev: 2,
-                seconds: 23,
-            },
-            Pump { dev: 2 },
-            Record {
-                dev: 2,
-                seconds: 27,
-            },
-            Deliver {
-                dev: 2,
-                dir: Up,
-                n: 1,
-            },
-            Record {
-                dev: 2,
-                seconds: 25,
-            },
-            Reorder { dev: 2, dir: Up },
-            Pump { dev: 2 },
-            Connect { dev: 2 },
-            BitFlip {
-                dev: 2,
-                dir: Up,
-                at: 3853,
-            },
-            Pump { dev: 2 },
-        ],
-    };
-    check(&s);
-}
-
-/// Byzantine: a bit flipped in a batch's block in flight. The server found the hash did not
-/// match, quarantined the damaged bytes and still advanced the mark, so the device trimmed
-/// its own intact copy at the next backup. The server now closes the session without an Ack.
-#[test]
-fn adv_004_a_batch_damaged_in_flight_is_acked_and_the_intact_copy_trimmed() {
-    #[allow(unused_imports)]
-    use sl_hunt::op::{Dir::*, Op::*, Profile, Scenario};
-    let s = Scenario {
-        profile: Profile::Byzantine,
-        devices: 3,
-        capacity: 67108864,
-        zstd: true,
-        ops: vec![
-            Connect { dev: 2 },
-            Pump { dev: 2 },
-            Record { dev: 2, seconds: 6 },
-            Deliver {
-                dev: 2,
-                dir: Up,
-                n: 1,
-            },
-            BitFlip {
-                dev: 2,
-                dir: Up,
-                at: 292,
-            },
-            Pump { dev: 2 },
-            Backup,
-            Deliver {
-                dev: 2,
-                dir: Down,
-                n: 1,
-            },
-        ],
-    };
-    check(&s);
-}
-
-/// ADV-004 variant: the damaged batch is the last one, and the loss shows at the heal.
-#[test]
-fn adv_004_variant_lost_at_heal() {
-    #[allow(unused_imports)]
-    use sl_hunt::op::{Dir::*, Op::*, Profile, Scenario};
-    let s = Scenario {
-        profile: Profile::Byzantine,
-        devices: 3,
-        capacity: 67108864,
-        zstd: true,
-        ops: vec![
-            Connect { dev: 2 },
-            Record {
-                dev: 2,
-                seconds: 10,
-            },
-            Pump { dev: 2 },
-            Record { dev: 2, seconds: 3 },
-            Deliver {
-                dev: 2,
-                dir: Up,
-                n: 1,
-            },
-            BitFlip {
-                dev: 2,
-                dir: Up,
-                at: 2742,
-            },
-            Deliver {
-                dev: 2,
-                dir: Up,
-                n: 1,
-            },
-        ],
-    };
-    check(&s);
-}
-
-/// Byzantine: one bit flipped in an Ack on its way to the device raised `backed_up_next` from
-/// 33 to 35, still within what was committed and sent. The device trimmed a frame no backup
-/// held, and a restore then lost the server's copy. An Ack now carries a check over its
-/// fields, and the device acts on none that fails it.
-///
-/// The Ack grew from 6 bytes to 16 with the check, so this `at` now lands on byte 5 of the
-/// check, not on `backed_up_next`. In a 16-byte message `BitFlip` flips bit `i % 8` of byte
-/// `i`, so the one bit of byte 5 (`backed_up_next`, 33) it can reach lowers the mark to 1 and
-/// cannot raise it. The flip as found is pinned instead by
-/// `crates/sl-core/tests/session.rs::an_ack_is_acted_on_only_with_its_check`, and every bit of
-/// every Ack by `explore_adversary_r2.rs::adv_005_one_bit_flipped_anywhere_in_a_server_message_loses_nothing`.
-#[test]
-fn adv_005_an_ack_damaged_in_flight_trims_a_frame_not_backed_up() {
-    #[allow(unused_imports)]
-    use sl_hunt::op::{Dir::*, Op::*, Profile, Scenario};
-    let s = Scenario {
-        profile: Profile::Byzantine,
+fn byzantine(ops: Vec<sl_hunt::op::Op>) -> sl_hunt::op::Scenario {
+    sl_hunt::op::Scenario {
+        profile: sl_hunt::op::Profile::Byzantine,
         devices: 1,
         capacity: 67108864,
         zstd: true,
-        ops: vec![
-            Connect { dev: 0 },
-            Record {
-                dev: 0,
-                seconds: 11,
-            },
-            Record {
-                dev: 0,
-                seconds: 11,
-            },
-            Record {
-                dev: 0,
-                seconds: 11,
-            },
-            Pump { dev: 0 },
-            Backup,
-            Pump { dev: 0 },
-            Record { dev: 0, seconds: 1 },
-            Deliver {
-                dev: 0,
-                dir: Up,
-                n: 1,
-            },
-            BitFlip {
-                dev: 0,
-                dir: Down,
-                at: 3569,
-            },
-            Pump { dev: 0 },
-            Restore,
-        ],
-    };
-    check(&s);
+        ops,
+    }
+}
+
+/// Byzantine: two frames swapped in flight. The later one was taken as a gap left by eviction
+/// (`first_seq > committed_next`), so the earlier one then looked like a resend
+/// (`end <= committed_next`) and was acknowledged without being stored. After a backup the
+/// device trimmed it: lost, with no gap and no alert. The later frame now states a cursor
+/// that is not the server's mark, and the session is closed instead.
+#[test]
+fn adv_003_reordered_frames_ack_the_earlier_one_unstored() {
+    use sl_hunt::op::{Dir::*, Op::*};
+    let mut ops = boots_on_the_link(20);
+    ops.extend([
+        Reorder { dev: 0, dir: Up },
+        Pump { dev: 0 },
+        Backup,
+        Pump { dev: 0 },
+    ]);
+    check(&byzantine(ops));
+}
+
+/// ADV-003 variant: the same swap, then a fresh epoch (a flipped bit in the next Hello's epoch)
+/// makes the device upload everything again, and the skipped records land after their successors.
+#[test]
+fn adv_003_variant_out_of_order_after_fresh_epoch() {
+    use sl_hunt::op::{Dir::*, Op::*};
+    let mut ops = boots_on_the_link(20);
+    ops.extend([
+        Reorder { dev: 0, dir: Up },
+        Pump { dev: 0 },
+        Connect { dev: 0 },
+        // Byte 30 of the Hello is in its epoch.
+        BitFlip {
+            dev: 0,
+            dir: Up,
+            at: 30,
+        },
+        Pump { dev: 0 },
+    ]);
+    check(&byzantine(ops));
+}
+
+/// Byzantine: a bit flipped in the records of a batch in flight. The server found the hash did not
+/// match, quarantined the damaged bytes and still advanced the mark, so the device trimmed
+/// its own intact copy at the next backup. The server now closes the session without an Ack.
+#[test]
+fn adv_004_a_frame_damaged_in_flight_is_acked_and_the_intact_copy_trimmed() {
+    use sl_hunt::op::{Dir::*, Op::*};
+    check(&byzantine(vec![
+        Connect { dev: 0 },
+        Pump { dev: 0 },
+        Record {
+            dev: 0,
+            seconds: 61,
+        },
+        Deliver {
+            dev: 0,
+            dir: Up,
+            n: 0,
+        },
+        BitFlip {
+            dev: 0,
+            dir: Up,
+            at: 292,
+        },
+        Pump { dev: 0 },
+        Backup,
+        Deliver {
+            dev: 0,
+            dir: Down,
+            n: 1,
+        },
+    ]));
+}
+
+/// ADV-004 variant: the damaged frame is the last one, and the loss shows at the heal.
+#[test]
+fn adv_004_variant_lost_at_heal() {
+    use sl_hunt::op::{Dir::*, Op::*};
+    check(&byzantine(vec![
+        Connect { dev: 0 },
+        Record {
+            dev: 0,
+            seconds: 10,
+        },
+        Pump { dev: 0 },
+        Record {
+            dev: 0,
+            seconds: 70,
+        },
+        Deliver {
+            dev: 0,
+            dir: Up,
+            n: 0,
+        },
+        BitFlip {
+            dev: 0,
+            dir: Up,
+            at: 500,
+        },
+        Deliver {
+            dev: 0,
+            dir: Up,
+            n: 1,
+        },
+    ]));
+}
+
+/// Byzantine: one bit flipped in an Ack on its way to the device raised `backed_up_next` from
+/// 33 to 35, still within what was committed and sent. The device trimmed records no backup
+/// held, and a restore then lost the server's copy. An Ack now carries a check over its
+/// fields, and the device acts on none that fails it. Here the flip raises the mark by 32.
+///
+/// Every bit of every Ack is flipped by `explore_adversary_r2.rs`'s
+/// `adv_005_one_bit_flipped_anywhere_in_a_server_message_loses_nothing`.
+#[test]
+fn adv_005_an_ack_damaged_in_flight_trims_records_not_backed_up() {
+    use sl_hunt::op::{Dir::*, Op::*};
+    check(&byzantine(vec![
+        Connect { dev: 0 },
+        Record {
+            dev: 0,
+            seconds: 33,
+        },
+        Pump { dev: 0 },
+        Backup,
+        Pump { dev: 0 },
+        Record {
+            dev: 0,
+            seconds: 70,
+        },
+        Deliver {
+            dev: 0,
+            dir: Up,
+            n: 1,
+        },
+        BitFlip {
+            dev: 0,
+            dir: Down,
+            at: 5,
+        },
+        Pump { dev: 0 },
+        Restore,
+    ]));
 }

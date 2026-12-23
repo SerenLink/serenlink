@@ -1,17 +1,17 @@
 //! Round 2, adversary: a hostile server against the whole device (recorder, log with rot,
 //! session), driven through `HuntDevice`. Rewinds only go back (ADV-001 is known), so what is
-//! left to find is the new rot / declaration machinery. The oracle: a data-bearing frame that
+//! left to find is the new rot / declaration machinery. The oracle: a data-bearing record that
 //! leaves the log, was never sent, and is covered by no gap that was ever seen in a P0
-//! frame, is a loss nobody declared.
+//! record, is a loss nobody declared.
 use std::collections::{BTreeMap, BTreeSet};
 
 use proptest::prelude::*;
-use sl_core::frame::HEADER_LEN;
+use sl_core::record::{HEADER_LEN, OVERHEAD};
 use sl_core::storage::Storage;
 use sl_hunt::device::HuntDevice;
-use sl_proto::block::Block;
-use sl_proto::compress::{Compression, decompress};
 use sl_proto::ids::Class;
+use sl_proto::v2::block::Block;
+use sl_proto::v2::frame::{ChainHash, block_hash, chain_hash, open};
 use sl_proto::wire::{Ack, Body, Credit, DeviceState, Envelope, Mark, Rewind, Welcome};
 use sl_server_core::test_identity;
 
@@ -19,9 +19,11 @@ use sl_server_core::test_identity;
 enum Act {
     Record(u32),
     Flush,
+    /// Whatever is sealed goes at the next poll.
+    SendNow,
     CorruptPayload {
         class: u8,
-        frame: u8,
+        record: u8,
         at: u16,
     },
     CorruptAny {
@@ -53,7 +55,8 @@ fn act() -> impl Strategy<Value = Act> {
     prop_oneof![
         6 => (1u32..40).prop_map(Act::Record),
         1 => Just(Act::Flush),
-        3 => (0u8..3, any::<u8>(), any::<u16>()).prop_map(|(class, frame, at)| Act::CorruptPayload { class, frame, at }),
+        3 => Just(Act::SendNow),
+        3 => (0u8..3, any::<u8>(), any::<u16>()).prop_map(|(class, record, at)| Act::CorruptPayload { class, record, at }),
         1 => (0u8..3, any::<u16>()).prop_map(|(class, at)| Act::CorruptAny { class, at }),
         1 => (0u16..600).prop_map(Act::PowerCut),
         1 => Just(Act::Reboot),
@@ -68,9 +71,9 @@ fn act() -> impl Strategy<Value = Act> {
 struct World {
     dev: HuntDevice,
     epochs: u8,
-    /// (class, first_seq, end_seq, chain)
-    sent: Vec<(usize, u64, u64, [u8; 16])>,
-    /// (class, first, end) of every gap ever seen in a P0 frame.
+    /// (class, first_seq, end_seq, chain) of every block sent.
+    sent: Vec<(usize, u64, u64, ChainHash)>,
+    /// (class, first, end) of every gap ever seen in a P0 record.
     declared: Vec<(usize, u64, u64)>,
     /// (class, first_seq, count) -> data-bearing
     kind: BTreeMap<(usize, u64, u32), bool>,
@@ -91,10 +94,10 @@ impl World {
         w
     }
 
-    fn frames(&self, class: usize) -> Vec<sl_core::log::FrameRef> {
+    fn records(&self, class: usize) -> Vec<sl_core::log::RecordRef> {
         self.dev
             .log()
-            .front_frames(Class::ALL[class], u64::MAX)
+            .front_records(Class::ALL[class], u64::MAX)
             .unwrap_or_default()
     }
 
@@ -112,9 +115,9 @@ impl World {
             return ends[(p as usize / 2) % ends.len()];
         }
         let mut b = vec![0u64, self.dev.log().next_seq(Class::ALL[class])];
-        for f in self.frames(class) {
-            b.push(f.first_seq);
-            b.push(f.end_seq());
+        for f in self.records(class) {
+            b.push(f.header.first_seq);
+            b.push(f.header.end_seq());
         }
         b[p as usize % b.len()]
     }
@@ -125,14 +128,15 @@ impl World {
 
     fn poll(&mut self) {
         for e in self.dev.poll() {
-            if let Some(Body::Batch(b)) = e.body {
-                let chain: [u8; 16] = b.chain.as_slice().try_into().unwrap();
-                self.sent.push((
-                    b.class as usize,
-                    b.first_seq,
-                    b.first_seq + u64::from(b.count),
-                    chain,
-                ));
+            if let Some(Body::Frame(f)) = e.body {
+                let opened =
+                    open(&f.frame, &self.dev.public_key()).expect("the device's own frame opens");
+                let mut chain = opened.header.chain_before;
+                for b in &opened.blocks {
+                    chain = chain_hash(&chain, b.first_seq, b.count, &block_hash(&b.encoded));
+                    let end = b.first_seq + u64::from(b.count);
+                    self.sent.push((f.class as usize, b.first_seq, end, chain));
+                }
             }
         }
     }
@@ -166,7 +170,7 @@ impl World {
                 let chain = match (chain_kind, known) {
                     (0, Some(k)) => k.3.to_vec(),
                     (2, _) => Vec::new(),
-                    _ => vec![0xAB; 16],
+                    _ => vec![0xAB; 32],
                 };
                 Mark {
                     class: u32::from(class),
@@ -211,12 +215,13 @@ impl World {
         match a {
             Act::Record(s) => self.dev.record(*s),
             Act::Flush => self.dev.flush(),
-            Act::CorruptPayload { class, frame, at } => {
+            Act::SendNow => self.dev.send_now(),
+            Act::CorruptPayload { class, record, at } => {
                 let c = *class as usize;
-                let fr = self.frames(c);
+                let fr = self.records(c);
                 if !fr.is_empty() {
-                    let f = fr[*frame as usize % fr.len()];
-                    let payload_len = f.next_offset - f.offset - HEADER_LEN as u64;
+                    let f = fr[*record as usize % fr.len()];
+                    let payload_len = f.next_offset - f.offset - OVERHEAD as u64;
                     if payload_len > 0 {
                         let start = self.dev.log().storage().start(Class::ALL[c]);
                         let rel =
@@ -224,12 +229,12 @@ impl World {
                         self.check();
                         self.dev.corrupt(Class::ALL[c], rel);
                         // A byte that rotted before is not hit again (HARNESS-001): the hit
-                        // moves on, and can reach the next frame's header, as `CorruptAny` does.
+                        // moves on, and can reach the next record's header, as `CorruptAny` does.
                         self.present = (0..3)
                             .flat_map(|c| {
-                                self.frames(c)
+                                self.records(c)
                                     .into_iter()
-                                    .map(move |f| (c, f.first_seq, f.count))
+                                    .map(move |f| (c, f.header.first_seq, f.header.count))
                             })
                             .collect();
                     }
@@ -239,12 +244,12 @@ impl World {
                 self.check();
                 self.dev
                     .corrupt(Class::ALL[*class as usize], u64::from(*at));
-                // a rotted header makes its frame invisible at once: not a destruction
+                // a rotted header makes its record invisible at once: not a destruction
                 self.present = (0..3)
                     .flat_map(|c| {
-                        self.frames(c)
+                        self.records(c)
                             .into_iter()
-                            .map(move |f| (c, f.first_seq, f.count))
+                            .map(move |f| (c, f.header.first_seq, f.header.count))
                     })
                     .collect();
             }
@@ -278,7 +283,7 @@ impl World {
                 ));
             }
             Act::RewindBack { class, back } => {
-                // never forward of the end of the last frame sent
+                // never forward of the end of the last block sent
                 let cursor = self
                     .sent
                     .iter()
@@ -310,17 +315,15 @@ impl World {
     fn check(&mut self) -> Option<String> {
         for class in Class::ALL {
             let c = class.index();
-            let Ok(frames) = self.dev.log().read_all(class) else {
+            let Ok(records) = self.dev.log().read_all(class) else {
                 continue;
             };
-            for f in frames {
+            for f in records {
                 let key = (c, f.header.first_seq, f.header.count);
                 if self.kind.contains_key(&key) && class != Class::P0 {
                     continue;
                 }
-                let raw = Compression::from_u8(f.header.compression)
-                    .and_then(|k| decompress(k, &f.payload, 1 << 20).ok());
-                if let Some(block) = raw.and_then(|r| Block::decode(&r).ok()) {
+                if let Ok(block) = Block::decode_bounded(&f.block, f.header.count) {
                     for g in &block.gaps {
                         if g.lost_records > 0 {
                             let t = (
@@ -340,8 +343,8 @@ impl World {
         }
         let mut now = BTreeSet::new();
         for c in 0..3 {
-            for f in self.frames(c) {
-                now.insert((c, f.first_seq, f.count));
+            for f in self.records(c) {
+                now.insert((c, f.header.first_seq, f.header.count));
             }
         }
         let mut found = None;
@@ -369,7 +372,7 @@ proptest! {
     #![proptest_config(ProptestConfig { cases: std::env::var("ADV_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(3000), failure_persistence: None, ..ProptestConfig::default() })]
     #[test]
     fn a_hostile_server_cannot_make_the_device_destroy_undeclared_data(
-        cap in prop_oneof![Just(2048u64), Just(4096), Just(16384), Just(1 << 20)],
+        cap in prop_oneof![Just(6144u64), Just(8192), Just(16384), Just(1 << 20)],
         acts in proptest::collection::vec(act(), 1..60),
     ) {
         let mut w = World::new(cap);
@@ -383,52 +386,67 @@ proptest! {
 }
 
 /// Found while fixing ADV-003 and ADV-004, and the same two losses by another road: one bit
-/// flipped in a batch's header instead of its block. A `first_seq` raised by a flip read as a
-/// jump the device had made, so the batches behind it were acknowledged as resends and never
-/// stored. A changed `format_version` read as a format to set aside, so the batch was
-/// quarantined and acknowledged. The device now sends a check over the header and the server
-/// believes no header that fails it. This flips every bit of the second and third batch of
-/// an upload in turn, with a backup straight after, and nothing may be lost.
+/// flipped in what a message says of its records instead of in the records. A `first_seq` raised
+/// by a flip read as a jump the device had made, so what came behind it was acknowledged as a
+/// resend and never stored. A changed `format_version` read as a format to set aside, so the
+/// records were quarantined and acknowledged. The device sends a check over the whole message and
+/// the server believes none that fails it. This flips bits of the second and third frame of an
+/// upload in turn, every bit outside the signed bytes and one in every 32 bytes of those, with a
+/// backup straight after, and nothing may be lost.
 #[test]
-fn adv_003_adv_004_variant_one_bit_flipped_anywhere_in_a_batch_loses_nothing() {
-    #[allow(unused_imports)]
-    use sl_hunt::op::{Dir::*, Op::*, Profile, Scenario};
-    for seconds in [6, 14] {
-        for before in [1, 2] {
-            // A P0 batch is under 300 bytes, so 2400 positions reach every bit of it.
-            for at in 0..2400 {
-                let s = Scenario {
-                    profile: Profile::Byzantine,
-                    devices: 1,
-                    capacity: 67108864,
-                    zstd: true,
-                    ops: vec![
-                        Connect { dev: 0 },
-                        Pump { dev: 0 },
-                        Record { dev: 0, seconds },
-                        Deliver {
-                            dev: 0,
-                            dir: Up,
-                            n: before,
-                        },
-                        BitFlip {
-                            dev: 0,
-                            dir: Up,
-                            at,
-                        },
-                        Deliver {
-                            dev: 0,
-                            dir: Up,
-                            n: 2,
-                        },
-                        Backup,
-                        Pump { dev: 0 },
-                    ],
-                };
-                if let Err(f) = sl_hunt::driver::run(&s) {
-                    panic!("{seconds} s recorded, {before} delivered, bit {at}: {f}");
-                }
+fn adv_003_adv_004_variant_one_bit_flipped_anywhere_in_a_frame_loses_nothing() {
+    use sl_hunt::driver::Driver;
+    use sl_hunt::op::{Dir::*, Op::*};
+    // Returns the length of the message whose bit is flipped.
+    let run = |before: u32, flip: Option<usize>| {
+        let up = |n| Deliver { dev: 0, dir: Up, n };
+        let mut drv = Driver::new(1, 64 << 20, true);
+        let mut index = 0;
+        let mut step = |drv: &mut Driver, op| {
+            index += 1;
+            if let Err(f) = drv.op_step(index, &op) {
+                panic!("{before} delivered, bit {flip:?}: {f}");
             }
+        };
+        step(&mut drv, Connect { dev: 0 });
+        step(&mut drv, Pump { dev: 0 });
+        // A live class sends once a minute, so with no answer meanwhile three frames of P0 wait on
+        // the link, each with one of P1 behind it.
+        for _ in 0..3 {
+            step(
+                &mut drv,
+                Record {
+                    dev: 0,
+                    seconds: 61,
+                },
+            );
+            step(&mut drv, up(0));
+        }
+        assert_eq!(drv.links[0].up.len(), 6);
+        step(&mut drv, up(before));
+        let front = drv.links[0].up.front_mut().expect("a frame waits");
+        let len = front.len();
+        if let Some(bit) = flip {
+            front[bit / 8] ^= 1 << (bit % 8);
+        }
+        for op in [up(2), Backup, Pump { dev: 0 }] {
+            step(&mut drv, op);
+        }
+        let healed = drv.heal_step(99).and_then(|_| {
+            let snap = drv.snapshot();
+            drv.finish(99, &snap, false)
+        });
+        if let Err(f) = healed {
+            panic!("{before} delivered, bit {flip:?}: {f}");
+        }
+        len
+    };
+    for before in [1, 2] {
+        let len = run(before, None);
+        // The outer fields come before the signed bytes, but for the check, which is last.
+        let signed = 64..len - 16;
+        for bit in (0..8 * len).filter(|bit| !signed.contains(&(bit / 8)) || bit % 257 == 0) {
+            run(before, Some(bit));
         }
     }
 }
@@ -439,7 +457,7 @@ fn adv_003_adv_004_variant_one_bit_flipped_anywhere_in_a_batch_loses_nothing() {
 /// before the heal, in order, and whether anything the device sealed is missing from the server at the end.
 ///
 /// The session covers every kind of message a server sends: a Challenge and a Welcome for a
-/// fresh epoch, Credits, an Ack for each batch, the Acks of a backup, an Ack whose backup mark
+/// fresh epoch, Credits, an Ack for each frame, the Acks of a backup, an Ack whose backup mark
 /// is below its commit mark (the shape of ADV-005), a reconnect whose Welcome carries such
 /// marks, and a Rewind, built by hand because the reference server never sends one. Then the
 /// server is restored from its backup, so anything the device trimmed that only the live
@@ -458,6 +476,14 @@ fn server_message_flip(target: Option<(usize, usize)>) -> (Vec<usize>, Option<St
     }
 
     impl Run {
+        /// Record, and exchange all of it without waiting for more to fill a frame.
+        fn record(&mut self, seconds: u32) {
+            self.drv.apply(&Record { dev: 0, seconds });
+            self.drv.apply(&Flush { dev: 0 });
+            self.drv.devices[0].send_now();
+            self.exchange();
+        }
+
         /// Deliver both ways, one message from the server at a time, until nothing is left
         /// to say. The targeted message has its bit flipped just before it is delivered.
         fn exchange(&mut self) {
@@ -497,22 +523,17 @@ fn server_message_flip(target: Option<(usize, usize)>) -> (Vec<usize>, Option<St
     };
     let id = run.drv.devices[0].device_id;
 
-    // A fresh epoch, and an upload acknowledged batch by batch.
+    // A fresh epoch, and an upload acknowledged frame by frame.
     run.drv.apply(&Connect { dev: 0 });
     for _ in 0..3 {
-        run.drv.apply(&Record {
-            dev: 0,
-            seconds: 11,
-        });
+        run.record(11);
     }
-    run.exchange();
     // A backup, and its Acks.
     run.drv.apply(&Backup);
     run.exchange();
     let backed_up = run.drv.server.committed_next(&id, Class::P0);
-    // One more batch: its Ack has a backup mark below its commit mark.
-    run.drv.apply(&Record { dev: 0, seconds: 1 });
-    run.exchange();
+    // More frames: their Acks have a backup mark below their commit mark.
+    run.record(11);
     // A reconnect within the epoch: a Welcome whose marks are above zero and apart.
     run.drv.apply(&Connect { dev: 0 });
     run.exchange();
@@ -539,6 +560,7 @@ fn server_message_flip(target: Option<(usize, usize)>) -> (Vec<usize>, Option<St
     for _ in 0..4 {
         run.drv.apply(&Flush { dev: 0 });
         run.drv.apply(&Connect { dev: 0 });
+        run.drv.devices[0].send_now();
         run.exchange();
         run.drv.apply(&Backup);
         run.exchange();
@@ -547,8 +569,8 @@ fn server_message_flip(target: Option<(usize, usize)>) -> (Vec<usize>, Option<St
 
     let mut missing = None;
     for rec in &run.drv.devices[0].ledger {
-        let stored = run.drv.server.stored_hashes(&id, Class::ALL[rec.class]);
-        if !stored.contains(&rec.hash) {
+        let stored = run.drv.server.stored(&id, Class::ALL[rec.class]);
+        if !stored.iter().any(|b| (b.first_seq, b.hash) == rec.key()) {
             missing = Some(format!(
                 "class {} seq {}..{} sealed and never stored",
                 rec.class,
