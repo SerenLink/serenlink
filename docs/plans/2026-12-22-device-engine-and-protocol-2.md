@@ -2604,6 +2604,19 @@ In parallel, in release: `everything 0..2000 --differential`, `storage 0..3000`,
 git add -A crates/sl-hunt scripts/ci-checks.sh && git commit -m "sl-hunt: damaged frames, rotted record edges, cuts at boot and a full quarantine"
 ```
 
+> **Amended 2026-12-23 (#170).**
+>
+> 1. *What counts as delivered from quarantine* (Step 2). Task 9's review had narrowed it to frames of another epoch than the server's current one, since a server that quarantines good frames would otherwise pass unseen. A frame of the current epoch now counts in one case: it is a message `DamageFrame` damaged, matched on its bytes and on every outer field against the driver's own record of what it did, never on the server's word. The outer fields matter, since `OuterFirst`, `OuterEnd` and `OuterChain` leave the frame as good as it was. `a_server_that_quarantines_good_frames_is_caught_where_frames_are_damaged` holds this in the three profiles that damage frames.
+> 2. *Released quarantine still counts*, from the driver's record of what was there, and a backup and restore take that record along. The heal releases every quarantine: a full one holds its class's credit until someone does.
+> 3. *A small quarantine quota.* The quota is 8 MiB and a scenario's frames are a few hundred bytes, so none would fill and `ReleaseQuarantine` would never have credit to give back. `NewServer::with_quarantine_quota` in `sl-sim` sets it on both servers, and the hunt uses little over one full frame in `storage`, `byzantine` and `everything`. The default is unchanged.
+> 4. *`Corrupt` and `RotEdge` never rot both edges of one record*, whichever of the two ops comes first. A newest record rotted in both is the silence section 4.1 of the spec accepts, so the ops avoid it, rather than an invariant allowing it.
+> 5. *`HiddenOutage` reads a device's own blocks*: a clone's gap does not declare the original's outage.
+> 6. *`stor_006` and `stor_007` run.* Both faults are accepted. `stor_006` now asserts what was accepted, one alert and no loss. `stor_007` cannot happen in a store of at least twice the reserve, and its test is of the smallest such store.
+> 7. *`OutOfOrder` leaves out one kind of block*: one whose frame `DamageFrame` damaged, by the driver's record, that the server set aside in an epoch since retired. Quarantine moves the mark on (spec 5.3), so later frames are stored next; when the epoch is retired the device uploads again what it still holds, and the damaged block is stored after blocks it was sent before. In the epoch of the damage, and for every other block, the order is judged as before (HARNESS-002; `byzantine` seed 289, `everything` seed 945).
+> 8. *One finding stays open, STOR-008*, with its shrunk scenario as an ignored test: when the only record a log ever held rots in its header before the metadata names one, nothing says when the outage began, and none is declared. Spec 4.2 asks for a gap and does not say from when, so it is a question for the owner.
+> 9. *`DamageFrame` waits for a frame.* With none on its way it damages the next good one to come. Taken only from what was on its way, it did something 4 times in 40 `byzantine` seeds.
+> 10. *`scripts/ci-checks.sh`* gets the edit moved here from Task 9, Step 7: `everything` starts at seed 0 and the note on failing seeds goes.
+
 ---
 
 ### Task 12: Delete v1, and format 2 moves to the crate root
