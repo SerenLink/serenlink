@@ -11,23 +11,24 @@ use std::collections::BTreeSet;
 use common::*;
 use sl_proto::artifact::ArtifactKind;
 use sl_proto::auth::{Signer, auth_message};
-use sl_proto::block::{Block, MAX_BLOCK_BYTES, block_hash};
 use sl_proto::ids::Class;
+use sl_proto::v2::block::Block;
+use sl_proto::v2::frame::block_hash;
 use sl_proto::v2::identity::{Challenged, verify_identity};
 use sl_proto::value::Value;
-use sl_proto::wire::{Auth, Body, DeviceState, Envelope};
-use sl_server_core::check::{Body as BlockBody, MAX_RECORDS, Verdict, check_batch, read_body};
+use sl_proto::wire::{Auth, Body, DeviceState, Envelope, Frame};
+use sl_server_core::check::{QuarantineReason, check_frame};
 use sl_server_core::contract::check_store;
 use sl_server_core::entropy::CounterEntropy;
 use sl_server_core::limits::{DamageLedger, Limits};
 use sl_server_core::machine::{Config, Core, Output};
 use sl_server_core::mem_store::MemStore;
 use sl_server_core::store::{
-    Archived, ArtifactReport, BatchRow, BatchStatus, CommitKind, CommitRequest, CommitResult,
-    DeviceRecord, EpochReason, Fleet, Outcome, Registration, Store, StoreError, TestStore,
+    Archived, ArtifactReport, CommitKind, CommitRequest, CommitResult, DeviceRecord, EpochReason,
+    Fleet, FrameRow, FrameStatus, Outcome, Registration, Store, StoreError, TestStore,
 };
 use sl_server_core::sync_gateway::{CommitFault, SyncGateway, Witness};
-use sl_server_core::test_identity;
+use sl_server_core::test_identity::{self, SealAs};
 use sl_server_core::types::{DeviceKey, Epoch, Lsn, Reply, StoredBlock};
 
 /// One way a store can break its contract.
@@ -42,18 +43,20 @@ enum Fault {
     NoCommitPosition,
     /// Not a fault: a commit position later than the commit's, which a store may report.
     LateCommitPosition,
-    AnyCurrentEpochTakesBatches,
-    BatchBehindTheMarkTaken,
-    BatchesStandAlone,
+    AnyCurrentEpochTakesFrames,
+    FrameBehindTheMarkTaken,
+    FramesStandAlone,
     PositionsDoNotGrow,
     NeverRetired,
     QuarantinedBytesLost,
+    ReleaseIgnored,
+    ReleaseTakesEveryClass,
     NoP2Stored,
     NoBackupMarks,
     NoRestore,
     /// A restore that also takes back a registry change made after the snapshot.
     RegistryRolledBack,
-    /// A restore that leaves the batch archive as it was.
+    /// A restore that leaves the frame archive as it was.
     ArchiveNotRestored,
     RevocationLost,
     StateChangeUnchecked,
@@ -98,18 +101,16 @@ impl Broken {
                 r.device == request.device && matches!(r.kind, CommitKind::NewEpoch { .. })
             });
             match (&mut request.kind, self.fault, current) {
-                (
-                    CommitKind::Batch { epoch, .. },
-                    Fault::AnyCurrentEpochTakesBatches,
-                    Some(rec),
-                ) if !renews => {
+                (CommitKind::Frame { epoch, .. }, Fault::AnyCurrentEpochTakesFrames, Some(rec))
+                    if !renews =>
+                {
                     if let Some(now) = rec.epoch {
                         *epoch = now;
                     }
                 }
                 (
-                    CommitKind::Batch { from_next, row, .. },
-                    Fault::BatchBehindTheMarkTaken,
+                    CommitKind::Frame { from_next, row, .. },
+                    Fault::FrameBehindTheMarkTaken,
                     Some(rec),
                 ) if !renews => {
                     let mark = rec.classes[row.class.index()].committed_next;
@@ -185,17 +186,17 @@ impl Store for Broken {
             .map(|r| self.current(&r.device).is_none())
             .collect();
         let mut results = self.inner.commit(&group)?;
-        if self.fault == Fault::BatchesStandAlone {
+        if self.fault == Fault::FramesStandAlone {
             let devices: BTreeSet<DeviceKey> = group.iter().map(|r| r.device).collect();
             for device in devices {
                 let mine: Vec<usize> = (0..group.len())
                     .filter(|&i| group[i].device == device)
                     .collect();
-                let all_batches = mine
+                let all_frames = mine
                     .iter()
-                    .all(|&i| matches!(group[i].kind, CommitKind::Batch { .. }));
+                    .all(|&i| matches!(group[i].kind, CommitKind::Frame { .. }));
                 let all_stale = mine.iter().all(|&i| results[i].outcome == Outcome::Stale);
-                if mine.len() > 1 && all_batches && all_stale {
+                if mine.len() > 1 && all_frames && all_stale {
                     for i in mine {
                         results[i] = self.inner.commit(&group[i..=i])?[0];
                     }
@@ -310,15 +311,25 @@ impl TestStore for Broken {
         self.inner.epoch(device)
     }
 
-    fn batch_rows(&self, device: &DeviceKey, class: Class) -> usize {
-        self.inner.batch_rows(device, class)
+    fn frames(&self, device: &DeviceKey, class: Class) -> Vec<FrameRow> {
+        self.inner.frames(device, class)
+    }
+
+    fn release_quarantined(&mut self, device: &DeviceKey, class: Class) {
+        match self.fault {
+            Fault::ReleaseIgnored => {}
+            Fault::ReleaseTakesEveryClass => Class::ALL
+                .iter()
+                .for_each(|c| self.inner.release_quarantined(device, *c)),
+            _ => self.inner.release_quarantined(device, class),
+        }
     }
 
     fn archive_since(&self, after: u64) -> Vec<Archived> {
         match &self.unrestored_archive {
             Some(kept) => kept
                 .iter()
-                .filter(|a| a.batch_no > after)
+                .filter(|a| a.frame_no > after)
                 .cloned()
                 .collect(),
             None => self.inner.archive_since(after),
@@ -402,20 +413,20 @@ fn the_contract_takes_a_commit_position_later_than_the_commit() {
 
 #[test]
 #[should_panic]
-fn the_contract_catches_a_batch_taken_under_another_epoch() {
-    contract_on(Fault::AnyCurrentEpochTakesBatches);
+fn the_contract_catches_a_frame_taken_under_another_epoch() {
+    contract_on(Fault::AnyCurrentEpochTakesFrames);
 }
 
 #[test]
 #[should_panic]
-fn the_contract_catches_a_batch_taken_behind_the_mark() {
-    contract_on(Fault::BatchBehindTheMarkTaken);
+fn the_contract_catches_a_frame_taken_behind_the_mark() {
+    contract_on(Fault::FrameBehindTheMarkTaken);
 }
 
 #[test]
 #[should_panic]
-fn the_contract_catches_a_devices_batches_that_do_not_fall_together() {
-    contract_on(Fault::BatchesStandAlone);
+fn the_contract_catches_a_devices_frames_that_do_not_fall_together() {
+    contract_on(Fault::FramesStandAlone);
 }
 
 #[test]
@@ -434,6 +445,18 @@ fn the_contract_catches_a_retirement_that_does_not_load() {
 #[should_panic]
 fn the_contract_catches_quarantined_bytes_not_counted() {
     contract_on(Fault::QuarantinedBytesLost);
+}
+
+#[test]
+#[should_panic]
+fn the_contract_catches_a_release_that_keeps_the_frames() {
+    contract_on(Fault::ReleaseIgnored);
+}
+
+#[test]
+#[should_panic]
+fn the_contract_catches_a_release_of_the_other_classes() {
+    contract_on(Fault::ReleaseTakesEveryClass);
 }
 
 #[test]
@@ -501,102 +524,13 @@ fn the_contract_catches_an_epoch_issued_twice() {
 
 // The store.
 
-#[test]
-fn a_stored_block_that_starts_past_zero_is_decoded_and_kept() {
+/// `DEVICE` registered under the tests' key, with `rows` committed one after another.
+fn store_with(rows: Vec<FrameRow>) -> MemStore {
     let mut store = MemStore::new();
-    store
-        .register(
-            DEVICE,
-            test_identity::registration(&DEVICE, [7; 32], DeviceState::Active),
-        )
-        .unwrap();
-    let row = |first_seq: u64| {
-        let mut block = Block::new(1, 1);
-        for seq in first_seq..first_seq + 2 {
-            block.push_sample(1, seq, Value::I64(seq as i64));
-        }
-        let mut bytes = Vec::new();
-        block.encode(&mut bytes);
-        BatchRow {
-            class: Class::P0,
-            first_seq,
-            end_seq: first_seq + 2,
-            cursor_seq: first_seq,
-            format_version: 1,
-            compression: 0,
-            hash: block_hash(&bytes),
-            chain: [0; 16],
-            boot_id: Some(1),
-            status: BatchStatus::Stored,
-            block: Some(bytes),
-            received_at_ms: 0,
-        }
-    };
-    let epoch = [1; 16];
-    let group = [
-        CommitRequest {
-            id: 1,
-            device: DEVICE,
-            kind: CommitKind::NewEpoch {
-                replaces: None,
-                epoch,
-                reason: EpochReason::First,
-                issued_at_ms: 0,
-            },
-        },
-        CommitRequest {
-            id: 2,
-            device: DEVICE,
-            kind: CommitKind::Batch {
-                epoch,
-                from_next: 0,
-                row: row(0),
-            },
-        },
-        CommitRequest {
-            id: 3,
-            device: DEVICE,
-            kind: CommitKind::Batch {
-                epoch,
-                from_next: 2,
-                row: row(2),
-            },
-        },
-    ];
-    store.commit(&group).unwrap();
-    let firsts: Vec<u64> = store
-        .stored(&DEVICE, Class::P0)
-        .iter()
-        .map(|s| s.first_seq)
-        .collect();
-    assert_eq!(firsts, [0, 2]);
-}
-
-#[test]
-fn quarantined_batches_are_counted_each() {
-    let mut store = MemStore::new();
-    store
-        .register(
-            DEVICE,
-            test_identity::registration(&DEVICE, [7; 32], DeviceState::Active),
-        )
-        .unwrap();
-    assert_eq!(store.quarantined(&DEVICE, Class::P1), 0);
-    let epoch = [1; 16];
-    let row = |first_seq: u64| BatchRow {
-        class: Class::P1,
-        first_seq,
-        end_seq: first_seq + 1,
-        cursor_seq: first_seq,
-        format_version: 1,
-        compression: 0,
-        hash: block_hash(&[0xff; 40]),
-        chain: [0; 16],
-        boot_id: None,
-        status: BatchStatus::Quarantined,
-        block: Some(vec![0xff; 40]),
-        received_at_ms: 0,
-    };
+    let registration =
+        test_identity::registration(&DEVICE, signer().public_key(), DeviceState::Active);
+    store.register(DEVICE, registration).unwrap();
+    let epoch = first_epoch();
     let mut group = vec![CommitRequest {
         id: 1,
         device: DEVICE,
@@ -607,18 +541,72 @@ fn quarantined_batches_are_counted_each() {
             issued_at_ms: 0,
         },
     }];
-    for seq in 0..2 {
+    for (id, row) in (2..).zip(rows) {
         group.push(CommitRequest {
-            id: 2 + seq,
+            id,
             device: DEVICE,
-            kind: CommitKind::Batch {
+            kind: CommitKind::Frame {
                 epoch,
-                from_next: seq,
-                row: row(seq),
+                from_next: row.first_seq,
+                row,
             },
         });
     }
     store.commit(&group).unwrap();
+    store
+}
+
+fn row_of(f: &Frame, status: FrameStatus) -> FrameRow {
+    FrameRow {
+        class: Class::from_u32(f.class).unwrap(),
+        first_seq: f.first_seq,
+        end_seq: f.end_seq,
+        cursor_seq: f.first_seq,
+        chain_after: chain_of(f),
+        boot_ids: vec![1],
+        status,
+        frame: f.frame.clone(),
+        received_at_ms: 0,
+    }
+}
+
+#[test]
+fn every_block_of_a_frame_past_zero_is_decoded_and_kept_under_its_own_sequences() {
+    let block = |values: &[i64]| {
+        let mut block = Block::new(1, 1, 0);
+        for v in values {
+            block.push_sample(1, None, 0, Value::I64(*v));
+        }
+        block
+    };
+    let seal_as = SealAs {
+        device: DEVICE,
+        epoch: first_epoch(),
+        class: Class::P0,
+        first_seq: 1,
+        chain_before: START,
+    };
+    let first = frame(START, Class::P0, 0, 1);
+    let blocks = [block(&[2, 3]), block(&[4])];
+    let second = test_identity::frame_of(&signer(), &seal_as, &blocks);
+    let store = store_with(vec![
+        row_of(&first, FrameStatus::Stored),
+        row_of(&second, FrameStatus::Stored),
+    ]);
+    let stored = store.stored(&DEVICE, Class::P0);
+    let firsts: Vec<u64> = stored.iter().map(|s| s.first_seq).collect();
+    assert_eq!(firsts, [0, 1, 3]);
+    assert_eq!(stored[1].block, blocks[0]);
+    let mut encoded = Vec::new();
+    blocks[1].encode(&mut encoded).unwrap();
+    assert_eq!(stored[2].hash, block_hash(&encoded));
+}
+
+#[test]
+fn quarantined_frames_are_counted_each() {
+    let status = FrameStatus::Quarantined(QuarantineReason::WrongEpoch);
+    let rows = (0..2).map(|seq| row_of(&junk(Class::P1, seq, 40), status));
+    let store = store_with(rows.collect());
     assert_eq!(store.quarantined(&DEVICE, Class::P1), 2);
     assert_eq!(store.quarantined(&DEVICE, Class::P0), 0);
 }
@@ -637,55 +625,18 @@ fn the_column_values_are_the_schemas() {
         reasons,
         ["first", "stale", "below_mark", "conflict", "resync"]
     );
-    let statuses = [BatchStatus::Stored, BatchStatus::Quarantined].map(BatchStatus::as_str);
+    let statuses = [
+        FrameStatus::Stored,
+        FrameStatus::Quarantined(QuarantineReason::WrongDevice),
+    ]
+    .map(FrameStatus::as_str);
     assert_eq!(statuses, ["stored", "quarantined"]);
-}
-
-// The checks a batch passes.
-
-#[test]
-fn a_block_of_exactly_the_largest_size_is_taken() {
-    let b = junk(START, Class::P2, 0, MAX_BLOCK_BYTES);
-    assert!(matches!(check_batch(b), Verdict::Intact { .. }));
-    let b = junk(START, Class::P2, 0, MAX_BLOCK_BYTES + 1);
-    assert_eq!(check_batch(b), Verdict::Malformed);
-}
-
-fn block_of(records: u32) -> (Vec<u8>, [u8; 16]) {
-    let mut block = Block::new(1, 1);
-    for seq in 0..u64::from(records) {
-        block.push_sample(1, seq, Value::I64(0));
-    }
-    let mut bytes = Vec::new();
-    block.encode(&mut bytes);
-    let hash = block_hash(&bytes);
-    (bytes, hash)
-}
-
-#[test]
-fn a_block_of_exactly_the_most_records_is_read() {
-    let (bytes, hash) = block_of(MAX_RECORDS);
-    assert!(bytes.len() <= MAX_BLOCK_BYTES);
-    assert!(matches!(
-        read_body(1, 0, &bytes, &hash, MAX_RECORDS),
-        BlockBody::Block(b) if b.record_count() == MAX_RECORDS
-    ));
-}
-
-#[test]
-fn a_block_of_one_record_too_many_is_unreadable_though_it_decodes() {
-    let (bytes, hash) = block_of(MAX_RECORDS + 1);
-    assert!(bytes.len() <= MAX_BLOCK_BYTES);
-    assert_eq!(
-        read_body(1, 0, &bytes, &hash, MAX_RECORDS + 1),
-        BlockBody::Unreadable
-    );
 }
 
 // The limits.
 
 #[test]
-fn a_second_damaged_batch_does_not_make_the_first_forget_its_count() {
+fn a_second_damaged_frame_does_not_make_the_first_forget_its_count() {
     let limits = Limits::production();
     let mut damage = DamageLedger::default();
     damage.record(&limits, Class::P0, 1);
@@ -746,46 +697,19 @@ fn a_disconnected_session_is_forgotten() {
 }
 
 #[test]
-fn a_batch_checked_off_the_cores_thread_is_taken() {
+fn a_frame_checked_off_the_cores_thread_is_taken() {
     let mut core = reference();
     connect(&mut core, 1, &record(DeviceState::Active), &[], [0; 3], 1);
-    core.on_checked_batch(1, check_batch(batch(START, Class::P0, 0, 1)));
+    let verdict = check_frame(
+        frame(START, Class::P0, 0, 1),
+        &DEVICE,
+        &signer().public_key(),
+    );
+    core.on_checked_frame(1, verdict);
     let out = core.take_outputs();
     assert_eq!(commits(&out).len(), 1);
     let out = commit_all(&mut core, &out, 2);
     assert_eq!(acks(&out, 1), [(0, 1, 0)]);
-}
-
-/// Whether the core keeps the bytes of each batch, sent in turn and committed, under `quota`.
-fn kept_under(quota: u64, batches: Vec<sl_proto::wire::Batch>) -> Vec<bool> {
-    let mut config = Config::reference(HOST, GRANT);
-    config.limits.quarantine_quota = quota;
-    let mut core = with_config(config);
-    connect(&mut core, 1, &record(DeviceState::Active), &[], [0; 3], 1);
-    let mut kept = Vec::new();
-    for (i, b) in batches.into_iter().enumerate() {
-        let out = send(&mut core, 1, b);
-        let requests = commits(&out);
-        let CommitKind::Batch { row, .. } = &requests[0].kind else {
-            panic!("{out:?}")
-        };
-        kept.push(row.block.is_some());
-        commit_all(&mut core, &out, 2 + i as u64);
-    }
-    kept
-}
-
-#[test]
-fn a_quarantined_batch_larger_than_the_quota_is_not_kept() {
-    assert_eq!(kept_under(10, vec![junk(START, Class::P1, 0, 40)]), [false]);
-}
-
-#[test]
-fn stored_batches_do_not_count_toward_the_quarantine_quota() {
-    let stored = sized(START, Class::P1, 0, 30);
-    let unreadable = junk(chain_of(&stored), Class::P1, 1, 80);
-    assert!(stored.block.len() as u64 + 80 > 100);
-    assert_eq!(kept_under(100, vec![stored, unreadable]), [true, true]);
 }
 
 // The synchronous gateway.

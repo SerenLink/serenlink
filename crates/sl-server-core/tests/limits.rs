@@ -46,7 +46,7 @@ fn the_third_damaged_arrival_alerts_and_each_from_it_waits_longer() {
 }
 
 #[test]
-fn a_batch_taken_starts_its_count_again() {
+fn a_frame_taken_starts_its_count_again() {
     let limits = Limits::production();
     let mut damage = DamageLedger::default();
     damage.record(&limits, Class::P0, 4);
@@ -63,7 +63,7 @@ fn a_batch_taken_starts_its_count_again() {
 }
 
 #[test]
-fn damage_is_remembered_for_a_bounded_number_of_batches() {
+fn damage_is_remembered_for_a_bounded_number_of_frames() {
     let limits = Limits {
         damage_keys: 2,
         ..Limits::production()

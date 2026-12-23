@@ -1,8 +1,8 @@
 use proptest::prelude::*;
-use sl_core::mem_storage::MemStorage;
-use sl_core::storage::Storage;
 use sl_core::log::DurableLog;
+use sl_core::mem_storage::MemStorage;
 use sl_core::record::{HEADER_LEN, OVERHEAD, TRAILER_LEN};
+use sl_core::storage::Storage;
 use sl_proto::ids::Class;
 
 #[derive(Clone, Debug)]

@@ -1,8 +1,9 @@
 use prost::Message;
 use sl_proto::auth::{KeySigner, Signer, auth_message, verify};
 use sl_proto::wire::{
-    Ack, Auth, Batch, Body, Challenge, Credit, Cursor, DeviceState, Envelope, Hello, Mark,
-    PROTOCOL_VERSION, Resync, Rewind, Welcome,
+    Ack, Auth, Body, Challenge, Credit, Cursor, DeviceState, Envelope, Frame, Hello,
+    MIN_FRAME_CHARGE, Mark, PROTOCOL_VERSION, Resync, Rewind, UpdateRequired, Welcome,
+    frame_charge,
 };
 
 fn every_body() -> Vec<Body> {
@@ -39,23 +40,12 @@ fn every_body() -> Vec<Body> {
                 class: 1,
                 committed_next: 40,
                 backed_up_next: 30,
-                chain: vec![6; 16],
+                chain: vec![6; 32],
             }],
             check: vec![7; 8],
             ..Default::default()
         }),
-        Body::Batch(Batch {
-            class: 2,
-            first_seq: 100,
-            count: 12,
-            format_version: 1,
-            compression: 1,
-            hash: vec![3; 16],
-            block: vec![4; 300],
-            chain: vec![5; 16],
-            cursor_seq: Some(96),
-            check: vec![6; 8],
-        }),
+        Body::Frame(sample_frame()),
         Body::Ack(Ack {
             class: 0,
             committed_next: 112,
@@ -93,102 +83,34 @@ fn unknown_fields_are_skipped() {
 }
 
 #[test]
-fn a_batch_says_whether_it_states_its_cursor() {
-    let batch = |cursor_seq| Batch {
-        class: 1,
-        first_seq: 7,
-        count: 2,
+fn a_frame_says_whether_it_states_its_cursor() {
+    let frame = |cursor_seq| Frame {
         cursor_seq,
-        ..Batch::default()
+        ..sample_frame()
     };
     // A cursor at zero is still a statement, and is not the same as saying nothing.
-    let stated = Envelope::of(Body::Batch(batch(Some(0)))).encode_to_vec();
-    let silent = Envelope::of(Body::Batch(batch(None))).encode_to_vec();
+    let stated = Envelope::of(Body::Frame(frame(Some(0)))).encode_to_vec();
+    let silent = Envelope::of(Body::Frame(frame(None))).encode_to_vec();
     assert_ne!(stated, silent);
     for (bytes, cursor_seq) in [(stated, Some(0)), (silent, None)] {
-        let Some(Body::Batch(back)) = Envelope::decode(bytes.as_slice()).unwrap().body else {
-            panic!("expected a Batch");
+        let Some(Body::Frame(back)) = Envelope::decode(bytes.as_slice()).unwrap().body else {
+            panic!("expected a Frame");
         };
         assert_eq!(back.cursor_seq, cursor_seq);
     }
 }
 
-fn checked_batch() -> Batch {
-    Batch {
-        class: 2,
-        first_seq: 100,
-        count: 12,
-        format_version: 1,
-        compression: 1,
-        hash: vec![3; 16],
-        block: vec![4; 300],
-        chain: vec![5; 16],
-        cursor_seq: Some(96),
-        check: Vec::new(),
+fn sample_frame() -> Frame {
+    Frame {
+        class: 1,
+        first_seq: 10,
+        end_seq: 14,
+        cursor_seq: Some(7),
+        chain_after: vec![7; 32],
+        frame: vec![1, 2, 3],
+        check: vec![],
     }
-}
-
-/// What the header check is taken over, byte for byte. A server built from another copy of
-/// this code must arrive at the same bytes.
-#[test]
-fn the_batch_header_check_is_frozen() {
-    use sha2::{Digest, Sha256};
-    let expected: Vec<u8> = [
-        b"serenlink-batch-v1".as_slice(),
-        &[2, 0, 0, 0],
-        &[100, 0, 0, 0, 0, 0, 0, 0],
-        &[12, 0, 0, 0],
-        &[1, 0, 0, 0],
-        &[1, 0, 0, 0],
-        &[16, 0, 0, 0],
-        &[3; 16],
-        &[16, 0, 0, 0],
-        &[5; 16],
-        &[1],
-        &[96, 0, 0, 0, 0, 0, 0, 0],
-    ]
-    .concat();
-    assert_eq!(
-        checked_batch().header_check()[..],
-        Sha256::digest(&expected)[..8]
-    );
-
-    let mut silent = checked_batch();
-    silent.cursor_seq = None;
-    let n = expected.len() - 9;
-    let expected = [&expected[..n], &[0]].concat();
-    assert_eq!(silent.header_check()[..], Sha256::digest(&expected)[..8]);
-}
-
-#[test]
-fn the_header_check_covers_every_field_but_the_block() {
-    let base = checked_batch().header_check();
-    let changes: [fn(&mut Batch); 10] = [
-        |b| b.class = 0,
-        |b| b.first_seq = 108,
-        |b| b.count = 13,
-        |b| b.format_version = 5,
-        |b| b.compression = 0,
-        |b| b.hash[15] ^= 1,
-        |b| b.chain[0] ^= 0x80,
-        |b| b.cursor_seq = Some(100),
-        |b| b.cursor_seq = None,
-        |b| b.cursor_seq = Some(0),
-    ];
-    for change in changes {
-        let mut b = checked_batch();
-        change(&mut b);
-        assert_ne!(b.header_check(), base);
-    }
-    // A byte cannot move from the hash to the chain unseen.
-    let mut b = checked_batch();
-    b.chain.insert(0, b.hash.pop().unwrap());
-    assert_ne!(b.header_check(), base);
-    // The block has its own hash, and the check does not cover itself.
-    let mut b = checked_batch();
-    b.block.clear();
-    b.check = vec![1; 8];
-    assert_eq!(b.header_check(), base);
+    .with_check()
 }
 
 fn sample_ack() -> Ack {
@@ -219,7 +141,7 @@ fn sample_welcome() -> Welcome {
                 class: 0,
                 committed_next: 40,
                 backed_up_next: 30,
-                chain: vec![6; 16],
+                chain: vec![6; 32],
             },
             Mark {
                 class: 2,
@@ -233,67 +155,98 @@ fn sample_welcome() -> Welcome {
     }
 }
 
-/// What the Ack check is taken over, byte for byte. A server built from another copy of this
-/// code must arrive at the same bytes.
+/// The construction, written out again from the spec: a context, then fixed-width
+/// little-endian integers, and lengths before bytes and lists.
 #[test]
-fn the_ack_check_is_frozen() {
+fn the_checks_are_the_spec_s_bytes() {
     use sha2::{Digest, Sha256};
-    let expected: Vec<u8> = [
-        b"serenlink-ack-v1".as_slice(),
-        &[1, 0, 0, 0],
-        &[35, 0, 0, 0, 0, 0, 0, 0],
-        &[33, 0, 0, 0, 0, 0, 0, 0],
-    ]
-    .concat();
-    assert_eq!(
-        sample_ack().fields_check()[..],
-        Sha256::digest(&expected)[..8]
-    );
-}
-
-/// What the Rewind check is taken over, byte for byte.
-#[test]
-fn the_rewind_check_is_frozen() {
-    use sha2::{Digest, Sha256};
-    let expected: Vec<u8> = [
-        b"serenlink-rewind-v1".as_slice(),
-        &[2, 0, 0, 0],
-        &[44, 1, 0, 0, 0, 0, 0, 0],
-    ]
-    .concat();
-    assert_eq!(
-        sample_rewind().fields_check()[..],
-        Sha256::digest(&expected)[..8]
-    );
-}
-
-/// What the Welcome check is taken over, byte for byte, marks included.
-#[test]
-fn the_welcome_check_is_frozen() {
-    use sha2::{Digest, Sha256};
-    let expected: Vec<u8> = [
-        b"serenlink-welcome-v1".as_slice(),
-        &[1, 0, 0, 0],
-        &[2, 0, 0, 0],
-        &[2, 1, 0, 0, 0, 0, 0, 0],
-        &[16, 0, 0, 0],
-        &[2; 16],
-        &[2, 0, 0, 0],
-        &[0, 0, 0, 0],
-        &[40, 0, 0, 0, 0, 0, 0, 0],
-        &[30, 0, 0, 0, 0, 0, 0, 0],
-        &[16, 0, 0, 0],
+    let first8 = |parts: &[&[u8]]| Sha256::digest(parts.concat())[..8].to_vec();
+    let ack = Ack {
+        class: 2,
+        committed_next: 9,
+        backed_up_next: 4,
+        check: vec![],
+    };
+    let want = first8(&[
+        b"serenlink-p2-ack",
+        &2u32.to_le_bytes(),
+        &9u64.to_le_bytes(),
+        &4u64.to_le_bytes(),
+    ]);
+    assert_eq!(ack.fields_check().to_vec(), want);
+    let rewind = Rewind {
+        class: 2,
+        from_seq: 9,
+        check: vec![],
+    };
+    let want = first8(&[
+        b"serenlink-p2-rewind",
+        &2u32.to_le_bytes(),
+        &9u64.to_le_bytes(),
+    ]);
+    assert_eq!(rewind.fields_check().to_vec(), want);
+    let welcome = Welcome {
+        protocol_version: 2,
+        state: 1,
+        server_time_ms: 5,
+        epoch: vec![6; 16],
+        marks: vec![Mark {
+            class: 0,
+            committed_next: 3,
+            backed_up_next: 1,
+            chain: vec![8; 32],
+        }],
+        check: vec![],
+        protocol_versions: vec![2, 3],
+    };
+    let want = first8(&[
+        b"serenlink-p2-welcome",
+        &2u32.to_le_bytes(),
+        &1i32.to_le_bytes(),
+        &5u64.to_le_bytes(),
+        &16u32.to_le_bytes(),
         &[6; 16],
-        &[2, 0, 0, 0],
-        &[0, 0, 0, 0, 0, 0, 0, 0],
-        &[0, 0, 0, 0, 0, 0, 0, 0],
-        &[0, 0, 0, 0],
-    ]
-    .concat();
-    assert_eq!(
-        sample_welcome().fields_check()[..],
-        Sha256::digest(&expected)[..8]
-    );
+        &1u32.to_le_bytes(),
+        &0u32.to_le_bytes(),
+        &3u64.to_le_bytes(),
+        &1u64.to_le_bytes(),
+        &32u32.to_le_bytes(),
+        &[8; 32],
+        &2u32.to_le_bytes(),
+        &2u32.to_le_bytes(),
+        &3u32.to_le_bytes(),
+    ]);
+    assert_eq!(welcome.fields_check().to_vec(), want);
+    let want = first8(&[
+        b"serenlink-p2-frame",
+        &1u32.to_le_bytes(),
+        &10u64.to_le_bytes(),
+        &14u64.to_le_bytes(),
+        &7u64.to_le_bytes(),
+        &32u32.to_le_bytes(),
+        &[7; 32],
+        &3u32.to_le_bytes(),
+        &[1, 2, 3],
+    ]);
+    assert_eq!(sample_frame().fields_check().to_vec(), want);
+}
+
+#[test]
+fn every_field_of_a_frame_is_under_its_check() {
+    let changes: [fn(&mut Frame); 6] = [
+        |f| f.class ^= 1,
+        |f| f.first_seq ^= 1,
+        |f| f.end_seq ^= 1,
+        |f| f.cursor_seq = Some(11),
+        |f| f.chain_after[31] ^= 1,
+        |f| f.frame[2] ^= 1,
+    ];
+    assert!(sample_frame().is_intact());
+    for change in changes {
+        let mut f = sample_frame();
+        change(&mut f);
+        assert!(!f.is_intact(), "{f:?}");
+    }
 }
 
 #[test]
@@ -329,7 +282,7 @@ fn the_rewind_check_covers_every_field() {
 #[test]
 fn the_welcome_check_covers_every_field_and_every_mark() {
     let base = sample_welcome().fields_check();
-    let changes: [fn(&mut Welcome); 11] = [
+    let changes: [fn(&mut Welcome); 12] = [
         |w| w.protocol_version = 2,
         |w| w.state = DeviceState::Active as i32,
         |w| w.server_time_ms = 259,
@@ -343,6 +296,7 @@ fn the_welcome_check_covers_every_field_and_every_mark() {
             w.marks.pop();
         },
         |w| w.marks.swap(0, 1),
+        |w| w.protocol_versions.push(2),
     ];
     for change in changes {
         let mut w = sample_welcome();
@@ -367,7 +321,7 @@ fn a_message_is_intact_only_with_its_own_check() {
     assert!(!ack.is_intact());
 }
 
-/// An Ack and a Rewind with the same leading fields, or a Batch, never share a check: one kind
+/// An Ack and a Rewind with the same leading fields, or a Frame, never share a check: one kind
 /// turned into another by a flipped tag on the way does not pass as the other.
 #[test]
 fn each_kind_of_check_is_domain_separated() {
@@ -382,15 +336,15 @@ fn each_kind_of_check_is_domain_separated() {
         from_seq: 0,
         check: Vec::new(),
     };
-    let batch = Batch {
+    let frame = Frame {
         class: 1,
-        ..Batch::default()
+        ..Frame::default()
     };
     let welcome = Welcome::default();
     let checks = [
         ack.fields_check(),
         rewind.fields_check(),
-        batch.header_check(),
+        frame.fields_check(),
         welcome.fields_check(),
     ];
     for (i, a) in checks.iter().enumerate() {
@@ -409,6 +363,35 @@ fn each_kind_of_check_is_domain_separated() {
         }) => assert!(!a.is_intact()),
         Ok(other) => panic!("read as {other:?}"),
         Err(_) => {}
+    }
+}
+
+#[test]
+fn a_frame_and_an_update_required_travel_under_their_tags() {
+    let bytes = Envelope::of(Body::Frame(sample_frame())).encode_to_vec();
+    assert_eq!(bytes[0], 14 << 3 | 2);
+    assert_eq!(
+        Envelope::decode(&bytes[..]).unwrap().body,
+        Some(Body::Frame(sample_frame()))
+    );
+    let u = Envelope::of(Body::UpdateRequired(UpdateRequired {
+        protocol_versions: vec![2],
+    }));
+    assert_eq!(u.encode_to_vec(), [15 << 3 | 2, 3, 0x0A, 1, 2]);
+}
+
+/// The same function of the length on both sides, or credit would be lost.
+#[test]
+fn a_frame_costs_its_length_and_no_less_than_the_minimum() {
+    assert_eq!(MIN_FRAME_CHARGE, 4_096);
+    for (len, cost) in [
+        (0, 4_096),
+        (300, 4_096),
+        (4_096, 4_096),
+        (4_097, 4_097),
+        (264 << 10, 264 << 10),
+    ] {
+        assert_eq!(frame_charge(len), cost, "{len}");
     }
 }
 
@@ -476,4 +459,13 @@ fn the_auth_message_is_frozen() {
     ]
     .concat();
     assert_eq!(message, expected);
+}
+
+proptest::proptest! {
+    #[test]
+    fn arbitrary_bytes_never_panic(data in proptest::collection::vec(proptest::num::u8::ANY, 0..600)) {
+        if let Ok(Envelope { body: Some(Body::Frame(f)) }) = Envelope::decode(&data[..]) {
+            let _ = f.is_intact();
+        }
+    }
 }

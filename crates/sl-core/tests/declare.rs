@@ -6,11 +6,11 @@ mod common;
 use core::cell::{Cell, RefCell};
 
 use common::rig::*;
-use sl_core::mem_storage::MemStorage;
-use sl_core::storage::{Storage, StorageError};
 use sl_core::log::{DECLARATION_RESERVE, DurableLog, LostRange, Recovery};
+use sl_core::mem_storage::MemStorage;
 use sl_core::record::{HEADER_LEN, OVERHEAD, build};
 use sl_core::recorder::{DECLARATION_MAX, Recorder, Restart};
+use sl_core::storage::{Storage, StorageError};
 use sl_core::summary::Summary;
 use sl_proto::ids::Class;
 use sl_proto::record::{Gap, GapReason};
@@ -1884,9 +1884,8 @@ fn declaring_an_eviction_that_keeps_failing_does_not_use_the_reserve_up() {
     };
     let held: Vec<_> = log.read_all(Class::P2).unwrap();
     for seq in 0..log.next_seq(Class::P2) {
-        let kept = |r: &sl_core::log::Outgoing| {
-            (r.header.first_seq..r.header.end_seq()).contains(&seq)
-        };
+        let kept =
+            |r: &sl_core::log::Outgoing| (r.header.first_seq..r.header.end_seq()).contains(&seq);
         assert!(
             held.iter().any(kept) || is_declared(&log, Class::P2, seq) || is_owed(seq),
             "P2 {seq} undeclared"

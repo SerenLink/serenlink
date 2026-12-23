@@ -155,7 +155,7 @@ fn a_challenged_device_is_kept_until_its_auth() {
 fn unarchived_marks_keep_a_device() {
     let mut core = reference();
     let w = connect(&mut core, 1, &record(DeviceState::Active), &[], [0; 3], 10);
-    let out = send_batch(&mut core, 1, &w, sl_proto::ids::Class::P0, 0);
+    let out = send_frame(&mut core, 1, &w, sl_proto::ids::Class::P0, 0);
     commit_all(&mut core, &out, 20);
     core.on_disconnect(1);
     core.on_tick(10_000_000);
@@ -172,7 +172,7 @@ fn damage_history_keeps_a_device() {
         ..Config::reference(HOST, GRANT)
     });
     let w = connect(&mut core, 1, &record(DeviceState::Active), &[], [0; 3], 10);
-    let out = send_damaged_batch(&mut core, 1, &w, sl_proto::ids::Class::P0, 0);
+    let out = send_damaged_frame(&mut core, 1, &w, sl_proto::ids::Class::P0, 0);
     assert!(closed(&out, 1));
     core.on_tick(10_000_000);
     assert!(core.is_cached(&DEVICE));
@@ -199,7 +199,7 @@ fn an_evicted_device_is_loaded_again_and_welcomed_with_the_same_marks() {
     let mut core = reference();
     let rec = record(DeviceState::Active);
     let first = connect(&mut core, 1, &rec, &[], [0; 3], 10);
-    let a = batch(START, Class::P0, 0, 1);
+    let a = frame(START, Class::P0, 0, 1);
     let out = send(&mut core, 1, a.clone());
     commit_all(&mut core, &out, 20);
     core.on_archived(Lsn(20));
@@ -218,7 +218,6 @@ fn an_evicted_device_is_loaded_again_and_welcomed_with_the_same_marks() {
     stored.classes[0] = ClassRecord {
         committed_next: 1,
         backed_up_next: 1,
-        last: Some((0, a.hash.as_slice().try_into().unwrap())),
         chain: Some(chain_of(&a)),
         commit_lsn: Lsn(20),
     };
@@ -232,7 +231,7 @@ fn an_evicted_device_is_loaded_again_and_welcomed_with_the_same_marks() {
     assert_eq!(again.epoch, first.epoch);
     let p0 = &again.marks[0];
     assert_eq!((p0.committed_next, p0.backed_up_next), (1, 1));
-    assert_eq!(p0.chain, a.chain);
+    assert_eq!(p0.chain, a.chain_after);
 }
 
 #[test]
@@ -304,10 +303,10 @@ fn a_record_loaded_after_its_session_left_is_not_kept_in_reference() {
 fn a_retired_device_with_unarchived_commits_is_evicted_once_its_session_ends() {
     let mut core = reference();
     let w = connect(&mut core, 1, &record(DeviceState::Active), &[], [0; 3], 10);
-    let out = send_batch(&mut core, 1, &w, Class::P0, 0);
+    let out = send_frame(&mut core, 1, &w, Class::P0, 0);
     commit_all(&mut core, &out, 20);
     // The same sequence with other content: the epoch is retired and the session closed.
-    let out = send(&mut core, 1, batch(START, Class::P0, 0, 99));
+    let out = send(&mut core, 1, frame(START, Class::P0, 0, 99));
     assert!(closed(&out, 1));
     commit_all(&mut core, &out, 30);
     assert!(
@@ -360,16 +359,15 @@ fn unwitnessed(idle: u64) -> sl_server_core::machine::Core {
     })
 }
 
-/// A stored record of DEVICE whose P0 committed one batch no backup mark covers.
+/// A stored record of DEVICE whose P0 committed one frame no backup mark covers.
 fn unarchived_record() -> (sl_server_core::store::DeviceRecord, [u8; 16]) {
     let epoch = [0xE1; 16];
-    let a = batch(START, Class::P0, 0, 1);
+    let a = frame(START, Class::P0, 0, 1);
     let mut rec = record(DeviceState::Active);
     rec.epoch = Some(epoch);
     rec.classes[0] = ClassRecord {
         committed_next: 1,
         backed_up_next: 0,
-        last: Some((0, a.hash.as_slice().try_into().unwrap())),
         chain: Some(chain_of(&a)),
         commit_lsn: Lsn(20),
     };
@@ -380,7 +378,7 @@ fn unarchived_record() -> (sl_server_core::store::DeviceRecord, [u8; 16]) {
 fn without_a_witness_an_uploading_device_is_evicted_once_its_session_ends() {
     let mut core = unwitnessed(0);
     let w = connect(&mut core, 1, &record(DeviceState::Active), &[], [0; 3], 10);
-    let out = send_batch(&mut core, 1, &w, Class::P0, 0);
+    let out = send_frame(&mut core, 1, &w, Class::P0, 0);
     commit_all(&mut core, &out, 20);
     core.on_disconnect(1);
     let _ = core.take_outputs();
@@ -396,9 +394,9 @@ fn without_a_witness_committed_ends_are_not_queued() {
     let w = connect(&mut core, 1, &record(DeviceState::Active), &[], [0; 3], 10);
     let mut prev = welcome_chain(&w, Class::P0);
     for seq in 0..5 {
-        let b = batch(prev, Class::P0, seq, seq as i64 + 1);
-        prev = chain_of(&b);
-        let out = send(&mut core, 1, b);
+        let f = frame(prev, Class::P0, seq, seq as i64 + 1);
+        prev = chain_of(&f);
+        let out = send(&mut core, 1, f);
         commit_all(&mut core, &out, 20 + seq);
     }
     assert_eq!(

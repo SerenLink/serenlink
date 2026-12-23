@@ -7,9 +7,11 @@ use std::collections::BTreeMap;
 
 use sl_proto::artifact::{self, ArtifactKind};
 use sl_proto::ids::Class;
+use sl_proto::v2::frame::ChainHash;
 use sl_proto::v2::manifest::Manifest;
 use sl_proto::wire::DeviceState;
 
+use crate::check::QuarantineReason;
 use crate::types::{DeviceKey, Epoch, Lsn, StoredBlock};
 
 pub type CommitId = u64;
@@ -80,61 +82,58 @@ impl EpochReason {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BatchStatus {
-    /// Checked against its hash and decoded to the records it claims.
+pub enum FrameStatus {
+    /// Opened under the device's key, and its header is what it was sent as.
     Stored,
-    /// Kept as it arrived, unread; a decoder may try it again.
-    Quarantined,
+    /// Kept as it arrived, for the reason given.
+    Quarantined(QuarantineReason),
 }
 
-impl BatchStatus {
-    /// The name a store keeps it under when the batch commits.
+impl FrameStatus {
+    /// The name a store keeps it under when the frame commits.
     pub fn as_str(self) -> &'static str {
         match self {
-            BatchStatus::Stored => "stored",
-            BatchStatus::Quarantined => "quarantined",
+            FrameStatus::Stored => "stored",
+            FrameStatus::Quarantined(_) => "quarantined",
         }
     }
 }
 
-/// One batch as a store keeps it.
+/// One frame as a store keeps it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BatchRow {
+pub struct FrameRow {
     pub class: Class,
     pub first_seq: u64,
     pub end_seq: u64,
     pub cursor_seq: u64,
-    pub format_version: u32,
-    pub compression: u32,
-    pub hash: [u8; 16],
-    pub chain: [u8; 16],
-    /// The boot the block was recorded in, when it could be read.
-    pub boot_id: Option<u32>,
-    pub status: BatchStatus,
-    /// The bytes as they arrived. `None` only for a quarantined batch past its class's quota.
-    pub block: Option<Vec<u8>>,
+    pub chain_after: ChainHash,
+    /// The boots its records come from; empty for a quarantined frame.
+    pub boot_ids: Vec<u32>,
+    pub status: FrameStatus,
+    /// The signed bytes exactly as they arrived.
+    pub frame: Vec<u8>,
     pub received_at_ms: u64,
 }
 
-/// A batch as the archive holds it, numbered in the order batches committed. A decoder
+/// A frame as the archive holds it, numbered in the order frames committed. A decoder
 /// reads it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Archived {
-    pub batch_no: u64,
+    pub frame_no: u64,
     pub device: DeviceKey,
     pub epoch: Epoch,
-    pub row: BatchRow,
+    pub row: FrameRow,
 }
 
 /// What a commit changes, with what it was checked against.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CommitKind {
-    /// Store a batch and move the class's marks to its end. Applies only while `epoch` is
+    /// Store a frame and move the class's marks to its end. Applies only while `epoch` is
     /// current and the class's `committed_next` is `from_next`.
-    Batch {
+    Frame {
         epoch: Epoch,
         from_next: u64,
-        row: BatchRow,
+        row: FrameRow,
     },
     /// Make `epoch` current, with every mark at zero. Applies only while `replaces` is the
     /// current epoch (`None`: there is none, or it was retired), and `epoch` is not one the device
@@ -187,13 +186,11 @@ pub struct CommitResult {
 pub struct ClassRecord {
     pub committed_next: u64,
     pub backed_up_next: u64,
-    /// First sequence and hash of the last committed batch.
-    pub last: Option<(u64, [u8; 16])>,
-    /// Chain value of the last committed batch.
-    pub chain: Option<[u8; 16]>,
-    /// Commit position of the batch that moved `committed_next` here: at or after that batch's
+    /// `chain_after` of the last committed frame.
+    pub chain: Option<ChainHash>,
+    /// Commit position of the frame that moved `committed_next` here: at or after that frame's
     /// commit record, never earlier. Too late only delays a backup; too early loses data,
-    /// because `on_archived` would announce the batch backed up before its commit is archived.
+    /// because `on_archived` would announce the frame backed up before its commit is archived.
     pub commit_lsn: Lsn,
 }
 
@@ -208,7 +205,7 @@ pub struct DeviceRecord {
     /// The newest epoch was retired after a conflict and nothing has replaced it yet.
     pub retired: bool,
     pub classes: [ClassRecord; 3],
-    /// Bytes of quarantined batches kept, per class, over every epoch.
+    /// Signed bytes of the quarantined frames kept now, per class, over every epoch.
     pub quarantined_bytes: [u64; 3],
     /// Issue times of the epochs issued at or after the load's `epochs_since_ms`.
     pub epochs_issued_ms: Vec<u64>,
@@ -264,18 +261,22 @@ pub trait TestStore: Store {
     fn restore(&mut self);
     /// The position of the newest commit.
     fn current_lsn(&self) -> Lsn;
-    /// Each stored block of a class once, decoded, in the order it first committed.
+    /// Each block of the class's stored frames once, decoded, in the order it first committed. A
+    /// block is its first sequence and its hash: a declaration made again holds the same bytes.
     fn stored(&self, device: &DeviceKey, class: Class) -> Cow<'_, [StoredBlock]>;
-    /// Quarantined batches whose bytes were kept.
+    /// Quarantined frames kept now.
     fn quarantined(&self, device: &DeviceKey, class: Class) -> usize;
     /// The class's mark under the device's newest epoch, retired or not.
     fn committed_next(&self, device: &DeviceKey, class: Class) -> u64;
     /// The device's current epoch: `None` before its first, while its newest is retired, and
     /// for a device never registered.
     fn epoch(&self, device: &DeviceKey) -> Option<Epoch>;
-    /// Batch rows of a class, one per batch per epoch.
-    fn batch_rows(&self, device: &DeviceKey, class: Class) -> usize;
-    /// Every committed batch numbered above `after`, in commit order: what a decoder reads.
+    /// Frame rows of a class, one per frame per epoch, in the order they committed.
+    fn frames(&self, device: &DeviceKey, class: Class) -> Vec<FrameRow>;
+    /// Drop every quarantined frame of the class that is kept, as an operator does once they
+    /// have been looked at. The marks stay.
+    fn release_quarantined(&mut self, device: &DeviceKey, class: Class);
+    /// Every committed frame numbered above `after`, in commit order: what a decoder reads.
     /// Numbers only grow within a store's life, a restore included (on PostgreSQL the sequence
     /// keeps going after a test snapshot and restore too), so a cursor never needs to rewind.
     fn archive_since(&self, after: u64) -> Vec<Archived>;

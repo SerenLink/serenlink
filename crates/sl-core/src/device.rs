@@ -11,15 +11,18 @@ use alloc::vec::Vec;
 
 use sl_proto::artifact::{ArtifactKind, Outcome, Reason};
 use sl_proto::auth::{KeySigner, Signer};
+use sl_proto::compress::Compression;
 use sl_proto::ids::Class;
-use sl_proto::record::{AnchorSource, Define, TimeAnchor};
+use sl_proto::record::AnchorSource;
+use sl_proto::v2::block::{Define, Entry, TimeAnchor};
 use sl_proto::v2::trust::TrustStore;
 use sl_proto::value::Value;
 use sl_proto::wire::{Body, DeviceState, Envelope, PROTOCOL_VERSION};
 
 use crate::control::{Control, Event};
-use crate::log::{DurableLog, Recovery};
-use crate::recorder::{Recorder, RecorderConfig, Sealed};
+use crate::framer::Limits;
+use crate::log::{DurableLog, OpenError as OpenLogError, Recovery};
+use crate::recorder::{EntryError, Recorder, RecorderConfig, Restart, Sealed};
 use crate::session::{Phase, Session, SessionConfig, SessionError};
 use crate::sink::ArtifactSink;
 use crate::storage::{Storage, StorageError};
@@ -34,12 +37,17 @@ pub struct DeviceConfig {
     pub hostname: String,
     /// The hardware this is: what artifacts must be for, and the server's certificate cover.
     pub hardware_id: String,
-    /// This boot's id: a new one after every power cycle or process start.
+    /// This boot's id: after every power cycle or process start, one higher than any before.
     pub boot_id: u32,
+    /// Why the device was off before this boot.
+    pub restart: Restart,
     /// What the device runs of each kind, by `ArtifactKind::index`; Trust's entry is unused.
     pub running: [u32; 4],
     pub recorder: RecorderConfig,
-    pub max_batches_per_poll: usize,
+    /// What one frame may hold, and how it is compressed.
+    pub limits: Limits,
+    pub compression: Compression,
+    pub max_frames_per_poll: usize,
     /// Whether Offers and Chunks of an active session reach the control lane, and its
     /// reports and Fetches go out. Off, they go to the session, as before the control lane.
     pub control_lane: bool,
@@ -48,6 +56,13 @@ pub struct DeviceConfig {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OpenDeviceError {
     Storage(StorageError),
+    /// The storage holds a log of this other format version. Nothing in it was changed.
+    LogVersion(u8),
+    /// `boot_id` is not above the one the log's newest record names. Two boots under one id
+    /// would share a clock, and times from both could not be told apart.
+    BootId {
+        newest: u32,
+    },
     Trust(OpenError),
 }
 
@@ -59,7 +74,7 @@ pub struct Device<S: Storage, K: ArtifactSink> {
     anchor: TrustAnchor,
     control: Control,
     sink: K,
-    /// The latest GNSS anchor: the only time an artifact's freshness is judged by.
+    /// The latest valid GNSS anchor: the only time an artifact's freshness is judged by.
     gnss: Option<TimeAnchor>,
     server_anchors: u64,
     storage_fault: Option<StorageError>,
@@ -67,15 +82,28 @@ pub struct Device<S: Storage, K: ArtifactSink> {
 
 impl<S: Storage, K: ArtifactSink> Device<S, K> {
     /// Open the log on `storage` and the trust anchor over its slots, with `baseline` as the
-    /// compiled-in store. The `Recovery` is the log's; hand it to `report_recovery` before the
-    /// first `tick` unless the storage is known clean.
+    /// compiled-in store, and declare the time since the last boot and what the log lost. The
+    /// device is then ready to record. The `Recovery` says what was lost, for the shell to
+    /// report; the blocks are those the declaration was sealed in.
+    ///
+    /// A shell that keeps no boot counter of its own reads the newest id from
+    /// `DurableLog::last_boot`, or from `OpenDeviceError::BootId`.
     pub fn open(
         cfg: DeviceConfig,
         storage: S,
         sink: K,
         baseline: &[u8],
-    ) -> Result<(Self, Recovery), OpenDeviceError> {
-        let (log, recovery) = DurableLog::open(storage).map_err(OpenDeviceError::Storage)?;
+        now_ms: u64,
+    ) -> Result<(Self, Recovery, Vec<Sealed>), OpenDeviceError> {
+        let (mut log, recovery) = DurableLog::open(storage).map_err(|e| match e {
+            OpenLogError::Storage(e) => OpenDeviceError::Storage(e),
+            OpenLogError::Version(v) => OpenDeviceError::LogVersion(v),
+        })?;
+        if let Some((newest, _)) = log.last_boot()
+            && newest >= cfg.boot_id
+        {
+            return Err(OpenDeviceError::BootId { newest });
+        }
         let anchor = TrustAnchor::open(log.storage(), baseline).map_err(OpenDeviceError::Trust)?;
         let session_cfg = SessionConfig {
             device_id: cfg.device_id,
@@ -84,14 +112,21 @@ impl<S: Storage, K: ArtifactSink> Device<S, K> {
             firmware_version: cfg.running[ArtifactKind::Firmware.index()],
             config_version: cfg.running[ArtifactKind::Configuration.index()],
             table_version: cfg.running[ArtifactKind::Tables.index()],
-            max_batches_per_poll: cfg.max_batches_per_poll,
+            boot_id: cfg.boot_id,
+            limits: cfg.limits,
+            compression: cfg.compression,
+            max_frames_per_poll: cfg.max_frames_per_poll,
         };
         let session = Session::new(
             session_cfg,
             KeySigner::from_seed(cfg.seed),
             anchor.active().clone(),
         );
-        let recorder = Recorder::new(cfg.recorder.clone(), cfg.boot_id);
+        let mut recorder = Recorder::new(cfg.recorder.clone(), cfg.boot_id);
+        let mut sealed = Vec::new();
+        // A failure here does not keep the device from opening: every `tick` tries again, seals
+        // nothing until the declaration is durable, and returns the error.
+        let _ = recorder.start(&recovery, cfg.restart, now_ms, &mut log, &mut sealed);
         let control = Control::new(cfg.hardware_id.clone(), cfg.running);
         let device = Self {
             cfg,
@@ -105,25 +140,32 @@ impl<S: Storage, K: ArtifactSink> Device<S, K> {
             server_anchors: 0,
             storage_fault: None,
         };
-        Ok((device, recovery))
+        Ok((device, recovery, sealed))
     }
 
-    pub fn report_recovery(
+    /// Record a value if it says something new. `position`: the signal is a position, which is
+    /// recorded every time.
+    pub fn sample(
         &mut self,
-        recovery: &Recovery,
-        now_ms: u64,
-        sealed: &mut Vec<Sealed>,
-    ) -> Result<(), StorageError> {
-        self.recorder
-            .report_recovery(recovery, now_ms, &mut self.log, sealed)
+        class: Class,
+        def: &Define,
+        position: bool,
+        mono_ms: u64,
+        value: Value,
+    ) {
+        self.recorder.sample(class, def, position, mono_ms, value);
     }
 
-    pub fn sample(&mut self, class: Class, def: &Define, mono_ms: u64, value: Value) {
-        self.recorder.sample(class, def, mono_ms, value);
+    /// Record a logbook entry, unless it breaks the format's limits.
+    pub fn entry(&mut self, entry: Entry) -> Result<(), EntryError> {
+        self.recorder.entry(entry)
     }
 
+    /// Record a time anchor. Only a GNSS one that its receiver marked valid tells the device the
+    /// time: a receiver without a fix goes on giving the time it last had.
     pub fn anchor(&mut self, anchor: TimeAnchor) {
         if anchor.source == AnchorSource::Gnss
+            && anchor.valid
             && self.gnss.is_none_or(|held| anchor.mono_ms >= held.mono_ms)
         {
             self.gnss = Some(anchor);
@@ -131,7 +173,7 @@ impl<S: Storage, K: ArtifactSink> Device<S, K> {
         self.recorder.anchor(anchor);
     }
 
-    /// UTC by the latest GNSS anchor; `None` before the first. Never by the server's clock, or
+    /// UTC by the latest valid GNSS anchor; `None` before the first. Never by the server's clock, or
     /// a server could pass off a stale artifact as fresh, or a fresh one as stale.
     fn now_utc_ms(&self, now_ms: u64) -> Option<u64> {
         self.gnss
@@ -235,11 +277,16 @@ impl<S: Storage, K: ArtifactSink> Device<S, K> {
         Ok(out)
     }
 
-    /// Batches first, then, with the control lane on and the session active, its reports and
-    /// its one Fetch. A storage error reading batches yields none and is kept for
+    /// Whatever is unsent is due: it goes in the next polls, without waiting for company.
+    pub fn send_now(&mut self) {
+        self.session.send_now();
+    }
+
+    /// Frames first, then, with the control lane on and the session active, its reports and
+    /// its one Fetch. A storage error reading them yields none and is kept for
     /// `take_storage_fault`; the control lane still polls.
-    pub fn poll(&mut self) -> Vec<Envelope> {
-        let mut out = match self.session.poll(&mut self.log) {
+    pub fn poll(&mut self, now_ms: u64) -> Vec<Envelope> {
+        let mut out = match self.session.poll(&mut self.log, now_ms) {
             Ok(out) => out,
             Err(e) => {
                 self.storage_fault = Some(e);

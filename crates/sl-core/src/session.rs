@@ -1,17 +1,22 @@
+//! The device side of a connection: the handshake, and the frames of the upload.
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
 use sl_proto::artifact::ArtifactKind;
 use sl_proto::auth::{Signer, auth_message};
+use sl_proto::compress::Compression;
 use sl_proto::ids::Class;
-use sl_proto::record::{AnchorSource, TimeAnchor};
+use sl_proto::record::AnchorSource;
+use sl_proto::v2::block::{Leap, TimeAnchor};
+use sl_proto::v2::frame::ChainHash;
 use sl_proto::v2::identity::{Challenged, verify_identity};
 use sl_proto::v2::trust::TrustStore;
 use sl_proto::wire::{
-    Auth, Batch, Body, Cursor, DeviceState, Envelope, Hello, PROTOCOL_VERSION, Resync,
+    Auth, Body, Cursor, DeviceState, Envelope, Frame, Hello, PROTOCOL_VERSION, Resync, frame_charge,
 };
 
+use crate::framer::{self, Limits, Signing, plan};
 use crate::log::{DurableLog, Lineage};
 use crate::storage::{Storage, StorageError};
 
@@ -29,7 +34,7 @@ pub enum SessionError {
     Unexpected,
     /// The Challenge did not carry a 32-byte nonce.
     BadChallenge,
-    /// The Challenge's server identity did not verify (spec 3.3): nothing was signed. The
+    /// The Challenge's server identity did not verify, so nothing was signed. The
     /// session stays in `AwaitChallenge`; the shell must close the transport, since the peer on
     /// this channel is not the server.
     BadIdentity,
@@ -37,7 +42,7 @@ pub enum SessionError {
     BadWelcome,
     /// An Ack claimed more than this session has sent, or more backed up than committed.
     BadAck,
-    /// A Rewind asked for sequences above the upload cursor: it would skip frames not sent.
+    /// A Rewind asked for sequences above the upload cursor: it would skip records not sent.
     BadRewind,
     /// A Welcome, Ack or Rewind did not carry the check over its fields, or carried one that
     /// does not match them: it was damaged on the way, or is malformed. Nothing in it was
@@ -65,8 +70,12 @@ pub struct SessionConfig {
     /// (version 1) is newer.
     pub config_version: u32,
     pub table_version: u32,
-    /// Upper bound on batches produced by one `poll`.
-    pub max_batches_per_poll: usize,
+    /// This boot, as the recorder writes it: a record of an earlier one waits for no company.
+    pub boot_id: u32,
+    pub limits: Limits,
+    pub compression: Compression,
+    /// Upper bound on frames produced by one `poll`.
+    pub max_frames_per_poll: usize,
 }
 
 /// The device side of one connection, as a state machine with no I/O of its own. The shell
@@ -79,18 +88,26 @@ pub struct Session<G: Signer> {
     trust: TrustStore,
     phase: Phase,
     state: DeviceState,
-    /// The allowance per class as a balance: a frame costs its whole length, and any balance
-    /// above zero lets one frame go, so it can fall below zero by less than one frame.
+    /// The allowance per class as a balance: a frame costs `frame_charge`, and any balance
+    /// above zero lets one frame go, so it can fall below zero by less than one frame's.
     credit: [i64; 3],
     /// One past the highest sequence the server can hold in this session, per class: its
-    /// mark at the Welcome, then the end of each batch sent. An Ack beyond it is a lie.
+    /// mark at the Welcome, then the end of each frame sent. An Ack beyond it is a lie.
     /// Everything held between the mark and here has been sent: the cursor starts at the
     /// mark, goes forward one frame at a time, and a Rewind can only take it back.
     sent_next: [u64; 3],
+    /// The server's committed mark per class. Below `sent_next`, an Ack is on its way.
+    acked: [u64; 3],
+    /// Whether a frame of the class has gone since the session became active.
+    sent_since: [bool; 3],
+    /// The log's next sequence at the Welcome. What is below it is a backlog, and goes at once.
+    catch_up_to: [u64; 3],
+    /// `send_now` was called, and something it covers may still be unsent.
+    send_all: bool,
     /// Where the upload cursor of each class stands, as a sequence number: the server's mark
-    /// at the Welcome, then the end of each batch sent, or where a Rewind put it back to.
-    /// Every batch states it, so the server can tell a sequence jump the device made from a
-    /// batch that went missing on the way.
+    /// at the Welcome, then the end of each frame sent, or where a Rewind put it back to.
+    /// Every frame states it, so the server can tell a sequence jump the device made from a
+    /// frame that went missing on the way.
     cursor: [u64; 3],
     /// The RFC 9266 tls-exporter value of the connection the session is on, which its Auth
     /// signs.
@@ -104,7 +121,7 @@ pub struct Session<G: Signer> {
 }
 
 /// The uncertainty of a server anchor whose round trip took `rtt_ms`, on a log2 scale:
-/// `ceil(log2(rtt_ms + 1))`, so 0 under 1 ms and 10 for about a second (spec 6).
+/// `ceil(log2(rtt_ms + 1))`, so 0 under 1 ms and 10 for about a second.
 pub fn anchor_quality(rtt_ms: u64) -> u8 {
     (u64::BITS - rtt_ms.leading_zeros()) as u8
 }
@@ -125,6 +142,10 @@ impl<G: Signer> Session<G> {
             state: DeviceState::Unclaimed,
             credit: [0; 3],
             sent_next: [0; 3],
+            acked: [0; 3],
+            sent_since: [false; 3],
+            catch_up_to: [0; 3],
+            send_all: false,
             cursor: [0; 3],
             binding: [0; 32],
             hello_at_ms: 0,
@@ -198,8 +219,8 @@ impl<G: Signer> Session<G> {
     }
 
     /// The server's time from the Welcome of this authenticated session, as an anchor, once.
-    /// Call right after `on_message`, with the monotonic time the message arrived (plan
-    /// Decision 2); hand the anchor to the recorder.
+    /// Call right after `on_message`, with the monotonic time the message arrived: any wait in
+    /// between would count as clock error. Hand the anchor to the recorder.
     pub fn take_anchor(&mut self, now_ms: u64) -> Option<TimeAnchor> {
         let utc_ms = self.server_time.take()?;
         Some(TimeAnchor {
@@ -207,6 +228,8 @@ impl<G: Signer> Session<G> {
             utc_ms,
             source: AnchorSource::Server,
             quality: anchor_quality(now_ms.saturating_sub(self.hello_at_ms)),
+            valid: true,
+            leap: Leap::None,
         })
     }
 
@@ -233,7 +256,7 @@ impl<G: Signer> Session<G> {
                     .try_into()
                     .map_err(|_| SessionError::BadChallenge)?;
                 // The server proves, for this channel, a key our release keys certified;
-                // until it has, this device signs nothing and believes nothing (spec 3.3).
+                // until it has, this device signs nothing and believes nothing.
                 verify_identity(
                     &self.trust,
                     &challenge.identity_cert,
@@ -259,7 +282,7 @@ impl<G: Signer> Session<G> {
             }
             (Phase::AwaitWelcome, Body::Welcome(welcome)) => {
                 // Nothing in a Welcome is believed until its check matches. One flipped bit in
-                // a mark can stay inside every bound below and still trim a frame no backup
+                // a mark can stay inside every bound below and still trim a record no backup
                 // holds, and a flipped epoch would throw away the marks altogether.
                 if !welcome.is_intact() {
                     return Err(SessionError::BadCheck);
@@ -288,7 +311,7 @@ impl<G: Signer> Session<G> {
                         }
                         // A mark above zero without a chain cannot be checked, and an
                         // unchecked mark must never be trimmed against.
-                        let chain = <[u8; 16]>::try_from(mark.chain.as_slice())
+                        let chain = ChainHash::try_from(mark.chain.as_slice())
                             .map_err(|_| SessionError::BadWelcome)?;
                         if log.lineage(class, mark.committed_next, &chain)? == Lineage::Diverged {
                             return Ok(vec![Envelope::of(Body::Resync(Resync {}))]);
@@ -308,6 +331,11 @@ impl<G: Signer> Session<G> {
                     self.sent_next = [0; 3];
                     self.cursor = [0; 3];
                 }
+                self.acked = self.sent_next;
+                self.sent_since = [false; 3];
+                self.catch_up_to = Class::ALL.map(|class| log.next_seq(class));
+                // Everything unsent is a backlog now, so nothing is left for it to do.
+                self.send_all = false;
                 self.state = welcome.state();
                 // Zero is a server with no clock to offer.
                 self.server_time = (welcome.server_time_ms != 0).then_some(welcome.server_time_ms);
@@ -325,7 +353,7 @@ impl<G: Signer> Session<G> {
             (Phase::Active, Body::Ack(ack)) => {
                 // Checked before anything else, the class included: the bounds below hold a
                 // lying server to what it was sent, but a backup mark raised by one flipped
-                // bit can stay inside them and trim a frame no backup holds (ADV-005).
+                // bit can stay inside them and trim a record no backup holds.
                 if !ack.is_intact() {
                     return Err(SessionError::BadCheck);
                 }
@@ -338,6 +366,7 @@ impl<G: Signer> Session<G> {
                     return Err(SessionError::BadAck);
                 }
                 log.ack(class, ack.committed_next, ack.backed_up_next)?;
+                self.acked[class.index()] = ack.committed_next;
                 Ok(Vec::new())
             }
             (Phase::Active, Body::Rewind(rewind)) => {
@@ -348,7 +377,7 @@ impl<G: Signer> Session<G> {
                     return Ok(Vec::new());
                 };
                 // A Rewind only ever asks for something again. One that points above the
-                // cursor would step over frames that were never sent: the next batch would
+                // cursor would step over records that were never sent: the next frame would
                 // raise `sent_next` past them, and an Ack could then trim them unsent.
                 let i = class.index();
                 if rewind.from_seq > self.cursor[i] {
@@ -368,55 +397,87 @@ impl<G: Signer> Session<G> {
             }
             // The control lane's: the shell routes these to `Control`.
             (Phase::Active, Body::Offer(_) | Body::Chunk(_)) => Ok(Vec::new()),
-            // Protocol 2's messages, which this session does not speak yet: ignored like a kind
-            // it does not know.
+            // One only a device sends, and one this session does not act on yet: ignored like a
+            // kind it does not know.
             (Phase::Active, Body::Frame(_) | Body::UpdateRequired(_)) => Ok(Vec::new()),
             _ => Err(SessionError::Unexpected),
         }
     }
 
-    /// Batches the credit allows, highest class first. Call after every received message and
-    /// whenever the recorder has sealed something.
+    /// Whatever is unsent is due: it goes in the next polls, without waiting for company.
+    pub fn send_now(&mut self) {
+        self.send_all = true;
+    }
+
+    /// The frames that are due and the credit allows, highest class first. Call after every
+    /// received message, whenever the recorder has sealed something, and as time passes.
     pub fn poll<S: Storage>(
         &mut self,
         log: &mut DurableLog<S>,
+        now_ms: u64,
     ) -> Result<Vec<Envelope>, StorageError> {
         let mut out = Vec::new();
         if self.phase != Phase::Active {
             return Ok(out);
         }
+        // An active session has one: the Welcome set it.
+        let Some(epoch) = log.epoch() else {
+            return Ok(out);
+        };
+        let mut all_sent = true;
         for class in Class::ALL {
             let i = class.index();
-            while let Some(frame) = log.peek_unsent(class)? {
-                // A class that still has data blocks every class below it. Any credit at all
-                // lets one frame go, however large: a frame bigger than the whole allowance
-                // would otherwise never be sent, and would block everything behind it. The
-                // frame costs its whole length, as the server counts it, so the balance can
-                // go below zero; the server hands the whole length back when it commits.
-                if out.len() >= self.cfg.max_batches_per_poll || self.credit[i] <= 0 {
+            while let Some(plan) = plan(log.unsent(class)?, &self.cfg.limits) {
+                let catching_up =
+                    self.send_all || !self.sent_since[i] || self.cursor[i] < self.catch_up_to[i];
+                if !plan.is_due(self.cfg.boot_id, now_ms, catching_up) {
+                    break;
+                }
+                if out.len() >= self.cfg.max_frames_per_poll {
                     return Ok(out);
                 }
-                let cost = i64::try_from(frame.payload.len()).unwrap_or(i64::MAX);
-                self.credit[i] = self.credit[i].saturating_sub(cost);
-                self.sent_next[i] = self.sent_next[i].max(frame.end_seq());
-                let cursor_seq = self.cursor[i];
-                self.cursor[i] = frame.end_seq();
-                log.mark_sent(&frame);
-                let mut batch = Batch {
+                // Any credit at all lets one frame go, however large: a frame bigger than the
+                // whole allowance would otherwise never be sent, and would block its class for
+                // good. The balance can go below zero, and the server hands the whole charge
+                // back when it commits.
+                if self.credit[i] <= 0 {
+                    // Waiting for an Ack: what is below it waits too. With nothing in flight the
+                    // server is taking nothing of this class, and the rest must not wait for that.
+                    if self.sent_next[i] > self.acked[i] {
+                        return Ok(out);
+                    }
+                    all_sent = false;
+                    break;
+                }
+                let signing = Signing {
+                    device_id: self.cfg.device_id,
+                    epoch,
+                    compression: self.cfg.compression,
+                    signer: &self.signer,
+                };
+                let Some(built) = framer::next(log, class, &self.cfg.limits, &signing)? else {
+                    break;
+                };
+                let charge = i64::try_from(frame_charge(built.signed.len())).unwrap_or(i64::MAX);
+                self.credit[i] = self.credit[i].saturating_sub(charge);
+                let cursor_seq = core::mem::replace(&mut self.cursor[i], built.end_seq);
+                self.sent_next[i] = self.sent_next[i].max(built.end_seq);
+                self.sent_since[i] = true;
+                log.mark_sent(class, built.end_seq);
+                let frame = Frame {
                     class: class as u32,
-                    first_seq: frame.header.first_seq,
-                    count: frame.header.count,
-                    format_version: u32::from(frame.header.version),
-                    compression: u32::from(frame.header.compression),
-                    hash: frame.header.hash.to_vec(),
-                    chain: frame.header.chain.to_vec(),
-                    block: frame.payload,
+                    first_seq: built.first_seq,
+                    end_seq: built.end_seq,
                     cursor_seq: Some(cursor_seq),
+                    chain_after: built.chain_after.to_vec(),
+                    frame: built.signed,
                     check: Vec::new(),
                 };
-                batch.check = batch.header_check().to_vec();
-                out.push(Envelope::of(Body::Batch(batch)));
+                out.push(Envelope::of(Body::Frame(frame.with_check())));
             }
+        }
+        if all_sent {
+            self.send_all = false;
         }
         Ok(out)
     }

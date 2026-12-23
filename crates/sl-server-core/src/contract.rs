@@ -2,25 +2,27 @@
 //! them in this crate's tests, and a PostgreSQL store can run the same ones. A check
 //! panics, naming what broke, on the first thing that does not hold.
 use sl_proto::artifact::{self, ArtifactKind, Reason};
-use sl_proto::block::{Block, block_hash};
+use sl_proto::auth::{KeySigner, Signer as _};
 use sl_proto::ids::Class;
+use sl_proto::v2::block::Block;
+use sl_proto::v2::frame as format;
 use sl_proto::v2::manifest::Manifest;
 use sl_proto::v2::refusal::Refusal;
 use sl_proto::value::Value;
 use sl_proto::wire::DeviceState;
 
+use crate::check::QuarantineReason;
 use crate::store::{
-    Archived, ArtifactReport, ArtifactSet, BatchRow, BatchStatus, ClassRecord, CommitKind,
-    CommitRequest, CommitResult, DeviceRecord, EpochReason, Fleet, Outcome, Published,
-    Registration, TestStore,
+    Archived, ArtifactReport, ArtifactSet, ClassRecord, CommitKind, CommitRequest, CommitResult,
+    DeviceRecord, EpochReason, Fleet, FrameRow, FrameStatus, Outcome, Published, Registration,
+    TestStore,
 };
-use crate::test_identity::{self, HARDWARE_ID};
+use crate::test_identity::{self, HARDWARE_ID, SealAs};
 use crate::types::{DeviceKey, Epoch, Lsn};
 
 const DEVICE: DeviceKey = [0xd1; 16];
 const OTHER: DeviceKey = [0xd2; 16];
 const THIRD: DeviceKey = [0xd3; 16];
-const KEY: [u8; 32] = [7; 32];
 /// The hardware of `OTHER` in the checks that need two.
 const OTHER_HARDWARE: &str = "sl-other";
 const E1: Epoch = [1; 16];
@@ -40,16 +42,16 @@ pub fn check_store<S: TestStore>(make: impl Fn() -> S) {
             a_registered_device_starts_with_nothing,
         ),
         (
-            "an epoch and a batch move the marks",
-            an_epoch_and_a_batch_move_the_marks,
+            "an epoch and a frame move the marks",
+            an_epoch_and_a_frame_move_the_marks,
         ),
         (
-            "a batch under another epoch is stale",
-            a_batch_under_another_epoch_is_stale,
+            "a frame under another epoch is stale",
+            a_frame_under_another_epoch_is_stale,
         ),
         (
-            "a batch off the mark is stale",
-            a_batch_off_the_mark_is_stale,
+            "a frame off the mark is stale",
+            a_frame_off_the_mark_is_stale,
         ),
         (
             "a device's requests stand or fall together",
@@ -61,8 +63,8 @@ pub fn check_store<S: TestStore>(make: impl Fn() -> S) {
             a_retired_epoch_keeps_its_marks_until_the_next,
         ),
         (
-            "quarantined bytes count when kept",
-            quarantined_bytes_count_only_when_kept,
+            "quarantined bytes count what is kept, until it is released",
+            quarantined_bytes_count_what_is_kept_until_it_is_released,
         ),
         (
             "one block under two epochs",
@@ -122,33 +124,46 @@ pub fn check_store<S: TestStore>(make: impl Fn() -> S) {
     }
 }
 
-/// A batch row of `count` records. A stored one holds a real block; a quarantined one 40
-/// bytes that are not one.
-fn row(class: Class, first_seq: u64, count: u32, tag: i64, status: BatchStatus) -> BatchRow {
-    let bytes = match status {
-        BatchStatus::Stored => {
-            let mut block = Block::new(1, 1);
-            for i in 0..count {
-                block.push_sample(1, first_seq + u64::from(i), Value::I64(tag));
-            }
-            let mut encoded = Vec::new();
-            block.encode(&mut encoded);
-            encoded
-        }
-        BatchStatus::Quarantined => vec![0xff; 40],
-    };
-    BatchRow {
+fn signer() -> KeySigner {
+    KeySigner::from_seed([7; 32])
+}
+
+fn key() -> [u8; 32] {
+    signer().public_key()
+}
+
+const QUARANTINED: FrameStatus =
+    FrameStatus::Quarantined(QuarantineReason::Refused(Refusal::Malformed));
+
+/// A frame row of `count` records in one block. A stored one holds a real frame under the
+/// devices' key; a quarantined one 40 bytes that are not one. Its signed header always names
+/// `DEVICE` and `E1`: whether a header fits is the core's to check, never the store's.
+fn row(class: Class, first_seq: u64, count: u32, tag: i64, status: FrameStatus) -> FrameRow {
+    let mut block = Block::new(1, 1, 0);
+    for i in 0..count {
+        block.push_sample(1, None, first_seq + u64::from(i), Value::I64(tag));
+    }
+    let seal_as = SealAs {
+        device: DEVICE,
+        epoch: E1,
         class,
         first_seq,
-        end_seq: first_seq + u64::from(count),
+        chain_before: [0; 32],
+    };
+    let sent = test_identity::frame_of(&signer(), &seal_as, &[block]);
+    let (boot_ids, frame) = match status {
+        FrameStatus::Stored => (vec![1], sent.frame),
+        FrameStatus::Quarantined(_) => (Vec::new(), vec![0xff; 40]),
+    };
+    FrameRow {
+        class,
+        first_seq,
+        end_seq: sent.end_seq,
         cursor_seq: first_seq,
-        format_version: 1,
-        compression: 0,
-        hash: block_hash(&bytes),
-        chain: [tag as u8; 16],
-        boot_id: Some(1),
+        chain_after: sent.chain_after.try_into().expect("32 bytes"),
+        boot_ids,
         status,
-        block: Some(bytes),
+        frame,
         received_at_ms: 0,
     }
 }
@@ -172,11 +187,11 @@ fn new_epoch(
     }
 }
 
-fn batch(id: u64, device: DeviceKey, epoch: Epoch, from_next: u64, row: BatchRow) -> CommitRequest {
+fn frame(id: u64, device: DeviceKey, epoch: Epoch, from_next: u64, row: FrameRow) -> CommitRequest {
     CommitRequest {
         id,
         device,
-        kind: CommitKind::Batch {
+        kind: CommitKind::Frame {
             epoch,
             from_next,
             row,
@@ -196,6 +211,12 @@ fn commit<S: TestStore>(store: &mut S, group: &[CommitRequest]) -> Vec<Outcome> 
     outcomes(&results)
 }
 
+/// The hash of a stored row's one block.
+fn block_hash_of(row: &FrameRow) -> [u8; 32] {
+    let frame = format::open(&row.frame, &key()).expect("a stored frame opens");
+    format::block_hash(&frame.blocks[0].encoded)
+}
+
 fn lsn_of(outcome: Outcome) -> Lsn {
     match outcome {
         Outcome::Committed { lsn } => lsn,
@@ -207,13 +228,13 @@ fn registered<S: TestStore>(store: &mut S) {
     store
         .register(
             DEVICE,
-            test_identity::registration(&DEVICE, KEY, DeviceState::Active),
+            test_identity::registration(&DEVICE, key(), DeviceState::Active),
         )
         .expect("register");
     store
         .register(
             OTHER,
-            test_identity::registration(&OTHER, KEY, DeviceState::Active),
+            test_identity::registration(&OTHER, key(), DeviceState::Active),
         )
         .expect("register");
 }
@@ -235,23 +256,23 @@ fn a_registered_device_starts_with_nothing<S: TestStore>(store: &mut S) {
     let rec = load(store, &DEVICE);
     assert_eq!(
         (rec.public_key, rec.state, rec.epoch, rec.retired),
-        (KEY, DeviceState::Active, None, false)
+        (key(), DeviceState::Active, None, false)
     );
     assert_eq!(rec.hardware_id, HARDWARE_ID);
-    assert_eq!(rec.certificate, test_identity::device_cert(&DEVICE, &KEY));
+    assert_eq!(rec.certificate, test_identity::device_cert(&DEVICE, &key()));
     assert_eq!(rec.classes, [ClassRecord::default(); 3]);
     assert_eq!(rec.quarantined_bytes, [0; 3]);
     assert!(rec.epochs_issued_ms.is_empty());
 }
 
-fn an_epoch_and_a_batch_move_the_marks<S: TestStore>(store: &mut S) {
+fn an_epoch_and_a_frame_move_the_marks<S: TestStore>(store: &mut S) {
     registered(store);
-    let r = row(Class::P0, 0, 2, 5, BatchStatus::Stored);
+    let r = row(Class::P0, 0, 2, 5, FrameStatus::Stored);
     let got = commit(
         store,
         &[
             new_epoch(1, DEVICE, None, E1, 10),
-            batch(2, DEVICE, E1, 0, r.clone()),
+            frame(2, DEVICE, E1, 0, r.clone()),
         ],
     );
     let lsn = lsn_of(got[0]);
@@ -275,8 +296,7 @@ fn an_epoch_and_a_batch_move_the_marks<S: TestStore>(store: &mut S) {
         ClassRecord {
             committed_next: 2,
             backed_up_next: 0,
-            last: Some((0, r.hash)),
-            chain: Some(r.chain),
+            chain: Some(r.chain_after),
             commit_lsn: rec.classes[0].commit_lsn,
         }
     );
@@ -290,54 +310,54 @@ fn an_epoch_and_a_batch_move_the_marks<S: TestStore>(store: &mut S) {
             stored[0].hash,
             stored[0].block.record_count()
         ),
-        (E1, 0, r.hash, 2)
+        (E1, 0, block_hash_of(&r), 2)
     );
     assert_eq!(store.current_lsn(), lsn);
 }
 
-fn a_batch_under_another_epoch_is_stale<S: TestStore>(store: &mut S) {
+fn a_frame_under_another_epoch_is_stale<S: TestStore>(store: &mut S) {
     registered(store);
     commit(store, &[new_epoch(1, DEVICE, None, E1, 0)]);
     let got = commit(
         store,
-        &[batch(
+        &[frame(
             2,
             DEVICE,
             E2,
             0,
-            row(Class::P0, 0, 1, 5, BatchStatus::Stored),
+            row(Class::P0, 0, 1, 5, FrameStatus::Stored),
         )],
     );
     assert_eq!(got, [Outcome::Stale]);
     assert_eq!(store.committed_next(&DEVICE, Class::P0), 0);
     assert!(store.stored(&DEVICE, Class::P0).is_empty());
-    assert_eq!(store.batch_rows(&DEVICE, Class::P0), 0);
+    assert_eq!(store.frames(&DEVICE, Class::P0).len(), 0);
 }
 
-fn a_batch_off_the_mark_is_stale<S: TestStore>(store: &mut S) {
+fn a_frame_off_the_mark_is_stale<S: TestStore>(store: &mut S) {
     registered(store);
     commit(
         store,
         &[
             new_epoch(1, DEVICE, None, E1, 0),
-            batch(
+            frame(
                 2,
                 DEVICE,
                 E1,
                 0,
-                row(Class::P0, 0, 1, 5, BatchStatus::Stored),
+                row(Class::P0, 0, 1, 5, FrameStatus::Stored),
             ),
         ],
     );
     for from_next in [0, 2] {
         let got = commit(
             store,
-            &[batch(
+            &[frame(
                 3,
                 DEVICE,
                 E1,
                 from_next,
-                row(Class::P0, 1, 1, 6, BatchStatus::Stored),
+                row(Class::P0, 1, 1, 6, FrameStatus::Stored),
             )],
         );
         assert_eq!(got, [Outcome::Stale], "from {from_next}, mark 1");
@@ -362,26 +382,26 @@ fn a_devices_requests_stand_or_fall_together<S: TestStore>(store: &mut S) {
     let got = commit(
         store,
         &[
-            batch(
+            frame(
                 3,
                 DEVICE,
                 E1,
                 0,
-                row(Class::P0, 0, 1, 5, BatchStatus::Stored),
+                row(Class::P0, 0, 1, 5, FrameStatus::Stored),
             ),
-            batch(
+            frame(
                 4,
                 DEVICE,
                 E1,
                 5,
-                row(Class::P0, 5, 1, 6, BatchStatus::Stored),
+                row(Class::P0, 5, 1, 6, FrameStatus::Stored),
             ),
-            batch(
+            frame(
                 5,
                 OTHER,
                 E1,
                 0,
-                row(Class::P0, 0, 1, 7, BatchStatus::Stored),
+                row(Class::P0, 0, 1, 7, FrameStatus::Stored),
             ),
         ],
     );
@@ -418,12 +438,12 @@ fn a_retired_epoch_keeps_its_marks_until_the_next<S: TestStore>(store: &mut S) {
         store,
         &[
             new_epoch(1, DEVICE, None, E1, 0),
-            batch(
+            frame(
                 2,
                 DEVICE,
                 E1,
                 0,
-                row(Class::P0, 0, 3, 5, BatchStatus::Stored),
+                row(Class::P0, 0, 3, 5, FrameStatus::Stored),
             ),
         ],
     );
@@ -446,17 +466,17 @@ fn a_retired_epoch_keeps_its_marks_until_the_next<S: TestStore>(store: &mut S) {
         None,
         "a retired epoch is no longer current"
     );
-    let late = batch(
+    let late = frame(
         6,
         DEVICE,
         E1,
         3,
-        row(Class::P0, 3, 1, 6, BatchStatus::Stored),
+        row(Class::P0, 3, 1, 6, FrameStatus::Stored),
     );
     assert_eq!(
         commit(store, &[late]),
         [Outcome::Stale],
-        "a retired epoch takes no batch"
+        "a retired epoch takes no frame"
     );
     let retire_other = CommitRequest {
         id: 7,
@@ -492,48 +512,68 @@ fn a_retired_epoch_keeps_its_marks_until_the_next<S: TestStore>(store: &mut S) {
     assert_eq!(rec.epochs_issued_ms.len(), 2);
 }
 
-fn quarantined_bytes_count_only_when_kept<S: TestStore>(store: &mut S) {
+fn quarantined_bytes_count_what_is_kept_until_it_is_released<S: TestStore>(store: &mut S) {
     registered(store);
-    let kept = row(Class::P1, 0, 1, 5, BatchStatus::Quarantined);
-    let mut dropped = row(Class::P1, 1, 1, 6, BatchStatus::Quarantined);
-    dropped.block = None;
     commit(
         store,
         &[
             new_epoch(1, DEVICE, None, E1, 0),
-            batch(2, DEVICE, E1, 0, kept),
-            batch(3, DEVICE, E1, 1, dropped),
+            frame(2, DEVICE, E1, 0, row(Class::P1, 0, 1, 5, QUARANTINED)),
+            frame(
+                3,
+                DEVICE,
+                E1,
+                1,
+                row(Class::P1, 1, 1, 6, FrameStatus::Stored),
+            ),
+            frame(4, DEVICE, E1, 2, row(Class::P1, 2, 1, 7, QUARANTINED)),
+            frame(5, DEVICE, E1, 0, row(Class::P2, 0, 1, 8, QUARANTINED)),
         ],
     );
-    assert_eq!(store.quarantined(&DEVICE, Class::P1), 1);
-    assert_eq!(load(store, &DEVICE).quarantined_bytes, [0, 40, 0]);
-    assert!(store.stored(&DEVICE, Class::P1).is_empty());
-    assert_eq!(store.batch_rows(&DEVICE, Class::P1), 2);
+    assert_eq!(store.quarantined(&DEVICE, Class::P1), 2);
+    assert_eq!(load(store, &DEVICE).quarantined_bytes, [0, 80, 40]);
+    assert_eq!(store.stored(&DEVICE, Class::P1).len(), 1);
+    let kept = store.frames(&DEVICE, Class::P1);
+    assert_eq!(kept.len(), 3);
+    assert_eq!(kept[0], row(Class::P1, 0, 1, 5, QUARANTINED), "as it came");
+
+    store.release_quarantined(&DEVICE, Class::P1);
+    assert_eq!(store.quarantined(&DEVICE, Class::P1), 0);
+    assert_eq!(
+        load(store, &DEVICE).quarantined_bytes,
+        [0, 0, 40],
+        "only the class released"
+    );
+    assert_eq!(
+        store.frames(&DEVICE, Class::P1),
+        [row(Class::P1, 1, 1, 6, FrameStatus::Stored)],
+        "what is stored stays"
+    );
     assert_eq!(
         store.committed_next(&DEVICE, Class::P1),
-        2,
-        "the mark moves either way"
+        3,
+        "a release moves no mark"
     );
 }
 
 fn the_same_block_under_two_epochs_is_two_rows_and_one_block<S: TestStore>(store: &mut S) {
     registered(store);
-    let r = row(Class::P2, 0, 1, 5, BatchStatus::Stored);
+    let r = row(Class::P2, 0, 1, 5, FrameStatus::Stored);
     commit(
         store,
         &[
             new_epoch(1, DEVICE, None, E1, 0),
-            batch(2, DEVICE, E1, 0, r.clone()),
+            frame(2, DEVICE, E1, 0, r.clone()),
         ],
     );
     commit(
         store,
         &[
             new_epoch(3, DEVICE, Some(E1), E2, 0),
-            batch(4, DEVICE, E2, 0, r),
+            frame(4, DEVICE, E2, 0, r),
         ],
     );
-    assert_eq!(store.batch_rows(&DEVICE, Class::P2), 2);
+    assert_eq!(store.frames(&DEVICE, Class::P2).len(), 2);
     let stored = store.stored(&DEVICE, Class::P2);
     assert_eq!(stored.len(), 1);
     assert_eq!(stored[0].epoch, E1, "first commit wins");
@@ -545,12 +585,12 @@ fn the_backup_mark_follows_the_current_epoch<S: TestStore>(store: &mut S) {
         store,
         &[
             new_epoch(1, DEVICE, None, E1, 0),
-            batch(
+            frame(
                 2,
                 DEVICE,
                 E1,
                 0,
-                row(Class::P0, 0, 2, 5, BatchStatus::Stored),
+                row(Class::P0, 0, 2, 5, FrameStatus::Stored),
             ),
         ],
     );
@@ -581,30 +621,30 @@ fn a_restore_returns_to_the_snapshot_and_keeps_the_registry<S: TestStore>(store:
         store,
         &[
             new_epoch(1, DEVICE, None, E1, 0),
-            batch(
+            frame(
                 2,
                 DEVICE,
                 E1,
                 0,
-                row(Class::P0, 0, 1, 5, BatchStatus::Stored),
+                row(Class::P0, 0, 1, 5, FrameStatus::Stored),
             ),
         ],
     );
     store.snapshot();
     commit(
         store,
-        &[batch(
+        &[frame(
             3,
             DEVICE,
             E1,
             1,
-            row(Class::P0, 1, 1, 6, BatchStatus::Stored),
+            row(Class::P0, 1, 1, 6, FrameStatus::Stored),
         )],
     );
     store
         .register(
             THIRD,
-            test_identity::registration(&THIRD, KEY, DeviceState::Active),
+            test_identity::registration(&THIRD, key(), DeviceState::Active),
         )
         .expect("register");
     store
@@ -732,12 +772,12 @@ fn an_epoch_id_is_never_issued_twice<S: TestStore>(store: &mut S) {
         store,
         &[
             new_epoch(1, DEVICE, None, E1, 0),
-            batch(
+            frame(
                 2,
                 DEVICE,
                 E1,
                 0,
-                row(Class::P0, 0, 2, 5, BatchStatus::Stored),
+                row(Class::P0, 0, 2, 5, FrameStatus::Stored),
             ),
         ],
     );
@@ -762,29 +802,29 @@ fn an_epoch_id_is_never_issued_twice<S: TestStore>(store: &mut S) {
     assert_eq!(load(store, &DEVICE).epoch, Some(E2));
 }
 
-/// What a decoder reads: every batch that committed, numbered in commit order, and none
+/// What a decoder reads: every frame that committed, numbered in commit order, and none
 /// that did not; a restore takes it back to the snapshot.
 fn the_archive_lists_what_committed<S: TestStore>(store: &mut S) {
     registered(store);
     commit(store, &[new_epoch(1, DEVICE, None, E1, 0)]);
     store.snapshot();
-    let first = row(Class::P0, 0, 2, 1, BatchStatus::Stored);
-    let second = row(Class::P0, 2, 1, 2, BatchStatus::Quarantined);
+    let first = row(Class::P0, 0, 2, 1, FrameStatus::Stored);
+    let second = row(Class::P0, 2, 1, 2, QUARANTINED);
     commit(
         store,
         &[
-            batch(2, DEVICE, E1, 0, first.clone()),
-            batch(3, DEVICE, E1, 2, second.clone()),
+            frame(2, DEVICE, E1, 0, first.clone()),
+            frame(3, DEVICE, E1, 2, second.clone()),
         ],
     );
     let off_the_mark = commit(
         store,
-        &[batch(
+        &[frame(
             4,
             DEVICE,
             E1,
             7,
-            row(Class::P1, 7, 1, 3, BatchStatus::Stored),
+            row(Class::P1, 7, 1, 3, FrameStatus::Stored),
         )],
     );
     assert_eq!(off_the_mark, vec![Outcome::Stale]);
@@ -794,11 +834,11 @@ fn the_archive_lists_what_committed<S: TestStore>(store: &mut S) {
             .map(|a| (a.device, a.epoch, a.row.clone()))
             .collect::<Vec<_>>(),
         vec![(DEVICE, E1, first), (DEVICE, E1, second)],
-        "every committed batch, in commit order, and nothing stale"
+        "every committed frame, in commit order, and nothing stale"
     );
-    assert!(all[0].batch_no < all[1].batch_no);
+    assert!(all[0].frame_no < all[1].frame_no);
     assert_eq!(
-        store.archive_since(all[0].batch_no).len(),
+        store.archive_since(all[0].frame_no).len(),
         1,
         "only what came after"
     );
@@ -809,23 +849,23 @@ fn the_archive_lists_what_committed<S: TestStore>(store: &mut S) {
     );
     let after = commit(
         store,
-        &[batch(
+        &[frame(
             5,
             DEVICE,
             E1,
             0,
-            row(Class::P0, 0, 2, 4, BatchStatus::Stored),
+            row(Class::P0, 0, 2, 4, FrameStatus::Stored),
         )],
     );
     assert!(
         matches!(after[0], Outcome::Committed { .. }),
-        "a batch after the restore commits"
+        "a frame after the restore commits"
     );
     let again = store.archive_since(0);
     assert_eq!(again.len(), 1);
     assert!(
-        again[0].batch_no > all[1].batch_no,
-        "batch numbers keep growing across a restore"
+        again[0].frame_no > all[1].frame_no,
+        "frame numbers keep growing across a restore"
     );
 }
 
@@ -857,7 +897,7 @@ fn registered_on_two_boards<S: TestStore>(store: &mut S) {
     registered(store);
     let reg = Registration {
         hardware_id: OTHER_HARDWARE.into(),
-        ..test_identity::registration(&OTHER, KEY, DeviceState::Active)
+        ..test_identity::registration(&OTHER, key(), DeviceState::Active)
     };
     store.register(OTHER, reg).expect("register");
 }

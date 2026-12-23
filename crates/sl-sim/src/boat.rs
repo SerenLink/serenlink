@@ -1,16 +1,18 @@
 use std::sync::OnceLock;
 
 use sl_core::device::{Device, DeviceConfig, OpenDeviceError};
+use sl_core::framer::Limits;
 use sl_core::log::DurableLog;
 use sl_core::mem_sink::MemSink;
 use sl_core::mem_storage::MemStorage;
-use sl_core::recorder::{RecorderConfig, Sealed};
+use sl_core::recorder::{RecorderConfig, Restart, Sealed};
 use sl_core::session::{Phase, SessionError};
 use sl_core::trust::{OfferError, OpenError};
 use sl_proto::artifact::{ArtifactKind, Outcome, Reason};
 use sl_proto::compress::Compression;
 use sl_proto::ids::Class;
-use sl_proto::record::{Define, Kind};
+use sl_proto::record::Kind;
+use sl_proto::v2::block::Define;
 use sl_proto::value::{Value, ValueType};
 use sl_proto::wire::{Body, Envelope};
 use sl_server_core::test_identity::{self, HARDWARE_ID};
@@ -23,7 +25,7 @@ pub struct Boat {
     pub mono_ms: u64,
     pub boot_id: u32,
     /// Hash of every block that became durable, per class, in the order it was sealed.
-    pub truth: [Vec<[u8; 16]>; 3],
+    pub truth: [Vec<[u8; 32]>; 3],
     /// How many Server time anchors it took from Welcomes.
     pub server_anchors: u64,
     seed: [u8; 32],
@@ -60,13 +62,15 @@ fn config(
         hostname: hostname.into(),
         hardware_id: HARDWARE_ID.into(),
         boot_id,
+        restart: Restart::PowerCut,
         running,
         recorder: RecorderConfig {
-            compression: Compression::Zstd,
             table_version: 1,
             ..RecorderConfig::default()
         },
-        max_batches_per_poll: 32,
+        limits: Limits::default(),
+        compression: Compression::Zstd,
+        max_frames_per_poll: 32,
         control_lane: true,
     }
 }
@@ -80,6 +84,8 @@ fn defs() -> [Define; 4] {
         value_type,
         unit: unit.into(),
         kind,
+        scale: None,
+        heartbeat_ms: 60_000,
     };
     [
         def(
@@ -126,11 +132,12 @@ impl Boat {
         baseline: &[u8],
     ) -> Result<Self, OpenError> {
         let cfg = config(device_id, seed, hostname, 1, RUNNING);
-        let (device, _) =
-            match Device::open(cfg, MemStorage::new(capacity), MemSink::new(), baseline) {
+        // Nothing was ever recorded on fresh storage, so there is nothing to declare.
+        let (device, ..) =
+            match Device::open(cfg, MemStorage::new(capacity), MemSink::new(), baseline, 0) {
                 Ok(opened) => opened,
                 Err(OpenDeviceError::Trust(e)) => return Err(e),
-                Err(OpenDeviceError::Storage(e)) => panic!("fresh storage opens: {e:?}"),
+                Err(e) => panic!("fresh storage opens: {e:?}"),
             };
         Ok(Self {
             device_id,
@@ -269,18 +276,26 @@ impl Boat {
                 lon_e7: -1_000_000 - (s as i32) * 3,
             };
             let dev = self.device.as_mut().expect("device is present");
-            dev.sample(Class::P0, &self.defs[0], t, position);
+            dev.sample(Class::P0, &self.defs[0], true, t, position);
             dev.sample(
                 Class::P1,
                 &self.defs[1],
+                false,
                 t,
                 Value::F64(4.0 + (s % 17) as f64 * 0.1),
             );
-            dev.sample(Class::P1, &self.defs[2], t, Value::F32((s % 360) as f32));
+            dev.sample(
+                Class::P1,
+                &self.defs[2],
+                false,
+                t,
+                Value::F32((s % 360) as f32),
+            );
             if s % 10 == 0 {
                 dev.sample(
                     Class::P2,
                     &self.defs[3],
+                    false,
                     t,
                     Value::Blob(s.to_le_bytes().to_vec()),
                 );
@@ -332,13 +347,10 @@ impl Boat {
             self.boot_id,
             running,
         );
-        let (device, recovery) = Device::open(cfg, storage, sink, &self.baseline)
+        // What could not be declared now, the next ticks declare.
+        let (device, _, sealed) = Device::open(cfg, storage, sink, &self.baseline, self.mono_ms)
             .expect("storage reopens and the baseline verifies");
         self.device = Some(device);
-        // If this fails the losses stay undeclared in the log, and the next tick declares them.
-        let mut sealed = Vec::new();
-        let now = self.mono_ms;
-        let _ = self.dev_mut().report_recovery(&recovery, now, &mut sealed);
         self.note(sealed);
     }
 
@@ -383,22 +395,29 @@ impl Boat {
         }
     }
 
-    /// Batches first, then the control lane's reports and its one Fetch, while the session is
-    /// active.
-    pub fn poll(&mut self) -> Vec<Envelope> {
-        self.dev_mut().poll()
+    /// Whatever is sealed goes in the next polls, without waiting for company.
+    pub fn send_now(&mut self) {
+        self.dev_mut().send_now();
     }
 
-    /// A second device made from an image of this one's storage, with the same key. What it
-    /// records from here on differs from the original.
+    /// The frames that are due first, then the control lane's reports and its one Fetch, while
+    /// the session is active.
+    pub fn poll(&mut self) -> Vec<Envelope> {
+        let now = self.mono_ms;
+        self.dev_mut().poll(now)
+    }
+
+    /// A second device made from an image of this one's storage, with the same key. It is a
+    /// later boot, which its first block declares, and what it records differs from the original.
     pub fn clone_device(&self) -> Boat {
         let boot_id = self.boot_id + 100;
         let running = ArtifactKind::ALL.map(|kind| self.dev().running(kind));
         let cfg = config(self.device_id, self.seed, &self.hostname, boot_id, running);
         let image = self.log().storage().clone();
-        let (device, _) =
-            Device::open(cfg, image, self.sink().clone(), &self.baseline).expect("image opens");
-        Boat {
+        let sink = self.sink().clone();
+        let (device, _, sealed) =
+            Device::open(cfg, image, sink, &self.baseline, self.mono_ms).expect("image opens");
+        let mut twin = Boat {
             device_id: self.device_id,
             mono_ms: self.mono_ms,
             boot_id,
@@ -410,6 +429,8 @@ impl Boat {
             baseline: self.baseline.clone(),
             defs: defs(),
             step: self.step + 1_000_000,
-        }
+        };
+        twin.note(sealed);
+        twin
     }
 }
