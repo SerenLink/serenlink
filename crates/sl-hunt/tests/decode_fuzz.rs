@@ -217,6 +217,7 @@ fn session() -> Session<KeySigner> {
         SessionConfig {
             device_id: ID,
             hostname: "h".into(),
+            hardware_id: test_identity::HARDWARE_ID.into(),
             firmware_version: 1,
             config_version: 1,
             table_version: 1,
@@ -278,8 +279,11 @@ fn active_server() -> (RefServer, SessionId) {
     let mut server = RefServer::new("h", [64 << 10; 3]);
     server.register(
         ID,
-        KeySigner::from_seed(SEED).public_key(),
-        DeviceState::Active,
+        test_identity::registration(
+            &ID,
+            KeySigner::from_seed(SEED).public_key(),
+            DeviceState::Active,
+        ),
     );
     let sid = server.connect(sl_sim::TEST_BINDING);
     let hello = Hello {
@@ -405,7 +409,7 @@ proptest! {
             active_server()
         } else {
             let mut server = RefServer::new("h", [64 << 10; 3]);
-            server.register(ID, KeySigner::from_seed(SEED).public_key(), DeviceState::Active);
+            server.register(ID, test_identity::registration(&ID, KeySigner::from_seed(SEED).public_key(), DeviceState::Active));
             let sid = server.connect(sl_sim::TEST_BINDING);
             (server, sid)
         };

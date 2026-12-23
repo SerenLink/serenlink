@@ -3,13 +3,13 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 
-use prost::Message;
 use sl_core::session::Phase;
-use sl_proto::artifact::{ArtifactKind, Manifest, Outcome, Reason, verify_manifest};
-use sl_proto::trust::TrustStore;
+use sl_proto::artifact::{ArtifactKind, Outcome, Reason};
+use sl_proto::v2::manifest::Manifest;
+use sl_proto::v2::trust::TrustStore;
 use sl_sim::refserver::Alert;
 
-use crate::device::SealRec;
+use crate::device::{SealRec, verify_manifest};
 
 pub type DevKey = [u8; 16];
 pub type Hash = [u8; 16];
@@ -65,12 +65,12 @@ pub enum Event {
     Welcome { device_id: DevKey, epoch: Vec<u8> },
     /// The server closed device `device`'s session in answer to a batch.
     ClosedOnBatch { device: usize },
-    /// The server published an artifact: `device_id` is empty for a release kind. A trust
-    /// store's `store` is its `TrustStore` encoded, the body its signature covers.
+    /// The server published an artifact, under the manifest `signed`. A trust store's
+    /// `store` is its payload, which its signatures cover.
     Published {
         kind: ArtifactKind,
         version: u32,
-        device_id: Vec<u8>,
+        signed: Vec<u8>,
         sha256: [u8; 32],
         store: Option<Vec<u8>>,
     },
@@ -82,10 +82,10 @@ pub enum Event {
 /// What may explain an `Alert::Artifact` (control profile).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Expected {
-    /// A refusal of this kind and version for this reason: a forged manifest offered, or a
-    /// genuine one the device could not verify (signed by a key its store lacks, with no
-    /// newer store in the same offer that may carry it).
-    Refused(ArtifactKind, u32, Reason),
+    /// A refusal of this kind and version for this reason, a `Refusal`'s code: a forged
+    /// manifest offered, or a genuine one the device could not verify (signed by a key its
+    /// store lacks, with no newer store in the same offer that may carry it).
+    Refused(ArtifactKind, u32, u32),
     /// A forged chunk of this kind and version was sent: a failed hash.
     Hash(ArtifactKind, u32),
     /// A deferred apply of this kind and version failed when the gates opened.
@@ -96,17 +96,12 @@ pub enum Expected {
 
 impl Expected {
     /// What would explain an alert of this outcome and reason; `None` if nothing may.
-    pub fn of(
-        kind: ArtifactKind,
-        version: u32,
-        outcome: Outcome,
-        reason: Reason,
-    ) -> Option<Expected> {
-        match (outcome, reason) {
-            (Outcome::Refused, reason) => Some(Expected::Refused(kind, version, reason)),
-            (Outcome::Failed, Reason::Hash) => Some(Expected::Hash(kind, version)),
-            (Outcome::Failed, Reason::Apply) => Some(Expected::Apply(kind, version)),
-            (Outcome::Failed, Reason::Storage) => Some(Expected::Storage),
+    pub fn of(kind: ArtifactKind, version: u32, outcome: Outcome, reason: u32) -> Option<Expected> {
+        match (outcome, Reason::from_u32(reason)) {
+            (Outcome::Refused, _) => Some(Expected::Refused(kind, version, reason)),
+            (Outcome::Failed, Some(Reason::Hash)) => Some(Expected::Hash(kind, version)),
+            (Outcome::Failed, Some(Reason::Apply)) => Some(Expected::Apply(kind, version)),
+            (Outcome::Failed, Some(Reason::Storage)) => Some(Expected::Storage),
             _ => None,
         }
     }
@@ -148,8 +143,8 @@ pub enum Invariant {
     /// device's credit.
     CreditClose,
     /// C1: a device applied something (or its trust anchor holds a store) that is not validly
-    /// signed under the trust store it held, is not newer than what it ran before, is another
-    /// device's configuration, or whose body is not the one published.
+    /// signed under the trust store it held for its hardware, is not newer than what it ran
+    /// before, or whose manifest or body is not the one published.
     BadApply,
     /// C2: after the heal, a connected device does not run, of some kind, the version its
     /// server's last Offer holds, and has not deferred it.
@@ -215,9 +210,9 @@ pub struct Oracle {
     vanished: Vec<Vanished>,
     /// Every batch must be taken: a session closed in answer to one is `CreditClose`.
     pub batches_taken: bool,
-    /// Every artifact published, by kind, version and (configuration) device: its sha256.
-    published: BTreeMap<(ArtifactKind, u32, Vec<u8>), [u8; 32]>,
-    /// The encoded bodies of every trust store published, and of the baseline.
+    /// Every artifact published, by kind and version: its signed manifest and its sha256.
+    published: BTreeMap<(ArtifactKind, u32), (Vec<u8>, [u8; 32])>,
+    /// The payloads of every trust store published, and of the baseline.
     trust_stores: HashSet<Vec<u8>>,
     baseline_known: bool,
     /// Check each `Alert::Artifact` against `expected`, and leave those alerts out of the
@@ -283,12 +278,12 @@ impl Oracle {
                 Event::Published {
                     kind,
                     version,
-                    device_id,
+                    signed,
                     sha256,
                     store,
                 } => {
                     self.published
-                        .insert((*kind, *version, device_id.clone()), *sha256);
+                        .insert((*kind, *version), (signed.clone(), *sha256));
                     if let Some(store) = store {
                         self.trust_stores.insert(store.clone());
                     }
@@ -456,12 +451,12 @@ impl Oracle {
 
     /// C1 on each device: its trust store is the baseline or one published, and never older
     /// than the last; each apply since the last snapshot verifies under the store held before
-    /// or after it, for this device, is newer than the last of its kind, and has the body
+    /// or after it, for this hardware, is newer than the last of its kind, and has the body
     /// published under its manifest.
     fn check_applied(&mut self, snap: &Snapshot) -> Result<(), String> {
         if !self.baseline_known {
             self.trust_stores
-                .insert(sl_server_core::test_identity::trust().encode_to_vec());
+                .insert(sl_server_core::test_identity::trust().to_payload());
             self.baseline_known = true;
         }
         if self.control.len() < snap.devices.len() {
@@ -469,7 +464,7 @@ impl Oracle {
         }
         for (i, d) in snap.devices.iter().enumerate() {
             let (checked, before) = &mut self.control[i];
-            if !self.trust_stores.contains(&d.trust.encode_to_vec()) {
+            if !self.trust_stores.contains(&d.trust.to_payload()) {
                 return Err(format!(
                     "device {i} holds trust store version {} that was never published",
                     d.trust.version
@@ -486,20 +481,24 @@ impl Oracle {
             for at in *checked..d.applied.len() {
                 let (m, sha) = &d.applied[at];
                 let what = format!(
-                    "device {i}'s apply {at} (kind {} version {})",
+                    "device {i}'s apply {at} ({:?} version {})",
                     m.kind, m.version
                 );
-                let verifies = |store: &TrustStore| verify_manifest(m, store, &d.device_id);
-                let kind = match before.as_ref().map(verifies) {
-                    Some(Ok(kind)) => kind,
+                let Some((signed, published)) = self.published.get(&(m.kind, m.version)) else {
+                    return Err(format!("{what} was never published"));
+                };
+                let verifies = |store: &TrustStore| verify_manifest(signed, store);
+                let opened = match before.as_ref().map(verifies) {
+                    Some(Ok(opened)) => opened,
                     _ => {
                         verifies(&d.trust).map_err(|e| format!("{what} does not verify: {e:?}"))?
                     }
                 };
-                if let Some((prev, _)) = d.applied[..at]
-                    .iter()
-                    .rev()
-                    .find(|(p, _)| p.kind() == Some(kind))
+                if opened != *m {
+                    return Err(format!("{what} is not what the manifest published says"));
+                }
+                if let Some((prev, _)) =
+                    d.applied[..at].iter().rev().find(|(p, _)| p.kind == m.kind)
                     && prev.version >= m.version
                 {
                     return Err(format!(
@@ -507,13 +506,8 @@ impl Oracle {
                         prev.version
                     ));
                 }
-                let key = (kind, m.version, m.device_id.clone());
-                match self.published.get(&key) {
-                    Some(published) if published == sha => {}
-                    Some(_) => {
-                        return Err(format!("{what} has a body other than the one published"));
-                    }
-                    None => return Err(format!("{what} was never published")),
+                if published != sha {
+                    return Err(format!("{what} has a body other than the one published"));
                 }
             }
             *checked = d.applied.len();
@@ -625,7 +619,7 @@ impl Oracle {
                     return Err(heal(
                         Invariant::UnexpectedAlert,
                         format!(
-                            "device {:02x?} reported {kind:?} version {version} {outcome:?} ({reason:?}), \
+                            "device {:02x?} reported {kind:?} version {version} {outcome:?} (reason {reason}), \
                              which no forged op, unverifiable offer, power cut or failed deferred \
                              apply explains",
                             &device[..4]

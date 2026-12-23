@@ -6,8 +6,8 @@ use sl_core::mem_storage::MemStorage;
 use sl_core::session::{Phase, Session, SessionConfig, SessionError};
 use sl_proto::artifact::ArtifactKind;
 use sl_proto::auth::{KeySigner, Signer, auth_message, verify};
-use sl_proto::identity::ServerIdentity;
 use sl_proto::ids::Class;
+use sl_proto::v2::identity::ServerIdentity;
 use sl_proto::wire::{
     Ack, Batch, Body, Challenge, Chunk, Credit, DeviceState, Envelope, Frame, Mark, Offer, Resync,
     Rewind, UpdateRequired, Welcome,
@@ -21,6 +21,7 @@ fn cfg() -> SessionConfig {
     SessionConfig {
         device_id: DEVICE,
         hostname: HOST.into(),
+        hardware_id: keys::HARDWARE_ID.into(),
         firmware_version: 1,
         config_version: 2,
         table_version: 3,
@@ -737,10 +738,7 @@ fn a_welcome_that_contradicts_the_log_is_answered_with_a_resync() {
             .is_empty()
     );
     // The server's Offer follows the Welcome it answered with the Resync.
-    let offer = Envelope::of(Body::Offer(Offer {
-        manifests: vec![],
-        ..Default::default()
-    }));
+    let offer = Envelope::of(Body::Offer(Offer::default()));
     assert_eq!(s.on_message(offer, &mut log), Ok(vec![]));
 
     let fresh_epoch = welcome(&log, [0xe9; 16], ACTIVE, [0; 3], [0; 3]);
@@ -1046,6 +1044,18 @@ fn a_certificate_for_another_host_is_refused() {
 }
 
 #[test]
+fn a_certificate_for_other_hardware_is_refused() {
+    let id = |hardware| keys::identity_for(1, HOST, &[hardware], &keys::RELEASE);
+    refused(challenge_from(&id("sl-other"), [0xB1; 32], HOST));
+
+    let mut s = session();
+    let mut log = log_with(0, 0);
+    s.on_connected(&log, [0xB1; 32], 0).unwrap();
+    let c = challenge_from(&id(keys::HARDWARE_ID), [0xB1; 32], HOST);
+    assert!(s.on_message(c, &mut log).is_ok());
+}
+
+#[test]
 fn a_challenge_without_a_proof_is_refused() {
     refused(Envelope::of(Body::Challenge(Challenge {
         nonce: vec![7; 32],
@@ -1068,6 +1078,19 @@ fn the_hello_names_the_trust_store_version() {
         panic!("expected Hello");
     };
     assert_eq!(h.trust_version, 7);
+}
+
+#[test]
+fn a_trust_version_past_32_bits_is_stated_as_the_largest() {
+    let mut s = session();
+    let mut newer = keys::store(1, &[]);
+    newer.version = u64::from(u32::MAX) + 1;
+    s.set_trust(newer);
+    let hello = s.on_connected(&log_with(0, 0), [0xB1; 32], 0).unwrap();
+    let Some(Body::Hello(h)) = hello.body else {
+        panic!("expected Hello");
+    };
+    assert_eq!(h.trust_version, u32::MAX);
 }
 
 #[test]
@@ -1218,12 +1241,7 @@ fn the_hello_names_what_runs() {
 fn the_session_lets_control_messages_pass() {
     let mut s = session();
     let mut log = log_with(0, 0);
-    let offer = || {
-        Envelope::of(Body::Offer(Offer {
-            manifests: vec![],
-            ..Default::default()
-        }))
-    };
+    let offer = || Envelope::of(Body::Offer(Offer::default()));
     let chunk = || {
         Envelope::of(Body::Chunk(Chunk {
             kind: 1,

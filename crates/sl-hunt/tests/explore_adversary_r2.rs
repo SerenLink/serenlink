@@ -435,8 +435,8 @@ fn adv_003_adv_004_variant_one_bit_flipped_anywhere_in_a_batch_loses_nothing() {
 
 /// One session of a device against the reference server, with one bit of one message from
 /// the server flipped on its way: `target` is (which message from the server, counted from
-/// the first, and which bit of it). Returns the length of every message the server sent, in
-/// order, and whether anything the device sealed is missing from the server at the end.
+/// the first, and which bit of it). Returns the length of every message the server sent
+/// before the heal, in order, and whether anything the device sealed is missing from the server at the end.
 ///
 /// The session covers every kind of message a server sends: a Challenge and a Welcome for a
 /// fresh epoch, Credits, an Ack for each batch, the Acks of a backup, an Ack whose backup mark
@@ -534,6 +534,8 @@ fn server_message_flip(target: Option<(usize, usize)>) -> (Vec<usize>, Option<St
     run.drv.devices[0].observe();
     run.drv.apply(&Restore);
     run.target = None;
+    // No flip reaches a message of the heal, so those are not returned.
+    let lens = std::mem::take(&mut run.lens);
     for _ in 0..4 {
         run.drv.apply(&Flush { dev: 0 });
         run.drv.apply(&Connect { dev: 0 });
@@ -556,15 +558,25 @@ fn server_message_flip(target: Option<(usize, usize)>) -> (Vec<usize>, Option<St
             break;
         }
     }
-    (run.lens, missing)
+    (lens, missing)
+}
+
+/// The bits to flip in a message of `len` bytes: all of them, except within the release keys'
+/// SLH-DSA signature on a Challenge's certificate. That is almost 8 KiB, and any damage to it
+/// has one effect, a refused certificate, which sl-proto's tests check byte by byte: one bit in
+/// every 32 bytes of it is enough here, where each flip runs a whole session.
+fn flips(len: usize) -> impl Iterator<Item = usize> {
+    // The signature lies between the certificate's other fields and the server's own signature.
+    let sparse = 512..len.saturating_sub(128);
+    (0..8 * len).filter(move |bit| !sparse.contains(&(bit / 8)) || bit % 257 == 0)
 }
 
 /// ADV-005 and the rest of its kind: one bit flipped in any message from the server. An Ack whose
 /// backup mark was raised by a flip, still inside the bounds a device holds an Ack to, trimmed a
 /// frame no backup held, and a restore then lost it on both sides. Welcome, Ack and Rewind now
 /// carry a check over their fields, and the device acts on none that fails it. This flips every bit
-/// of every message the server sends in a session that has all of them, in turn, and nothing may be
-/// lost. `BitFlip` reaches only some bits of a message whose length is even, so the flip is made
+/// of every message the server sends in a session that has all of them, in turn (but see `flips`),
+/// and nothing may be lost. `BitFlip` reaches only some bits of a message whose length is even, so the flip is made
 /// here directly.
 #[test]
 fn adv_005_one_bit_flipped_anywhere_in_a_server_message_loses_nothing() {
@@ -572,7 +584,7 @@ fn adv_005_one_bit_flipped_anywhere_in_a_server_message_loses_nothing() {
     assert_eq!(missing, None, "the session loses nothing undamaged");
     assert!(lens.len() > 20, "{} messages from the server", lens.len());
     for (k, len) in lens.iter().enumerate() {
-        for bit in 0..8 * len {
+        for bit in flips(*len) {
             if let Some(m) = server_message_flip(Some((k, bit))).1 {
                 panic!(
                     "message {k} of {}, bit {bit} of {}: {m}",

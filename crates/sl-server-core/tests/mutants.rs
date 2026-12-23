@@ -9,11 +9,11 @@ use std::borrow::Cow;
 use std::collections::BTreeSet;
 
 use common::*;
-use sl_proto::artifact::{ArtifactKind, Manifest};
+use sl_proto::artifact::ArtifactKind;
 use sl_proto::auth::{Signer, auth_message};
 use sl_proto::block::{Block, MAX_BLOCK_BYTES, block_hash};
-use sl_proto::identity::verify_identity;
 use sl_proto::ids::Class;
+use sl_proto::v2::identity::{Challenged, verify_identity};
 use sl_proto::value::Value;
 use sl_proto::wire::{Auth, Body, DeviceState, Envelope};
 use sl_server_core::check::{Body as BlockBody, MAX_RECORDS, Verdict, check_batch, read_body};
@@ -23,8 +23,8 @@ use sl_server_core::limits::{DamageLedger, Limits};
 use sl_server_core::machine::{Config, Core, Output};
 use sl_server_core::mem_store::MemStore;
 use sl_server_core::store::{
-    Archived, ArtifactReport, ArtifactSet, BatchRow, BatchStatus, CommitKind, CommitRequest,
-    CommitResult, DeviceRecord, EpochReason, Outcome, Store, StoreError, TestStore,
+    Archived, ArtifactReport, BatchRow, BatchStatus, CommitKind, CommitRequest, CommitResult,
+    DeviceRecord, EpochReason, Fleet, Outcome, Registration, Store, StoreError, TestStore,
 };
 use sl_server_core::sync_gateway::{CommitFault, SyncGateway, Witness};
 use sl_server_core::test_identity;
@@ -35,6 +35,10 @@ use sl_server_core::types::{DeviceKey, Epoch, Lsn, Reply, StoredBlock};
 enum Fault {
     UnknownLoadsAsKnown,
     KeyLost,
+    HardwareLost,
+    CertificateLost,
+    /// One default per kind, whatever the hardware.
+    HardwareIgnored,
     NoCommitPosition,
     /// Not a fault: a commit position later than the commit's, which a store may report.
     LateCommitPosition,
@@ -130,18 +134,14 @@ impl Broken {
 }
 
 impl Store for Broken {
-    fn register(
-        &mut self,
-        device: DeviceKey,
-        public_key: [u8; 32],
-        state: DeviceState,
-    ) -> Result<(), StoreError> {
-        let key = if self.fault == Fault::KeyLost {
-            [0; 32]
-        } else {
-            public_key
-        };
-        self.inner.register(device, key, state)
+    fn register(&mut self, device: DeviceKey, mut reg: Registration) -> Result<(), StoreError> {
+        match self.fault {
+            Fault::KeyLost => reg.public_key = [0; 32],
+            Fault::HardwareLost => reg.hardware_id.clear(),
+            Fault::CertificateLost => reg.certificate.clear(),
+            _ => {}
+        }
+        self.inner.register(device, reg)
     }
 
     fn set_state(&mut self, device: &DeviceKey, state: DeviceState) -> Result<(), StoreError> {
@@ -254,7 +254,7 @@ impl Store for Broken {
     fn record_report(&mut self, report: &ArtifactReport) -> Result<(), StoreError> {
         self.inner.record_report(report)
     }
-    fn fleet(&mut self) -> Result<ArtifactSet, StoreError> {
+    fn fleet(&mut self) -> Result<Fleet, StoreError> {
         self.inner.fleet()
     }
 }
@@ -325,11 +325,22 @@ impl TestStore for Broken {
         }
     }
 
-    fn publish(&mut self, manifest: &Manifest, body: &[u8]) -> Result<(), StoreError> {
-        self.inner.publish(manifest, body)
+    fn publish(&mut self, signed: &[u8], body: &[u8]) -> Result<(), StoreError> {
+        self.inner.publish(signed, body)
     }
-    fn set_fleet(&mut self, kind: ArtifactKind, version: Option<u32>) -> Result<(), StoreError> {
-        self.inner.set_fleet(kind, version)
+    fn set_fleet(
+        &mut self,
+        kind: ArtifactKind,
+        hardware_id: &str,
+        version: Option<u32>,
+    ) -> Result<(), StoreError> {
+        if self.fault == Fault::HardwareIgnored {
+            let others = self.inner.fleet()?.into_keys();
+            for (_, other) in others.filter(|(k, id)| *k == kind && id != hardware_id) {
+                self.inner.set_fleet(kind, &other, None)?;
+            }
+        }
+        self.inner.set_fleet(kind, hardware_id, version)
     }
     fn set_device_artifact(
         &mut self,
@@ -358,6 +369,24 @@ fn the_contract_catches_an_unknown_device_that_loads() {
 #[should_panic]
 fn the_contract_catches_a_lost_public_key() {
     contract_on(Fault::KeyLost);
+}
+
+#[test]
+#[should_panic]
+fn the_contract_catches_a_lost_hardware_id() {
+    contract_on(Fault::HardwareLost);
+}
+
+#[test]
+#[should_panic]
+fn the_contract_catches_a_lost_certificate() {
+    contract_on(Fault::CertificateLost);
+}
+
+#[test]
+#[should_panic]
+fn the_contract_catches_a_default_that_ignores_the_hardware() {
+    contract_on(Fault::HardwareIgnored);
 }
 
 #[test]
@@ -476,7 +505,10 @@ fn the_contract_catches_an_epoch_issued_twice() {
 fn a_stored_block_that_starts_past_zero_is_decoded_and_kept() {
     let mut store = MemStore::new();
     store
-        .register(DEVICE, [7; 32], DeviceState::Active)
+        .register(
+            DEVICE,
+            test_identity::registration(&DEVICE, [7; 32], DeviceState::Active),
+        )
         .unwrap();
     let row = |first_seq: u64| {
         let mut block = Block::new(1, 1);
@@ -544,7 +576,10 @@ fn a_stored_block_that_starts_past_zero_is_decoded_and_kept() {
 fn quarantined_batches_are_counted_each() {
     let mut store = MemStore::new();
     store
-        .register(DEVICE, [7; 32], DeviceState::Active)
+        .register(
+            DEVICE,
+            test_identity::registration(&DEVICE, [7; 32], DeviceState::Active),
+        )
         .unwrap();
     assert_eq!(store.quarantined(&DEVICE, Class::P1), 0);
     let epoch = [1; 16];
@@ -762,8 +797,11 @@ fn gateway() -> SyncGateway<MemStore> {
         Box::new(CounterEntropy::default()),
         Witness::Never,
     );
-    g.register(DEVICE, signer().public_key(), DeviceState::Active)
-        .unwrap();
+    g.register(
+        DEVICE,
+        test_identity::registration(&DEVICE, signer().public_key(), DeviceState::Active),
+    )
+    .unwrap();
     g
 }
 
@@ -963,10 +1001,13 @@ fn the_test_challenge_is_the_one_the_core_sends_and_the_test_trust_store_accepts
         &test_identity::trust(),
         &sent.identity_cert,
         &sent.identity_sig,
-        &[0xB1; 32],
-        &nonce,
-        &DEVICE,
-        HOST,
+        &Challenged {
+            binding: &[0xB1; 32],
+            nonce: &nonce,
+            device_id: &DEVICE,
+            hostname: HOST,
+            hardware_id: test_identity::HARDWARE_ID,
+        },
     )
     .expect("the test trust store accepts the test identity");
 }

@@ -73,13 +73,15 @@ $H shrink --profile everything --seed 42 --differential --id DIFF-001
   `sl_core::control::Control`, with a `MemSink` and a trust anchor over their log's meta slots, and start at configuration
   version 0; every other profile's devices ignore both, as they always did, and say they run
   configuration 1, so their Hellos and every existing seed are unchanged. `Publish` signs the
-  next version of a kind (release kinds from 2, with the test release key; a configuration
-  from 1, for the op's device, with the test identity; a trust store keeps key 1, so every
-  later manifest still verifies) and publishes it; `Fleet`, `Pin` and `ConfigSet` point the
-  fleet default, a device's pin or its configuration at the newest published version (or
-  drop it). A byzantine server: `ForgeOffer` puts an Offer holding the last genuine offer
-  and one bad manifest (a forged signature, a version older than the device runs, another
-  device's configuration, or an oversize configuration or trust store) at the head of the
+  next version of a kind (configurations from 1, the rest from 2) with the test release key,
+  for the one hardware id every device has, and publishes it; a trust store keeps that key, so
+  every later manifest still verifies. The body follows from kind and version alone, so that a
+  signature made for one seed serves them all: signing takes over a second, and what was signed
+  is kept under `target/test-signatures`. `Fleet`, `Pin` and `ConfigSet` point the
+  fleet default, a device's pin or its configuration (a pin too) at the newest published version
+  (or drop it). A byzantine server: `ForgeOffer` puts an Offer holding the last genuine offer
+  and one bad manifest (signed by a key no store holds, a version older than the device runs, for
+  other hardware, or an oversize configuration or trust store) at the head of the
   down queue, and an active device takes it at once; `ForgeChunk` damages the first Chunk in
   the down queue where it stands (corrupt bytes, wrong offset, overrun), or else sends one
   answering the device's last Fetch. The byzantine server keeps each forged manifest's body
@@ -89,16 +91,16 @@ $H shrink --profile everything --seed 42 --differential --id DIFF-001
   device's next power cut; `Defer` makes it defer applies; `FinishDeferred` opens the
   device's gates on every deferred apply (it fails if the body is gone); a reboot forgets
   what was deferred, as a real device's RAM would, and the device's control lane starts again
-  from what its sink applied. `Rotate` publishes a trust store adding release key 2, then the
-  next tables or firmware signed by key 2, and makes both fleet defaults, the store first;
-  every trust store published after it keeps key 2. A device must take both in one session:
+  from what its sink applied. `Rotate` publishes a trust store adding a second release key, then the
+  next tables or firmware signed by it, and makes both fleet defaults, the store first;
+  every trust store published after it keeps that key. A device must take both in one session:
   refusing the artifact while the store that brings its key is in the same offer is an
-  alert nothing explains. A device may rightly refuse, as `signature`, a genuine manifest
+  alert nothing explains. A device may rightly refuse, as `ThresholdNotMet`, a genuine manifest
   signed by a key its store lacks when the offer holds no newer store that verifies and has
   not failed (one pinned below the rotation, say). The device shell keeps such manifests as
   it takes an Offer, a Chunk or a trust store's failure, forgets one once its store verifies
   it, and the driver expects a refusal the device sends while it is kept; `OfferStuck`
-  excuses what the device cannot verify. A genuine `not-newer` refusal is never expected:
+  excuses what the device cannot verify. A genuine `NotNewer` refusal is never expected:
   the server filters its Offers by the Hello's versions raised by what the device reported
   applied that session. The oracle checks
   `BadApply` after every op and `OfferStuck` in the heal: there, every device's gates open

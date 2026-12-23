@@ -12,10 +12,10 @@ use alloc::vec::Vec;
 use sl_proto::artifact::{ArtifactKind, Outcome, Reason};
 use sl_proto::auth::{KeySigner, Signer};
 use sl_proto::ids::Class;
-use sl_proto::record::{Define, TimeAnchor};
-use sl_proto::trust::{SignedTrustStore, TrustStore};
+use sl_proto::record::{AnchorSource, Define, TimeAnchor};
+use sl_proto::v2::trust::TrustStore;
 use sl_proto::value::Value;
-use sl_proto::wire::{Body, DeviceState, Envelope};
+use sl_proto::wire::{Body, DeviceState, Envelope, PROTOCOL_VERSION};
 
 use crate::control::{Control, Event};
 use crate::log::{DurableLog, Recovery};
@@ -32,6 +32,8 @@ pub struct DeviceConfig {
     pub seed: [u8; 32],
     /// The server name the device connects to and its Auth signs.
     pub hostname: String,
+    /// The hardware this is: what artifacts must be for, and the server's certificate cover.
+    pub hardware_id: String,
     /// This boot's id: a new one after every power cycle or process start.
     pub boot_id: u32,
     /// What the device runs of each kind, by `ArtifactKind::index`; Trust's entry is unused.
@@ -57,6 +59,8 @@ pub struct Device<S: Storage, K: ArtifactSink> {
     anchor: TrustAnchor,
     control: Control,
     sink: K,
+    /// The latest GNSS anchor: the only time an artifact's freshness is judged by.
+    gnss: Option<TimeAnchor>,
     server_anchors: u64,
     storage_fault: Option<StorageError>,
 }
@@ -69,13 +73,14 @@ impl<S: Storage, K: ArtifactSink> Device<S, K> {
         cfg: DeviceConfig,
         storage: S,
         sink: K,
-        baseline: &SignedTrustStore,
+        baseline: &[u8],
     ) -> Result<(Self, Recovery), OpenDeviceError> {
         let (log, recovery) = DurableLog::open(storage).map_err(OpenDeviceError::Storage)?;
         let anchor = TrustAnchor::open(log.storage(), baseline).map_err(OpenDeviceError::Trust)?;
         let session_cfg = SessionConfig {
             device_id: cfg.device_id,
             hostname: cfg.hostname.clone(),
+            hardware_id: cfg.hardware_id.clone(),
             firmware_version: cfg.running[ArtifactKind::Firmware.index()],
             config_version: cfg.running[ArtifactKind::Configuration.index()],
             table_version: cfg.running[ArtifactKind::Tables.index()],
@@ -87,7 +92,7 @@ impl<S: Storage, K: ArtifactSink> Device<S, K> {
             anchor.active().clone(),
         );
         let recorder = Recorder::new(cfg.recorder.clone(), cfg.boot_id);
-        let control = Control::new(cfg.device_id, cfg.running);
+        let control = Control::new(cfg.hardware_id.clone(), cfg.running);
         let device = Self {
             cfg,
             log,
@@ -96,6 +101,7 @@ impl<S: Storage, K: ArtifactSink> Device<S, K> {
             anchor,
             control,
             sink,
+            gnss: None,
             server_anchors: 0,
             storage_fault: None,
         };
@@ -117,7 +123,27 @@ impl<S: Storage, K: ArtifactSink> Device<S, K> {
     }
 
     pub fn anchor(&mut self, anchor: TimeAnchor) {
+        if anchor.source == AnchorSource::Gnss
+            && self.gnss.is_none_or(|held| anchor.mono_ms >= held.mono_ms)
+        {
+            self.gnss = Some(anchor);
+        }
         self.recorder.anchor(anchor);
+    }
+
+    /// UTC by the latest GNSS anchor; `None` before the first. Never by the server's clock, or
+    /// a server could pass off a stale artifact as fresh, or a fresh one as stale.
+    fn now_utc_ms(&self, now_ms: u64) -> Option<u64> {
+        self.gnss
+            .map(|a| a.utc_ms.saturating_add(now_ms.saturating_sub(a.mono_ms)))
+    }
+
+    /// Whether the trust store is past its `fresh_until`; `None` while no GNSS anchor tells the
+    /// time. A stale store goes on being used, or a boat laid up for a year would go dark: this
+    /// is for the shell to report.
+    pub fn trust_is_stale(&self, now_ms: u64) -> Option<bool> {
+        self.now_utc_ms(now_ms)
+            .map(|utc| !self.anchor.active().is_fresh(utc))
     }
 
     pub fn tick(&mut self, now_ms: u64, sealed: &mut Vec<Sealed>) -> Result<(), StorageError> {
@@ -162,7 +188,11 @@ impl<S: Storage, K: ArtifactSink> Device<S, K> {
         let lane = self.cfg.control_lane && self.session.phase() == Phase::Active;
         let msg = match msg.body {
             Some(Body::Offer(offer)) if lane => {
-                self.control.on_offer(offer, self.anchor.active());
+                let utc = self.now_utc_ms(now_ms);
+                // The session is active, so this is a version the server speaks. The Welcome's
+                // own list of them comes with protocol 2.
+                self.control
+                    .on_offer(offer, self.anchor.active(), &[PROTOCOL_VERSION], utc);
                 return Ok(Vec::new());
             }
             Some(Body::Chunk(chunk)) if lane => {
@@ -227,7 +257,7 @@ impl<S: Storage, K: ArtifactSink> Device<S, K> {
     }
 
     /// A newer trust store from outside the protocol (a shell's sideload, a test).
-    pub fn offer_trust(&mut self, next: &SignedTrustStore) -> Result<(), OfferError> {
+    pub fn offer_trust(&mut self, next: &[u8]) -> Result<(), OfferError> {
         self.anchor.offer(self.log.storage_mut(), next)?;
         self.session.set_trust(self.anchor.active().clone());
         Ok(())

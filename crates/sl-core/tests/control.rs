@@ -1,49 +1,33 @@
+mod common;
+
 use std::collections::BTreeMap;
 
+use common::keys::{
+    self, FRESH_UNTIL_MS, HARDWARE_ID, OTHER, RELEASE, manifest, read, sign_manifest, sign_store,
+    store_of, tampered,
+};
 use sl_core::control::{Control, Event, MAX_REFUSED};
 use sl_core::mem_sink::MemSink;
 use sl_core::mem_storage::MemStorage;
 use sl_core::sink::ArtifactSink;
 use sl_core::trust::TrustAnchor;
-use sl_proto::artifact::{ArtifactKind, MAX_CHUNK, Manifest, Outcome, Reason};
-use sl_proto::identity::{IdentityCert, ServerIdentity, SignedIdentityCert};
-use sl_proto::trust::{ReleaseKey, SignedTrustStore, TrustStore};
+use sl_proto::artifact::{ArtifactKind, MAX_CHUNK, Outcome, Reason};
+use sl_proto::v2::manifest::Manifest;
+use sl_proto::v2::refusal::Refusal;
+use sl_proto::v2::trust::TrustStore;
 use sl_proto::wire::{Body, Chunk, Envelope, Fetch, Offer, Report};
-
-const RELEASE: [u8; 32] = [0x52; 32];
-const OTHER: [u8; 32] = [0x53; 32];
-const ID: [u8; 32] = [0x22; 32];
-const DEVICE: [u8; 16] = [7; 16];
 
 use ArtifactKind::{Configuration, Firmware, Tables, Trust};
 
-fn public(seed: &[u8; 32]) -> Vec<u8> {
-    ed25519_dalek::SigningKey::from_bytes(seed)
-        .verifying_key()
-        .to_bytes()
-        .to_vec()
+/// The protocol versions the server of these tests speaks.
+const SPOKEN: [u32; 1] = [1];
+
+fn control(running: [u32; 4]) -> Control {
+    Control::new(HARDWARE_ID.into(), running)
 }
 
-fn store(version: u32) -> TrustStore {
-    TrustStore {
-        version,
-        release_keys: vec![ReleaseKey {
-            id: 1,
-            pubkey: public(&RELEASE),
-        }],
-        min_serial: 0,
-        revoked_serials: vec![],
-        tls_roots: vec![],
-    }
-}
-
-fn identity() -> ServerIdentity {
-    let cert = IdentityCert {
-        identity_pubkey: public(&ID),
-        serial: 5,
-        hostnames: vec!["ingest.test".into()],
-    };
-    ServerIdentity::new(ID, SignedIdentityCert::sign(&cert, 1, &RELEASE).to_bytes()).unwrap()
+fn said(signed: &[u8]) -> Manifest {
+    read(signed).unwrap()
 }
 
 /// A device running version 1 of everything, trusting store v1.
@@ -53,6 +37,8 @@ struct Rig {
     anchor: TrustAnchor,
     storage: MemStorage,
     bodies: BTreeMap<(u32, u32), Vec<u8>>,
+    /// The device's trusted time, as of the next offer.
+    now_utc_ms: Option<u64>,
 }
 
 fn body(size: usize, seed: u8) -> Vec<u8> {
@@ -64,39 +50,38 @@ fn body(size: usize, seed: u8) -> Vec<u8> {
 impl Rig {
     fn new() -> Self {
         let storage = MemStorage::new(1 << 16);
-        let anchor =
-            TrustAnchor::open(&storage, &SignedTrustStore::sign(&store(1), 1, &RELEASE)).unwrap();
+        let anchor = TrustAnchor::open(&storage, &keys::baseline()).unwrap();
         Self {
-            control: Control::new(DEVICE, [1, 1, 1, 0]),
+            control: control([1, 1, 1, 0]),
             sink: MemSink::new(),
             anchor,
             storage,
             bodies: BTreeMap::new(),
+            now_utc_ms: None,
         }
     }
 
-    /// A release manifest for `body`, whose bytes the server side of `pump` will serve.
-    fn release(&mut self, kind: ArtifactKind, version: u32, body: Vec<u8>) -> Manifest {
-        let m = Manifest::sign_release(kind, version, &body, 1, &RELEASE);
+    /// A signed manifest for `body`, whose bytes the server side of `pump` will serve.
+    fn release(&mut self, kind: ArtifactKind, version: u32, body: Vec<u8>) -> Vec<u8> {
+        self.release_by(&RELEASE, kind, version, body)
+    }
+
+    fn release_by(
+        &mut self,
+        signer: &[u8; 32],
+        kind: ArtifactKind,
+        version: u32,
+        body: Vec<u8>,
+    ) -> Vec<u8> {
+        let signed = sign_manifest(&manifest(kind, version, &body), &[*signer]);
         self.bodies.insert((kind as u32, version), body);
-        m
+        signed
     }
 
-    fn config(&mut self, version: u32, body: Vec<u8>) -> Manifest {
-        let m = Manifest::sign_config(&DEVICE, version, &body, &identity());
-        self.bodies.insert((Configuration as u32, version), body);
-        m
-    }
-
-    fn offer(&mut self, manifests: Vec<Manifest>) {
+    fn offer(&mut self, signed: Vec<Vec<u8>>) {
         let trust = self.anchor.active().clone();
-        self.control.on_offer(
-            Offer {
-                manifests,
-                ..Default::default()
-            },
-            &trust,
-        );
+        self.control
+            .on_offer(Offer { signed }, &trust, &SPOKEN, self.now_utc_ms);
     }
 
     fn poll(&mut self) -> Vec<Envelope> {
@@ -168,15 +153,20 @@ fn rep(kind: ArtifactKind, version: u32, outcome: Outcome, reason: Reason) -> Re
     }
 }
 
+fn refused(kind: ArtifactKind, version: u32, refusal: Refusal) -> Report {
+    Report {
+        kind: kind as u32,
+        version,
+        outcome: Outcome::Refused as u32,
+        reason: refusal.code().into(),
+    }
+}
+
 #[test]
 fn an_offer_of_what_runs_is_ignored() {
     let mut r = Rig::new();
     let t = r.release(Tables, 1, body(100, 0));
-    let s = r.release(
-        Trust,
-        1,
-        SignedTrustStore::sign(&store(1), 1, &RELEASE).to_bytes(),
-    );
+    let s = r.release(Trust, 1, sign_store(&store_of(1, &[RELEASE]), &[RELEASE]));
     r.offer(vec![t, s]);
     assert!(r.poll().is_empty());
 }
@@ -184,12 +174,12 @@ fn an_offer_of_what_runs_is_ignored() {
 #[test]
 fn an_older_version_is_refused_once() {
     let mut r = Rig::new();
-    r.control = Control::new(DEVICE, [1, 5, 1, 0]);
+    r.control = control([1, 5, 1, 0]);
     let m = r.release(Tables, 4, body(100, 0));
     r.offer(vec![m.clone()]);
     assert_eq!(
         reports(&r.poll()),
-        vec![rep(Tables, 4, Outcome::Refused, Reason::NotNewer)]
+        vec![refused(Tables, 4, Refusal::NotNewer)]
     );
     r.offer(vec![m]);
     assert!(r.poll().is_empty());
@@ -198,14 +188,12 @@ fn an_older_version_is_refused_once() {
 #[test]
 fn a_forged_manifest_is_refused_and_never_fetched() {
     let mut r = Rig::new();
-    let b = body(100, 0);
-    let forged = Manifest::sign_release(Tables, 2, &b, 1, &OTHER);
-    r.bodies.insert((Tables as u32, 2), b);
+    let forged = r.release_by(&OTHER, Tables, 2, body(100, 0));
     r.offer(vec![forged.clone()]);
     let out = r.pump();
     assert_eq!(
         reports(&out),
-        vec![rep(Tables, 2, Outcome::Refused, Reason::Signature)]
+        vec![refused(Tables, 2, Refusal::ThresholdNotMet)]
     );
     assert!(fetches(&out).is_empty());
     r.offer(vec![forged]);
@@ -217,12 +205,8 @@ fn downloads_follow_the_fetch_order() {
     let mut r = Rig::new();
     let f = r.release(Firmware, 2, body(100, 1));
     let t = r.release(Tables, 2, body(100, 2));
-    let c = r.config(2, body(100, 3));
-    let s = r.release(
-        Trust,
-        2,
-        SignedTrustStore::sign(&store(2), 1, &RELEASE).to_bytes(),
-    );
+    let c = r.release(Configuration, 2, body(100, 3));
+    let s = r.release(Trust, 2, sign_store(&store_of(2, &[RELEASE]), &[RELEASE]));
     r.offer(vec![f, t, c, s]);
     let kinds: Vec<u32> = fetches(&r.pump()).iter().map(|f| f.kind).collect();
     assert_eq!(kinds.first(), Some(&(Trust as u32)));
@@ -257,7 +241,7 @@ fn a_download_completes_and_is_applied() {
     let out = r.pump();
     let offsets: Vec<u64> = fetches(&out).iter().map(|f| f.offset).collect();
     assert_eq!(offsets, vec![0, 16384, 32768]);
-    assert_eq!(r.sink.applied(), &[(t, b)]);
+    assert_eq!(r.sink.applied(), &[(said(&t), b)]);
     assert_eq!(
         reports(&out),
         vec![rep(Tables, 2, Outcome::Applied, Reason::None)]
@@ -292,13 +276,13 @@ fn a_complete_partial_resumes_at_its_last_byte() {
     let mut r = Rig::new();
     let b = body(1000, 4);
     let t = r.release(Tables, 2, b.clone());
-    r.sink.begin(&t).unwrap();
+    r.sink.begin(&said(&t)).unwrap();
     r.sink.write(Tables, 0, &b).unwrap();
     r.offer(vec![t.clone()]);
     let out = r.pump();
     let offsets: Vec<u64> = fetches(&out).iter().map(|f| f.offset).collect();
     assert_eq!(offsets, vec![999]);
-    assert_eq!(r.sink.applied(), &[(t, b)]);
+    assert_eq!(r.sink.applied(), &[(said(&t), b)]);
 }
 
 #[test]
@@ -309,7 +293,7 @@ fn a_complete_partial_deferred_before_a_reboot_is_deferred_again() {
     r.sink.set_defer(true);
     let b = body(1000, 4);
     let t = r.release(Tables, 2, b.clone());
-    r.sink.begin(&t).unwrap();
+    r.sink.begin(&said(&t)).unwrap();
     r.sink.write(Tables, 0, &b).unwrap();
     r.offer(vec![t.clone()]);
     let out = r.pump();
@@ -319,13 +303,13 @@ fn a_complete_partial_deferred_before_a_reboot_is_deferred_again() {
     assert!(r.control.is_deferred(Tables, 2));
     assert!(r.sink.applied().is_empty());
 
-    assert!(r.sink.apply_now(&t));
+    assert!(r.sink.apply_now(&said(&t)));
     assert!(r.control.finish(Tables, 2, Outcome::Applied, Reason::None));
     assert_eq!(
         reports(&r.poll()),
         vec![rep(Tables, 2, Outcome::Applied, Reason::None)]
     );
-    assert_eq!(r.sink.applied(), &[(t, b)]);
+    assert_eq!(r.sink.applied(), &[(said(&t), b)]);
 }
 
 #[test]
@@ -469,7 +453,7 @@ fn a_replacement_offer_waits_for_the_chunk_in_flight() {
         reports(&out),
         vec![rep(Tables, 3, Outcome::Applied, Reason::None)]
     );
-    assert_eq!(r.sink.running(Tables).map(|(m, _)| m), Some(&v3));
+    assert_eq!(r.sink.running(Tables).map(|(m, _)| m), Some(&said(&v3)));
 }
 
 #[test]
@@ -521,47 +505,39 @@ fn a_withdrawn_and_reoffered_download_keeps_one_fetch_outstanding() {
 #[test]
 fn queued_reports_survive_a_disconnect() {
     let mut r = Rig::new();
-    r.control = Control::new(DEVICE, [1, 5, 1, 0]);
+    r.control = control([1, 5, 1, 0]);
     let m = r.release(Tables, 4, body(100, 0));
     r.offer(vec![m]);
     r.control.on_disconnected();
     assert_eq!(
         reports(&r.poll()),
-        vec![rep(Tables, 4, Outcome::Refused, Reason::NotNewer)]
+        vec![refused(Tables, 4, Refusal::NotNewer)]
     );
 }
 
 #[test]
 fn a_refusal_is_reported_again_in_the_next_session() {
     let mut r = Rig::new();
-    r.control = Control::new(DEVICE, [1, 5, 1, 0]);
+    r.control = control([1, 5, 1, 0]);
     let m = r.release(Tables, 4, body(100, 0));
     r.offer(vec![m.clone()]);
     assert_eq!(
         reports(&r.poll()),
-        vec![rep(Tables, 4, Outcome::Refused, Reason::NotNewer)]
+        vec![refused(Tables, 4, Refusal::NotNewer)]
     );
     r.control.on_disconnected();
     r.offer(vec![m]);
     assert_eq!(
         reports(&r.poll()),
-        vec![rep(Tables, 4, Outcome::Refused, Reason::NotNewer)]
+        vec![refused(Tables, 4, Refusal::NotNewer)]
     );
-}
-
-fn signed_store(s: &TrustStore) -> Vec<u8> {
-    SignedTrustStore::sign(s, 1, &RELEASE).to_bytes()
 }
 
 #[test]
 fn a_trust_store_is_applied_through_the_anchor() {
     let mut r = Rig::new();
-    let mut next = store(2);
-    next.release_keys.push(ReleaseKey {
-        id: 2,
-        pubkey: public(&OTHER),
-    });
-    let t = r.release(Trust, 2, signed_store(&next));
+    let next = store_of(2, &[RELEASE, OTHER]);
+    let t = r.release(Trust, 2, sign_store(&next, &[RELEASE]));
     r.offer(vec![t]);
     let mut events = Vec::new();
     let mut seen = Vec::new();
@@ -587,11 +563,10 @@ fn a_trust_store_is_applied_through_the_anchor() {
 
     // A manifest signed by the new key now verifies and downloads.
     let b = body(100, 3);
-    let m = Manifest::sign_release(Tables, 2, &b, 2, &OTHER);
-    r.bodies.insert((Tables as u32, 2), b.clone());
+    let m = r.release_by(&OTHER, Tables, 2, b.clone());
     r.offer(vec![m.clone()]);
     let out = r.pump();
-    assert_eq!(r.sink.applied().last(), Some(&(m, b)));
+    assert_eq!(r.sink.applied().last(), Some(&(said(&m), b)));
     assert_eq!(
         reports(&out),
         vec![rep(Tables, 2, Outcome::Applied, Reason::None)]
@@ -602,16 +577,12 @@ fn a_trust_store_is_applied_through_the_anchor() {
 fn a_trust_store_the_anchor_refuses_is_reported() {
     let mut r = Rig::new();
     // The manifest verifies; the store inside is signed by a key the active store lacks.
-    let t = r.release(
-        Trust,
-        2,
-        SignedTrustStore::sign(&store(2), 1, &OTHER).to_bytes(),
-    );
+    let t = r.release(Trust, 2, sign_store(&store_of(2, &[RELEASE]), &[OTHER]));
     r.offer(vec![t]);
     let out = r.pump();
     assert_eq!(
         reports(&out),
-        vec![rep(Trust, 2, Outcome::Refused, Reason::Signature)]
+        vec![refused(Trust, 2, Refusal::ThresholdNotMet)]
     );
     assert_eq!(r.anchor.active().version, 1);
 }
@@ -620,44 +591,43 @@ fn a_trust_store_the_anchor_refuses_is_reported() {
 fn a_trust_store_of_another_version_than_its_manifest_is_refused() {
     for inner in [1, 3] {
         let mut r = Rig::new();
-        let t = r.release(Trust, 2, signed_store(&store(inner)));
+        let t = r.release(
+            Trust,
+            2,
+            sign_store(&store_of(inner, &[RELEASE]), &[RELEASE]),
+        );
         r.offer(vec![t]);
         let out = r.pump();
         assert_eq!(
             reports(&out),
-            vec![rep(Trust, 2, Outcome::Refused, Reason::Signature)],
+            vec![refused(Trust, 2, Refusal::Malformed)],
             "store {inner} in manifest 2"
         );
         assert_eq!(r.anchor.active().version, 1);
     }
 }
 
-/// Store `version` holding the keys `keys` (1: `RELEASE`, 2: `OTHER`), signed by key 1.
-fn store_with(r: &mut Rig, version: u32, keys: &[u32]) -> Manifest {
-    let mut s = store(version);
-    s.release_keys = keys
-        .iter()
-        .map(|id| ReleaseKey {
-            id: *id,
-            pubkey: public(if *id == 1 { &RELEASE } else { &OTHER }),
-        })
-        .collect();
-    r.release(Trust, version, signed_store(&s))
+/// Store `version` holding `keys`, signed by the factory's key and by its own first.
+fn store_with(r: &mut Rig, version: u32, keys: &[[u8; 32]]) -> Vec<u8> {
+    let store: TrustStore = store_of(version.into(), keys);
+    let mut signers = vec![RELEASE];
+    if keys[0] != RELEASE {
+        signers.push(keys[0]);
+    }
+    r.release(Trust, version, sign_store(&store, &signers))
 }
 
-/// Tables `version`, signed by key 2 (`OTHER`), which the factory store lacks.
-fn tables_by_key_2(r: &mut Rig, version: u32) -> (Manifest, Vec<u8>) {
+/// Tables `version`, signed by `OTHER`, which the factory store lacks.
+fn tables_by_the_other_key(r: &mut Rig, version: u32) -> (Vec<u8>, Vec<u8>) {
     let b = body(100, 5);
-    let m = Manifest::sign_release(Tables, version, &b, 2, &OTHER);
-    r.bodies.insert((Tables as u32, version), b.clone());
-    (m, b)
+    (r.release_by(&OTHER, Tables, version, b.clone()), b)
 }
 
 #[test]
 fn a_trust_store_and_what_its_new_key_signs_land_in_one_session() {
     let mut r = Rig::new();
-    let (t, b) = tables_by_key_2(&mut r, 2);
-    let s = store_with(&mut r, 2, &[1, 2]);
+    let (t, b) = tables_by_the_other_key(&mut r, 2);
+    let s = store_with(&mut r, 2, &[RELEASE, OTHER]);
     // The tables come first in the Offer: the store is fetched first regardless.
     r.offer(vec![t.clone(), s]);
     let out = r.pump();
@@ -669,7 +639,7 @@ fn a_trust_store_and_what_its_new_key_signs_land_in_one_session() {
         ]
     );
     assert_eq!(r.anchor.active().version, 2);
-    assert_eq!(r.sink.applied(), &[(t, b)]);
+    assert_eq!(r.sink.applied(), &[(said(&t), b)]);
 }
 
 #[test]
@@ -678,15 +648,11 @@ fn refusals_held_for_a_trust_store_are_reported_once_it_fails() {
     // store is judged without it, and refused.
     for case in 0..3 {
         let mut r = Rig::new();
-        let (t, _) = tables_by_key_2(&mut r, 2);
+        let (t, _) = tables_by_the_other_key(&mut r, 2);
         let s = match case {
-            0 => r.release(
-                Trust,
-                2,
-                SignedTrustStore::sign(&store(2), 1, &OTHER).to_bytes(),
-            ),
+            0 => r.release(Trust, 2, sign_store(&store_of(2, &[RELEASE]), &[OTHER])),
             1 => r.release(Trust, 2, vec![1, 2, 3]),
-            _ => store_with(&mut r, 2, &[1, 2]),
+            _ => store_with(&mut r, 2, &[RELEASE, OTHER]),
         };
         r.offer(vec![t, s]);
         if case == 2 {
@@ -695,14 +661,12 @@ fn refusals_held_for_a_trust_store_are_reported_once_it_fails() {
         let out = r.pump();
         let trust_outcome = match case {
             2 => rep(Trust, 2, Outcome::Failed, Reason::Storage),
-            _ => rep(Trust, 2, Outcome::Refused, Reason::Signature),
+            1 => refused(Trust, 2, Refusal::Malformed),
+            _ => refused(Trust, 2, Refusal::ThresholdNotMet),
         };
         assert_eq!(
             reports(&out),
-            vec![
-                trust_outcome,
-                rep(Tables, 2, Outcome::Refused, Reason::Signature)
-            ],
+            vec![trust_outcome, refused(Tables, 2, Refusal::ThresholdNotMet)],
             "case {case}"
         );
         assert!(
@@ -723,7 +687,7 @@ fn a_store_that_revokes_a_signer_drops_its_download_and_its_deferred_apply() {
     let f = fetches(&r.poll()).remove(0);
     let c = r.answer(&f);
     r.chunk(c);
-    let s = store_with(&mut r, 2, &[2]);
+    let s = store_with(&mut r, 2, &[OTHER]);
     r.offer(vec![t.clone(), s]);
     let out = r.pump();
     assert!(fetches(&out).iter().all(|f| f.kind == Trust as u32));
@@ -731,7 +695,7 @@ fn a_store_that_revokes_a_signer_drops_its_download_and_its_deferred_apply() {
         reports(&out),
         vec![
             rep(Trust, 2, Outcome::Applied, Reason::None),
-            rep(Tables, 2, Outcome::Refused, Reason::Signature),
+            refused(Tables, 2, Refusal::ThresholdNotMet),
         ]
     );
     assert!(r.sink.applied().is_empty());
@@ -743,14 +707,14 @@ fn a_store_that_revokes_a_signer_drops_its_download_and_its_deferred_apply() {
     r.offer(vec![t.clone()]);
     assert!(reports(&r.pump()).is_empty());
     assert!(r.control.is_deferred(Firmware, 2));
-    let s = store_with(&mut r, 2, &[2]);
+    let s = store_with(&mut r, 2, &[OTHER]);
     r.offer(vec![t, s]);
     let out = r.pump();
     assert_eq!(
         reports(&out),
         vec![
             rep(Trust, 2, Outcome::Applied, Reason::None),
-            rep(Firmware, 2, Outcome::Refused, Reason::Signature),
+            refused(Firmware, 2, Refusal::ThresholdNotMet),
         ]
     );
     assert!(!r.control.is_deferred(Firmware, 2));
@@ -770,7 +734,7 @@ fn a_download_paused_for_a_trust_store_resumes_after_it() {
     let f = fetches(&r.poll()).remove(0);
     let c = r.answer(&f);
     r.chunk(c);
-    let s = store_with(&mut r, 2, &[1, 2]);
+    let s = store_with(&mut r, 2, &[RELEASE, OTHER]);
     r.offer(vec![t, s]);
     let out = r.pump();
     let order: Vec<(u32, u64)> = fetches(&out).iter().map(|f| (f.kind, f.offset)).collect();
@@ -798,7 +762,7 @@ fn a_fetch_in_flight_when_a_trust_store_is_offered_is_swallowed_then_resumed() {
     r.offer(vec![t.clone()]);
     let f = fetches(&r.poll()).remove(0);
     assert_eq!((f.kind, f.offset), (Tables as u32, 0));
-    let s = store_with(&mut r, 2, &[1, 2]);
+    let s = store_with(&mut r, 2, &[RELEASE, OTHER]);
     r.offer(vec![t, s]);
     // The tables' Fetch is still unanswered: nothing more is sent until it is.
     assert!(r.poll().is_empty());
@@ -832,8 +796,8 @@ fn a_fetch_in_flight_when_a_trust_store_is_offered_is_swallowed_then_resumed() {
 #[test]
 fn a_withdrawn_trust_store_frees_the_refusals_it_held() {
     let mut r = Rig::new();
-    let (t, _) = tables_by_key_2(&mut r, 2);
-    let s = store_with(&mut r, 2, &[1, 2]);
+    let (t, _) = tables_by_the_other_key(&mut r, 2);
+    let s = store_with(&mut r, 2, &[RELEASE, OTHER]);
     r.offer(vec![t, s]);
     let out = r.poll();
     assert!(reports(&out).is_empty());
@@ -848,9 +812,17 @@ fn a_withdrawn_trust_store_frees_the_refusals_it_held() {
     let out = r.poll();
     assert_eq!(
         reports(&out),
-        vec![rep(Tables, 2, Outcome::Refused, Reason::Signature)]
+        vec![refused(Tables, 2, Refusal::ThresholdNotMet)]
     );
     assert!(fetches(&out).is_empty());
+}
+
+/// `n` tables manifests, each of a version of its own, under signatures that are not theirs.
+fn forgeries(n: usize) -> Vec<Vec<u8>> {
+    let signed = sign_manifest(&manifest(Tables, 100, &body(10, 0)), &[RELEASE]);
+    (0..n as u32)
+        .map(|v| tampered(&signed, &manifest(Tables, 101 + v, &body(10, 0))))
+        .collect()
 }
 
 #[test]
@@ -861,40 +833,46 @@ fn a_deferred_apply_dropped_by_a_new_store_is_reported_past_the_cap() {
     r.offer(vec![fw.clone()]);
     assert!(reports(&r.pump()).is_empty());
     // Fill the refusals remembered, with forgeries no store will ever verify.
-    let rogue = [0x99u8; 32];
-    let forged: Vec<Manifest> = (0..MAX_REFUSED as u32)
-        .map(|v| Manifest::sign_release(Tables, v + 2, &body(10, 0), 1, &rogue))
-        .collect();
-    r.offer(forged);
+    r.offer(forgeries(MAX_REFUSED));
     assert_eq!(reports(&r.pump()).len(), MAX_REFUSED);
-    let s = store_with(&mut r, 2, &[2]);
+    let s = store_with(&mut r, 2, &[OTHER]);
     r.offer(vec![fw, s]);
     let out = r.pump();
     assert_eq!(
         reports(&out),
         vec![
             rep(Trust, 2, Outcome::Applied, Reason::None),
-            rep(Firmware, 2, Outcome::Refused, Reason::Signature),
+            refused(Firmware, 2, Refusal::ThresholdNotMet),
         ]
     );
     assert!(!r.control.is_deferred(Firmware, 2));
 }
 
 #[test]
-fn a_manifest_of_an_unknown_kind_is_skipped_without_a_report() {
+fn what_cannot_be_read_is_counted_and_skipped_without_a_report() {
     let mut r = Rig::new();
-    let mut m = r.release(Tables, 2, body(100, 0));
-    m.kind = 9;
-    r.offer(vec![m]);
-    assert!(r.pump().is_empty());
+    let good = r.release(Tables, 2, body(100, 0));
+    // The kind is the payload's first value: 9 is one a newer server may know.
+    let mut unknown_kind = good.clone();
+    let payload = said(&good).to_payload();
+    let at = good.windows(payload.len()).position(|w| w == payload);
+    let kind = at.unwrap() + 2;
+    assert_eq!(unknown_kind[kind], Tables as u8);
+    unknown_kind[kind] = 9;
+    let store = keys::baseline();
+    r.offer(vec![unknown_kind, vec![], vec![0xff; 40], store, good]);
+    assert_eq!(r.control.skipped(), 4);
+    // What can be read is taken all the same.
+    assert_eq!(
+        reports(&r.pump()),
+        vec![rep(Tables, 2, Outcome::Applied, Reason::None)]
+    );
 }
 
 #[test]
 fn refusals_remembered_are_capped() {
     let mut r = Rig::new();
-    let forged: Vec<Manifest> = (0..MAX_REFUSED as u32 + 8)
-        .map(|v| Manifest::sign_release(Tables, v + 2, &body(10, 0), 1, &OTHER))
-        .collect();
+    let forged = forgeries(MAX_REFUSED + 8);
     r.offer(forged.clone());
     let out = r.pump();
     assert_eq!(reports(&out).len(), MAX_REFUSED);
@@ -905,15 +883,12 @@ fn refusals_remembered_are_capped() {
 }
 
 #[test]
-fn a_garbled_trust_store_is_refused_as_a_signature() {
+fn a_garbled_trust_store_is_refused_as_malformed() {
     let mut r = Rig::new();
     let t = r.release(Trust, 2, vec![1, 2, 3]);
     r.offer(vec![t]);
     let out = r.pump();
-    assert_eq!(
-        reports(&out),
-        vec![rep(Trust, 2, Outcome::Refused, Reason::Signature)]
-    );
+    assert_eq!(reports(&out), vec![refused(Trust, 2, Refusal::Malformed)]);
 }
 
 #[test]
@@ -929,7 +904,7 @@ fn a_deferred_apply_reports_on_finish() {
     r.offer(vec![t.clone()]);
     assert!(r.poll().is_empty());
 
-    r.sink.apply_now(&t);
+    r.sink.apply_now(&said(&t));
     r.control.finish(Tables, 2, Outcome::Applied, Reason::None);
     assert_eq!(r.control.running(Tables, r.anchor.active()), 2);
     assert_eq!(
@@ -960,7 +935,7 @@ fn a_deferred_apply_survives_a_disconnect() {
     // Offered again while still deferred: the deferral, not the version, keeps it unfetched.
     r.offer(vec![t.clone()]);
     assert!(r.poll().is_empty());
-    r.sink.apply_now(&t);
+    r.sink.apply_now(&said(&t));
     assert!(r.control.finish(Tables, 2, Outcome::Applied, Reason::None));
     r.control.on_disconnected();
     r.offer(vec![t]);
@@ -984,7 +959,7 @@ fn a_deferred_kind_is_not_fetched_again_until_finished() {
     assert!(fetches(&r.poll()).is_empty());
 
     r.sink.set_defer(false);
-    r.sink.apply_now(&v2);
+    r.sink.apply_now(&said(&v2));
     r.control.finish(Tables, 2, Outcome::Applied, Reason::None);
     let out = r.pump();
     assert_eq!(fetches(&out)[0].version, 3);
@@ -1057,4 +1032,141 @@ fn a_failed_apply_is_reported() {
         vec![rep(Tables, 2, Outcome::Failed, Reason::Apply)]
     );
     assert_eq!(r.control.running(Tables, r.anchor.active()), 1);
+}
+
+#[test]
+fn each_refusal_reports_its_code() {
+    let good = manifest(Tables, 2, &body(100, 0));
+    let signed = sign_manifest(&good, &[RELEASE]);
+    // Signed as they are: `Manifest::sign` would not make the last one.
+    let by_release = |m: Manifest| sign_manifest(&m, &[RELEASE]);
+    let cases = [
+        (
+            tampered(&signed, &manifest(Tables, 2, &body(100, 1))),
+            Refusal::BadSignature,
+        ),
+        (sign_manifest(&good, &[OTHER]), Refusal::ThresholdNotMet),
+        (
+            by_release(Manifest {
+                hardware_id: "sl-other".into(),
+                ..good.clone()
+            }),
+            Refusal::WrongHardware,
+        ),
+        (
+            by_release(Manifest {
+                version: 0,
+                ..good.clone()
+            }),
+            Refusal::NotNewer,
+        ),
+        (
+            by_release(Manifest {
+                size: Tables.max_size() + 1,
+                ..good.clone()
+            }),
+            Refusal::TooLarge,
+        ),
+        (
+            by_release(Manifest {
+                fresh_until_ms: Some(999),
+                ..good.clone()
+            }),
+            Refusal::Stale,
+        ),
+    ];
+    for (signed, refusal) in cases {
+        let mut r = Rig::new();
+        r.now_utc_ms = Some(1_000);
+        let version = said(&signed).version;
+        r.offer(vec![signed]);
+        let out = r.pump();
+        assert_eq!(reports(&out), vec![refused(Tables, version, refusal)]);
+        assert!(fetches(&out).is_empty(), "{refusal:?}");
+    }
+}
+
+#[test]
+fn firmware_that_shares_no_protocol_with_the_server_is_never_fetched() {
+    for (kind, versions, taken) in [
+        (Firmware, vec![2, 3], false),
+        (Firmware, vec![1, 2], true),
+        // Only firmware decides what the device can speak.
+        (Tables, vec![2, 3], true),
+    ] {
+        let mut r = Rig::new();
+        let b = body(100, 0);
+        let m = Manifest {
+            protocol_versions: versions,
+            ..manifest(kind, 2, &b)
+        };
+        r.bodies.insert((kind as u32, 2), b);
+        r.offer(vec![sign_manifest(&m, &[RELEASE])]);
+        let out = r.pump();
+        assert_eq!(!fetches(&out).is_empty(), taken, "{m:?}");
+        let report = if taken {
+            rep(kind, 2, Outcome::Applied, Reason::None)
+        } else {
+            refused(kind, 2, Refusal::Unsupported)
+        };
+        assert_eq!(reports(&out), vec![report], "{m:?}");
+    }
+}
+
+#[test]
+fn a_stale_artifact_is_refused_only_when_the_time_is_known() {
+    for (now, taken) in [
+        (None, true),
+        (Some(FRESH_UNTIL_MS), true),
+        (Some(FRESH_UNTIL_MS + 1), false),
+    ] {
+        let mut r = Rig::new();
+        r.now_utc_ms = now;
+        let t = r.release(Tables, 2, body(100, 0));
+        r.offer(vec![t]);
+        let report = if taken {
+            rep(Tables, 2, Outcome::Applied, Reason::None)
+        } else {
+            refused(Tables, 2, Refusal::Stale)
+        };
+        assert_eq!(reports(&r.pump()), vec![report], "{now:?}");
+    }
+}
+
+#[test]
+fn a_configuration_is_signed_by_a_release_key_for_this_hardware() {
+    let mut r = Rig::new();
+    let b = body(100, 0);
+    let c = r.release(Configuration, 2, b.clone());
+    r.offer(vec![c.clone()]);
+    assert_eq!(
+        reports(&r.pump()),
+        vec![rep(Configuration, 2, Outcome::Applied, Reason::None)]
+    );
+    assert_eq!(r.sink.applied(), &[(said(&c), b.clone())]);
+
+    let other = Manifest {
+        hardware_id: "sl-other".into(),
+        ..manifest(Configuration, 3, &b)
+    };
+    r.offer(vec![sign_manifest(&other, &[RELEASE])]);
+    let out = r.pump();
+    assert_eq!(
+        reports(&out),
+        vec![refused(Configuration, 3, Refusal::WrongHardware)]
+    );
+    assert!(fetches(&out).is_empty());
+}
+
+#[test]
+fn a_trust_store_past_32_bits_is_the_newest_a_manifest_can_name() {
+    let mut r = Rig::new();
+    let version = u64::from(u32::MAX) + 5;
+    let next = sign_store(&store_of(version, &[RELEASE]), &[RELEASE]);
+    r.anchor.offer(&mut r.storage, &next).unwrap();
+    assert_eq!(r.control.running(Trust, r.anchor.active()), u32::MAX);
+    let named = store_of(u32::MAX.into(), &[RELEASE]);
+    let s = r.release(Trust, u32::MAX, sign_store(&named, &[RELEASE]));
+    r.offer(vec![s]);
+    assert!(r.poll().is_empty());
 }

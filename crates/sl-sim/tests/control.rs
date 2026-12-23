@@ -2,21 +2,25 @@
 //! or device changes, downloads a boat applies and reports, and what a server refuses.
 use std::collections::BTreeMap;
 
-use sl_proto::artifact::{ArtifactKind, Manifest, Outcome, Reason};
-use sl_proto::auth::{KeySigner, Signer as _};
+use sl_proto::artifact::{ArtifactKind, Outcome, Reason};
 use sl_proto::ids::Class;
-use sl_proto::trust::{ReleaseKey, SignedTrustStore, TrustStore};
-use sl_proto::wire::{Body, Chunk, Envelope, Fetch, Hello, Report, Resync};
-use sl_server_core::test_identity::{self, RELEASE_KEY_ID, RELEASE_SEED, ROGUE_SEED};
-use sl_sim::boat::{Boat, HOSTNAME};
+use sl_proto::v2::manifest::Manifest;
+use sl_proto::v2::refusal::Refusal;
+use sl_proto::wire::{Body, Chunk, DeviceState, Envelope, Fetch, Hello, Report, Resync};
+use sl_server_core::store::{Published, Registration};
+use sl_server_core::test_identity::{self, HARDWARE_ID, RELEASE_SEED, ROGUE_SEED};
+use sl_sim::boat::Boat;
 use sl_sim::refserver::{Alert, SessionId};
 use sl_sim::server::{NewServer, ProtocolServer};
 use sl_sim::world::World;
 
 const ROOMY: u64 = 64 << 20;
 /// A release key only the trust store version 2 below holds.
-const NEW_KEY_ID: u32 = 2;
 const NEW_SEED: [u8; 32] = [0x77; 32];
+/// Hardware no simulated boat is.
+const OTHER_HARDWARE: &str = "sl-other";
+/// The reason of a report that has none.
+const NO_REASON: u32 = Reason::None as u32;
 
 /// `len` bytes of a pattern: cheap to make at any size, and different per `seed`.
 fn body(len: usize, seed: u8) -> Vec<u8> {
@@ -26,32 +30,46 @@ fn body(len: usize, seed: u8) -> Vec<u8> {
     pattern.iter().copied().cycle().take(len).collect()
 }
 
-fn release(kind: ArtifactKind, version: u32, body: &[u8]) -> Manifest {
-    Manifest::sign_release(kind, version, body, RELEASE_KEY_ID, &RELEASE_SEED)
+fn release(kind: ArtifactKind, version: u32, body: &[u8]) -> Published {
+    signed_by(
+        test_identity::manifest_for(kind, version, body),
+        RELEASE_SEED,
+    )
 }
 
-fn config_for(device: &[u8; 16], version: u32, body: &[u8]) -> Manifest {
-    Manifest::sign_config(device, version, body, &test_identity::identity(HOSTNAME))
+fn signed_by(manifest: Manifest, signer: [u8; 32]) -> Published {
+    Published {
+        signed: test_identity::sign_manifest(&manifest, &[signer]),
+        manifest,
+    }
 }
 
-/// Publish a release artifact and make it the fleet default; returns its manifest.
+fn for_other_hardware(kind: ArtifactKind, version: u32, body: &[u8]) -> Published {
+    let manifest = Manifest {
+        hardware_id: OTHER_HARDWARE.into(),
+        ..test_identity::manifest_for(kind, version, body)
+    };
+    signed_by(manifest, RELEASE_SEED)
+}
+
+/// Publish a release artifact and make it the default of the test hardware.
 fn fleet<S: ProtocolServer>(
     server: &mut S,
     kind: ArtifactKind,
     version: u32,
     b: &[u8],
-) -> Manifest {
-    let m = release(kind, version, b);
-    server.publish(m.clone(), b.to_vec());
-    server.set_fleet(kind, Some(version));
-    m
+) -> Published {
+    let p = release(kind, version, b);
+    server.publish(&p.signed, b);
+    server.set_fleet(kind, HARDWARE_ID, Some(version));
+    p
 }
 
 /// What the device last reported, without the server's clock.
 fn reported<S: ProtocolServer>(
     server: &S,
     device: &[u8; 16],
-) -> Vec<(ArtifactKind, u32, Outcome, Reason)> {
+) -> Vec<(ArtifactKind, u32, Outcome, u32)> {
     server
         .reports(device)
         .into_iter()
@@ -59,19 +77,19 @@ fn reported<S: ProtocolServer>(
         .collect()
 }
 
-/// The Offers among `msgs`, as their manifests.
-fn offers(msgs: &[Envelope]) -> Vec<Vec<Manifest>> {
+/// The Offers among `msgs`, as the signed manifests in each.
+fn offers(msgs: &[Envelope]) -> Vec<Vec<Vec<u8>>> {
     msgs.iter()
         .filter_map(|m| match &m.body {
-            Some(Body::Offer(offer)) => Some(offer.manifests.clone()),
+            Some(Body::Offer(offer)) => Some(offer.signed.clone()),
             _ => None,
         })
         .collect()
 }
 
 /// What the server deferred, as each session's Offers in order.
-fn deferred_offers<S: ProtocolServer>(server: &mut S) -> BTreeMap<SessionId, Vec<Vec<Manifest>>> {
-    let mut by_sid: BTreeMap<SessionId, Vec<Vec<Manifest>>> = BTreeMap::new();
+fn deferred_offers<S: ProtocolServer>(server: &mut S) -> BTreeMap<SessionId, Vec<Vec<Vec<u8>>>> {
+    let mut by_sid: BTreeMap<SessionId, Vec<Vec<Vec<u8>>>> = BTreeMap::new();
     for d in server.take_deferred() {
         assert!(!d.close, "a change of artifacts closes no session");
         by_sid.entry(d.sid).or_default().extend(offers(&d.out));
@@ -124,11 +142,11 @@ fn the_offer_after_the_welcome_skips_what_runs<S: NewServer>() {
         &mut w.server,
         ArtifactKind::Trust,
         1,
-        &test_identity::trust_store().to_bytes(),
+        &test_identity::trust_store(),
     );
     let config = body(300, 3);
-    let configuration = config_for(&device, 2, &config);
-    w.server.publish(configuration.clone(), config.clone());
+    let configuration = release(ArtifactKind::Configuration, 2, &config);
+    w.server.publish(&configuration.signed, &config);
     w.server
         .set_device_artifact(&device, ArtifactKind::Configuration, Some(2));
     assert!(w.server.take_deferred().is_empty(), "no session was active");
@@ -141,7 +159,10 @@ fn the_offer_after_the_welcome_skips_what_runs<S: NewServer>() {
         matches!(out.last().unwrap().body, Some(Body::Offer(_))),
         "the Offer comes last"
     );
-    assert_eq!(offers(&out), vec![vec![configuration, firmware]]);
+    assert_eq!(
+        offers(&out),
+        vec![vec![configuration.signed, firmware.signed]]
+    );
 }
 
 fn a_fleet_change_and_a_pin_reoffer_mid_session<S: NewServer>() {
@@ -153,19 +174,20 @@ fn a_fleet_change_and_a_pin_reoffer_mid_session<S: NewServer>() {
     let (b2, b3) = (body(5000, 2), body(6000, 3));
     let v2 = release(ArtifactKind::Tables, 2, &b2);
     let v3 = release(ArtifactKind::Tables, 3, &b3);
-    w.server.publish(v2.clone(), b2);
-    w.server.publish(v3.clone(), b3.clone());
+    w.server.publish(&v2.signed, &b2);
+    w.server.publish(&v3.signed, &b3);
     assert!(
         deferred_offers(&mut w.server).is_empty(),
         "publishing alone offers nothing"
     );
 
-    w.server.set_fleet(ArtifactKind::Tables, Some(2));
+    w.server
+        .set_fleet(ArtifactKind::Tables, HARDWARE_ID, Some(2));
     assert_eq!(
         deferred_offers(&mut w.server),
         BTreeMap::from([
-            (sid0, vec![vec![v2.clone()]]),
-            (sid1, vec![vec![v2.clone()]])
+            (sid0, vec![vec![v2.signed.clone()]]),
+            (sid1, vec![vec![v2.signed.clone()]])
         ])
     );
 
@@ -174,24 +196,25 @@ fn a_fleet_change_and_a_pin_reoffer_mid_session<S: NewServer>() {
         .set_device_artifact(&device, ArtifactKind::Tables, Some(3));
     assert_eq!(
         deferred_offers(&mut w.server),
-        BTreeMap::from([(sid0, vec![vec![v3.clone()]])])
+        BTreeMap::from([(sid0, vec![vec![v3.signed.clone()]])])
     );
 
     // What does not change what a session is offered sends nothing.
     w.server
         .set_device_artifact(&device, ArtifactKind::Tables, Some(3));
-    w.server.set_fleet(ArtifactKind::Tables, Some(2));
+    w.server
+        .set_fleet(ArtifactKind::Tables, HARDWARE_ID, Some(2));
     assert!(deferred_offers(&mut w.server).is_empty());
 
     w.server
         .set_device_artifact(&device, ArtifactKind::Tables, None);
     assert_eq!(
         deferred_offers(&mut w.server),
-        BTreeMap::from([(sid0, vec![vec![v2.clone()]])])
+        BTreeMap::from([(sid0, vec![vec![v2.signed.clone()]])])
     );
 
     // An empty Offer tells a device to stop.
-    w.server.set_fleet(ArtifactKind::Tables, None);
+    w.server.set_fleet(ArtifactKind::Tables, HARDWARE_ID, None);
     assert_eq!(
         deferred_offers(&mut w.server),
         BTreeMap::from([(sid0, vec![vec![]]), (sid1, vec![vec![]])])
@@ -205,12 +228,12 @@ fn a_fleet_change_and_a_pin_reoffer_mid_session<S: NewServer>() {
     assert_eq!(delivered[0].0, 0);
     assert_eq!(
         w.boats[0].sink().running(ArtifactKind::Tables),
-        Some(&(v3, b3))
+        Some(&(v3.manifest, b3))
     );
     assert!(w.boats[1].sink().applied().is_empty());
     assert_eq!(
         reported(&w.server, &device),
-        vec![(ArtifactKind::Tables, 3, Outcome::Applied, Reason::None)]
+        vec![(ArtifactKind::Tables, 3, Outcome::Applied, NO_REASON)]
     );
     assert!(w.server.reports(&w.boats[1].device_id).is_empty());
 }
@@ -224,11 +247,11 @@ fn a_boat_downloads_applies_and_reports<S: NewServer>() {
     w.connect(0);
     assert_eq!(
         w.boats[0].sink().running(ArtifactKind::Tables),
-        Some(&(m, tables))
+        Some(&(m.manifest, tables))
     );
     assert_eq!(
         reported(&w.server, &device),
-        vec![(ArtifactKind::Tables, 2, Outcome::Applied, Reason::None)]
+        vec![(ArtifactKind::Tables, 2, Outcome::Applied, NO_REASON)]
     );
     assert!(w.server.alerts().is_empty());
 
@@ -272,7 +295,7 @@ fn a_download_survives_a_cut_at_every_chunk_boundary<S: NewServer>() {
     assert_eq!(delivered, tables.len(), "no byte was fetched twice");
     assert_eq!(
         w.boats[0].sink().running(ArtifactKind::Tables),
-        Some(&(m, tables))
+        Some(&(m.manifest, tables))
     );
 
     // The report was queued when the link was cut; it goes with the next session.
@@ -280,55 +303,41 @@ fn a_download_survives_a_cut_at_every_chunk_boundary<S: NewServer>() {
     w.connect(0);
     assert_eq!(
         reported(&w.server, &device),
-        vec![(ArtifactKind::Tables, 2, Outcome::Applied, Reason::None)]
+        vec![(ArtifactKind::Tables, 2, Outcome::Applied, NO_REASON)]
     );
 }
 
 fn a_trust_store_arrives_and_its_new_key_signs_the_next_artifact<S: NewServer>() {
     let mut w = World::<S>::new(1, ROOMY);
     let device = w.boats[0].device_id;
-    let public = |seed: &[u8; 32]| KeySigner::from_seed(*seed).public_key().to_vec();
-    let next = TrustStore {
-        version: 2,
-        release_keys: vec![
-            ReleaseKey {
-                id: RELEASE_KEY_ID,
-                pubkey: public(&RELEASE_SEED),
-            },
-            ReleaseKey {
-                id: NEW_KEY_ID,
-                pubkey: public(&NEW_SEED),
-            },
-        ],
-        min_serial: 1,
-        revoked_serials: vec![],
-        tls_roots: vec![],
-    };
-    let signed = SignedTrustStore::sign(&next, RELEASE_KEY_ID, &RELEASE_SEED);
-    fleet(&mut w.server, ArtifactKind::Trust, 2, &signed.to_bytes());
+    fleet(&mut w.server, ArtifactKind::Trust, 2, &store_with_new_key());
 
     w.connect(0);
     assert_eq!(w.boats[0].trust_version(), 2);
     assert_eq!(
         reported(&w.server, &device),
-        vec![(ArtifactKind::Trust, 2, Outcome::Applied, Reason::None)]
+        vec![(ArtifactKind::Trust, 2, Outcome::Applied, NO_REASON)]
     );
 
     // Signed by the key only the new store holds, offered in the same session.
     let tables = body(3000, 6);
-    let m = Manifest::sign_release(ArtifactKind::Tables, 2, &tables, NEW_KEY_ID, &NEW_SEED);
-    w.server.publish(m.clone(), tables.clone());
-    w.server.set_fleet(ArtifactKind::Tables, Some(2));
+    let m = signed_by(
+        test_identity::manifest_for(ArtifactKind::Tables, 2, &tables),
+        NEW_SEED,
+    );
+    w.server.publish(&m.signed, &tables);
+    w.server
+        .set_fleet(ArtifactKind::Tables, HARDWARE_ID, Some(2));
     w.deliver_deferred();
     assert_eq!(
         w.boats[0].sink().running(ArtifactKind::Tables),
-        Some(&(m, tables))
+        Some(&(m.manifest, tables))
     );
     assert_eq!(
         reported(&w.server, &device),
         vec![
-            (ArtifactKind::Tables, 2, Outcome::Applied, Reason::None),
-            (ArtifactKind::Trust, 2, Outcome::Applied, Reason::None),
+            (ArtifactKind::Tables, 2, Outcome::Applied, NO_REASON),
+            (ArtifactKind::Trust, 2, Outcome::Applied, NO_REASON),
         ]
     );
     assert!(w.server.alerts().is_empty());
@@ -342,26 +351,10 @@ fn a_trust_store_arrives_and_its_new_key_signs_the_next_artifact<S: NewServer>()
     assert!(offers(&out).is_empty());
 }
 
-/// Trust store version 2, holding the test release key and `NEW_KEY_ID`, signed.
-fn store_with_new_key() -> SignedTrustStore {
-    let public = |seed: &[u8; 32]| KeySigner::from_seed(*seed).public_key().to_vec();
-    let next = TrustStore {
-        version: 2,
-        release_keys: vec![
-            ReleaseKey {
-                id: RELEASE_KEY_ID,
-                pubkey: public(&RELEASE_SEED),
-            },
-            ReleaseKey {
-                id: NEW_KEY_ID,
-                pubkey: public(&NEW_SEED),
-            },
-        ],
-        min_serial: 1,
-        revoked_serials: vec![],
-        tls_roots: vec![],
-    };
-    SignedTrustStore::sign(&next, RELEASE_KEY_ID, &RELEASE_SEED)
+/// Trust store version 2, holding the test release key and the one of `NEW_SEED`, signed.
+fn store_with_new_key() -> Vec<u8> {
+    let next = test_identity::store_of(2, &[RELEASE_SEED, NEW_SEED]);
+    test_identity::sign_store(&next, &[RELEASE_SEED])
 }
 
 /// A boat offline through a key rotation is offered, at its next Hello, the store that adds
@@ -371,15 +364,14 @@ fn a_rotation_offered_at_once_lands_in_one_session<S: NewServer>() {
     let mut w = World::<S>::new(1, ROOMY);
     let device = w.boats[0].device_id;
     let tables = body(20_000, 8);
-    let m = Manifest::sign_release(ArtifactKind::Tables, 2, &tables, NEW_KEY_ID, &NEW_SEED);
-    w.server.publish(m.clone(), tables.clone());
-    w.server.set_fleet(ArtifactKind::Tables, Some(2));
-    fleet(
-        &mut w.server,
-        ArtifactKind::Trust,
-        2,
-        &store_with_new_key().to_bytes(),
+    let m = signed_by(
+        test_identity::manifest_for(ArtifactKind::Tables, 2, &tables),
+        NEW_SEED,
     );
+    w.server.publish(&m.signed, &tables);
+    w.server
+        .set_fleet(ArtifactKind::Tables, HARDWARE_ID, Some(2));
+    fleet(&mut w.server, ArtifactKind::Trust, 2, &store_with_new_key());
 
     let (sid, _, out) = handshake(&mut w.server, &mut w.boats[0]);
     assert_eq!(offers(&out).len(), 1);
@@ -391,24 +383,24 @@ fn a_rotation_offered_at_once_lands_in_one_session<S: NewServer>() {
     assert_eq!(w.boats[0].trust_version(), 2);
     assert_eq!(
         w.boats[0].sink().running(ArtifactKind::Tables),
-        Some(&(m, tables))
+        Some(&(m.manifest, tables))
     );
     assert_eq!(
         reported(&w.server, &device),
         vec![
-            (ArtifactKind::Tables, 2, Outcome::Applied, Reason::None),
-            (ArtifactKind::Trust, 2, Outcome::Applied, Reason::None),
+            (ArtifactKind::Tables, 2, Outcome::Applied, NO_REASON),
+            (ArtifactKind::Trust, 2, Outcome::Applied, NO_REASON),
         ]
     );
     assert!(w.server.alerts().is_empty(), "{:?}", w.server.alerts());
 }
 
-fn configuration_reaches_only_its_device<S: NewServer>() {
+fn a_pinned_configuration_reaches_only_its_device<S: NewServer>() {
     let mut w = World::<S>::new(2, ROOMY);
     let (mine, other) = (w.boats[0].device_id, w.boats[1].device_id);
     let config = body(900, 7);
-    let m = config_for(&mine, 2, &config);
-    w.server.publish(m.clone(), config.clone());
+    let m = release(ArtifactKind::Configuration, 2, &config);
+    w.server.publish(&m.signed, &config);
     w.server
         .set_device_artifact(&mine, ArtifactKind::Configuration, Some(2));
 
@@ -416,17 +408,12 @@ fn configuration_reaches_only_its_device<S: NewServer>() {
     w.connect(1);
     assert_eq!(
         w.boats[0].sink().running(ArtifactKind::Configuration),
-        Some(&(m, config))
+        Some(&(m.manifest, config))
     );
     assert!(w.boats[1].sink().applied().is_empty());
     assert_eq!(
         reported(&w.server, &mine),
-        vec![(
-            ArtifactKind::Configuration,
-            2,
-            Outcome::Applied,
-            Reason::None
-        )]
+        vec![(ArtifactKind::Configuration, 2, Outcome::Applied, NO_REASON)]
     );
     assert!(w.server.reports(&other).is_empty());
     assert!(w.server.alerts().is_empty());
@@ -435,8 +422,8 @@ fn configuration_reaches_only_its_device<S: NewServer>() {
 fn a_stale_fetch_gets_an_empty_chunk<S: NewServer>() {
     let mut w = World::<S>::new(1, ROOMY);
     let tables = body(5000, 8);
-    w.server
-        .publish(release(ArtifactKind::Tables, 2, &tables), tables);
+    let m = release(ArtifactKind::Tables, 2, &tables);
+    w.server.publish(&m.signed, &tables);
     w.connect(0);
     let sid = w.link(0).unwrap();
 
@@ -545,21 +532,20 @@ fn a_refusal_is_recorded_and_alerted<S: NewServer>() {
     let device = w.boats[0].device_id;
     let tables = body(4000, 10);
     // Signed by a key no boat trusts; the server does not check, the boat must.
-    let forged = Manifest::sign_release(
-        ArtifactKind::Tables,
-        2,
-        &tables,
-        RELEASE_KEY_ID,
-        &ROGUE_SEED,
+    let forged = signed_by(
+        test_identity::manifest_for(ArtifactKind::Tables, 2, &tables),
+        ROGUE_SEED,
     );
-    w.server.publish(forged, tables);
-    w.server.set_fleet(ArtifactKind::Tables, Some(2));
+    w.server.publish(&forged.signed, &tables);
+    w.server
+        .set_fleet(ArtifactKind::Tables, HARDWARE_ID, Some(2));
 
+    let reason: u32 = Refusal::ThresholdNotMet.code().into();
     w.connect(0);
     assert!(w.boats[0].sink().applied().is_empty());
     assert_eq!(
         reported(&w.server, &device),
-        vec![(ArtifactKind::Tables, 2, Outcome::Refused, Reason::Signature)]
+        vec![(ArtifactKind::Tables, 2, Outcome::Refused, reason)]
     );
     assert_eq!(
         w.server.alerts(),
@@ -568,8 +554,98 @@ fn a_refusal_is_recorded_and_alerted<S: NewServer>() {
             kind: ArtifactKind::Tables,
             version: 2,
             outcome: Outcome::Refused,
-            reason: Reason::Signature,
+            reason,
         }]
+    );
+}
+
+/// A default is for one hardware id: a boat of other hardware is offered nothing of it, at its
+/// Hello or later, even where its own hardware has none.
+fn a_default_for_other_hardware_is_not_offered<S: NewServer>() {
+    let mut w = World::<S>::new(1, ROOMY);
+    let b = body(3000, 14);
+    let theirs = for_other_hardware(ArtifactKind::Tables, 3, &b);
+    w.server.publish(&theirs.signed, &b);
+    w.server
+        .set_fleet(ArtifactKind::Tables, OTHER_HARDWARE, Some(3));
+    let (sid, _, out) = handshake(&mut w.server, &mut w.boats[0]);
+    assert!(offers(&out).is_empty());
+    w.server.disconnect(sid);
+    w.boats[0].disconnect();
+
+    let mine = fleet(&mut w.server, ArtifactKind::Tables, 2, &b);
+    w.connect(0);
+    let running = Some(&(mine.manifest, b));
+    assert_eq!(w.boats[0].sink().running(ArtifactKind::Tables), running);
+    w.server
+        .set_fleet(ArtifactKind::Tables, OTHER_HARDWARE, None);
+    w.server
+        .set_fleet(ArtifactKind::Tables, OTHER_HARDWARE, Some(3));
+    // What the boat applied is no longer wanted, so its Offer empties; nothing else is sent.
+    let sid = w.link(0).unwrap();
+    assert_eq!(
+        deferred_offers(&mut w.server),
+        BTreeMap::from([(sid, vec![vec![]])])
+    );
+}
+
+/// A configuration has a fleet default as every kind has.
+fn a_default_configuration_reaches_every_boat_of_its_hardware<S: NewServer>() {
+    let mut w = World::<S>::new(2, ROOMY);
+    let config = body(700, 15);
+    let m = fleet(&mut w.server, ArtifactKind::Configuration, 2, &config);
+    let running = (m.manifest, config);
+    for i in 0..2 {
+        w.connect(i);
+        assert_eq!(
+            w.boats[i].sink().running(ArtifactKind::Configuration),
+            Some(&running)
+        );
+    }
+}
+
+/// The registry may be wrong about a device's hardware. The device is not.
+fn a_boat_refuses_what_is_for_other_hardware<S: NewServer>() {
+    let mut w = World::<S>::new(1, ROOMY);
+    let device = w.boats[0].device_id;
+    let wrong = Registration {
+        hardware_id: OTHER_HARDWARE.into(),
+        ..test_identity::registration(&device, w.boats[0].public_key(), DeviceState::Active)
+    };
+    w.server.register(device, wrong);
+    let b = body(3000, 16);
+    let theirs = for_other_hardware(ArtifactKind::Firmware, 2, &b);
+    w.server.publish(&theirs.signed, &b);
+    w.server
+        .set_fleet(ArtifactKind::Firmware, OTHER_HARDWARE, Some(2));
+    w.connect(0);
+    assert!(w.boats[0].sink().applied().is_empty());
+    let reason = Refusal::WrongHardware.code().into();
+    assert_eq!(
+        reported(&w.server, &device),
+        vec![(ArtifactKind::Firmware, 2, Outcome::Refused, reason)]
+    );
+}
+
+/// The servers pass a reason on as it came, one they do not know included.
+fn a_reason_is_kept_as_the_device_sent_it<S: NewServer>() {
+    let mut w = World::<S>::new(1, ROOMY);
+    let device = w.boats[0].device_id;
+    let (sid, _, _) = handshake(&mut w.server, &mut w.boats[0]);
+    let report = Report {
+        kind: ArtifactKind::Tables as u32,
+        version: 2,
+        outcome: Outcome::Refused as u32,
+        reason: 4_000_000_000,
+    };
+    assert!(
+        !w.server
+            .on_message(sid, Envelope::of(Body::Report(report)))
+            .close
+    );
+    assert_eq!(
+        reported(&w.server, &device),
+        vec![(ArtifactKind::Tables, 2, Outcome::Refused, 4_000_000_000)]
     );
 }
 
@@ -593,11 +669,11 @@ fn a_big_download_leaves_the_durable_lane_alone<S: NewServer>() {
     w.settle();
     assert_eq!(
         w.boats[0].sink().running(ArtifactKind::Firmware),
-        Some(&(m, firmware))
+        Some(&(m.manifest, firmware))
     );
     assert_eq!(
         reported(&w.server, &device),
-        vec![(ArtifactKind::Firmware, 2, Outcome::Applied, Reason::None)]
+        vec![(ArtifactKind::Firmware, 2, Outcome::Applied, NO_REASON)]
     );
     for class in Class::ALL {
         assert_eq!(
@@ -629,12 +705,12 @@ fn a_deferred_apply_reports_later<S: NewServer>() {
     w.boats[0].finish_deferred(ArtifactKind::Firmware, 2, true);
     assert_eq!(
         w.boats[0].sink().running(ArtifactKind::Firmware),
-        Some(&(m, firmware))
+        Some(&(m.manifest, firmware))
     );
     w.connect(0);
     assert_eq!(
         reported(&w.server, &device),
-        vec![(ArtifactKind::Firmware, 2, Outcome::Applied, Reason::None)]
+        vec![(ArtifactKind::Firmware, 2, Outcome::Applied, NO_REASON)]
     );
 
     w.disconnect(0);
@@ -666,13 +742,13 @@ fn a_reboot_forgets_a_deferral<S: NewServer>() {
     w.boats[0].finish_deferred(ArtifactKind::Firmware, 2, true);
     assert_eq!(
         w.boats[0].sink().running(ArtifactKind::Firmware),
-        Some(&(m, firmware))
+        Some(&(m.manifest, firmware))
     );
     w.disconnect(0);
     w.connect(0);
     assert_eq!(
         reported(&w.server, &device),
-        vec![(ArtifactKind::Firmware, 2, Outcome::Applied, Reason::None)]
+        vec![(ArtifactKind::Firmware, 2, Outcome::Applied, NO_REASON)]
     );
 }
 
@@ -682,33 +758,30 @@ fn a_reboot_forgets_a_deferral<S: NewServer>() {
 fn a_cleared_pin_offers_nothing_older_than_what_was_applied<S: NewServer>() {
     let mut w = World::<S>::new(1, ROOMY);
     let device = w.boats[0].device_id;
-    fleet(&mut w.server, ArtifactKind::Tables, 3, &body(4000, 3));
+    let v3 = fleet(&mut w.server, ArtifactKind::Tables, 3, &body(4000, 3));
     let v5 = body(5000, 5);
     let pinned = release(ArtifactKind::Tables, 5, &v5);
-    w.server.publish(pinned.clone(), v5.clone());
+    w.server.publish(&pinned.signed, &v5);
     w.server
         .set_device_artifact(&device, ArtifactKind::Tables, Some(5));
 
     w.connect(0);
     assert_eq!(
         w.boats[0].sink().running(ArtifactKind::Tables),
-        Some(&(pinned, v5))
+        Some(&(pinned.manifest, v5))
     );
     w.server
         .set_device_artifact(&device, ArtifactKind::Tables, None);
     let sid = w.link(0).unwrap();
     let deferred = deferred_offers(&mut w.server);
-    let sent: Vec<&Manifest> = deferred.get(&sid).into_iter().flatten().flatten().collect();
-    assert!(
-        sent.iter().all(|m| m.version != 3),
-        "version 3 offered: {sent:?}"
-    );
+    let sent: Vec<&Vec<u8>> = deferred.get(&sid).into_iter().flatten().flatten().collect();
+    assert!(!sent.contains(&&v3.signed), "version 3 offered");
     // The boat takes the session's next Offers too, and refuses nothing.
     w.pump(0);
     assert!(w.server.alerts().is_empty(), "{:?}", w.server.alerts());
     assert_eq!(
         reported(&w.server, &device),
-        vec![(ArtifactKind::Tables, 5, Outcome::Applied, Reason::None)]
+        vec![(ArtifactKind::Tables, 5, Outcome::Applied, NO_REASON)]
     );
 }
 
@@ -721,11 +794,15 @@ sl_sim::every_server! {
     a_boat_downloads_applies_and_reports,
     a_download_survives_a_cut_at_every_chunk_boundary,
     a_trust_store_arrives_and_its_new_key_signs_the_next_artifact,
-    configuration_reaches_only_its_device,
+    a_pinned_configuration_reaches_only_its_device,
     a_stale_fetch_gets_an_empty_chunk,
     a_fetch_before_active_closes,
     a_fetch_or_a_report_ends_the_resync_window,
     a_refusal_is_recorded_and_alerted,
+    a_default_for_other_hardware_is_not_offered,
+    a_default_configuration_reaches_every_boat_of_its_hardware,
+    a_boat_refuses_what_is_for_other_hardware,
+    a_reason_is_kept_as_the_device_sent_it,
     a_big_download_leaves_the_durable_lane_alone,
     a_deferred_apply_reports_later,
 }

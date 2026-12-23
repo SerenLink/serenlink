@@ -3,8 +3,9 @@ mod common;
 use common::*;
 use sha2::{Digest, Sha256};
 use sl_proto::auth::{Signer, auth_message};
-use sl_proto::identity::verify_identity;
 use sl_proto::ids::Class;
+use sl_proto::v2::identity::{Challenged, verify_identity};
+use sl_proto::v2::trust::TrustStore;
 use sl_proto::wire::{Auth, Body, Challenge, DeviceState, Envelope, Resync};
 use sl_server_core::machine::{Config, Output};
 use sl_server_core::store::{CommitKind, EpochReason, Outcome, StoreError};
@@ -698,17 +699,20 @@ fn the_challenge_proves_the_identity_for_this_channel() {
     core.take_outputs();
     core.on_loaded(DEVICE, Ok(Some(record(DeviceState::Active))));
     let challenge = challenge_sent(&core.take_outputs(), 1);
-    let store = test_identity::trust_store().open_baseline().unwrap();
+    let store = TrustStore::open_baseline(&test_identity::trust_store()).unwrap();
     let nonce: [u8; 32] = challenge.nonce.as_slice().try_into().unwrap();
     let check = |binding: &[u8; 32], host: &str| {
         verify_identity(
             &store,
             &challenge.identity_cert,
             &challenge.identity_sig,
-            binding,
-            &nonce,
-            &DEVICE,
-            host,
+            &Challenged {
+                binding,
+                nonce: &nonce,
+                device_id: &DEVICE,
+                hostname: host,
+                hardware_id: test_identity::HARDWARE_ID,
+            },
         )
     };
     assert_eq!(check(&[0xB1; 32], HOST), Ok(()));

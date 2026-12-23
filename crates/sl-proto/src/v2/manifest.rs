@@ -21,13 +21,9 @@ pub const MAX_MANIFEST_BYTES: usize = 32 * 1024;
 pub const MAX_HARDWARE_ID_LEN: usize = 64;
 pub const MAX_PROTOCOL_VERSIONS: usize = 16;
 
-/// The largest body a manifest of `kind` may describe: v1's limits, except a trust store,
-/// which v2 makes larger.
+/// The largest body a manifest of `kind` may describe.
 pub fn max_body(kind: ArtifactKind) -> u64 {
-    match kind {
-        ArtifactKind::Trust => super::trust::MAX_TRUST_STORE_BYTES as u64,
-        other => other.max_size(),
-    }
+    kind.max_size()
 }
 
 pub fn role_for(kind: ArtifactKind) -> Roles {

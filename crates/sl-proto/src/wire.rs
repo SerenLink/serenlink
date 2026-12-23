@@ -2,7 +2,6 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::artifact::Manifest;
 use sha2::{Digest, Sha256};
 
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -59,11 +58,11 @@ pub enum Body {
 /// Server → device: the artifacts the device should have, each newer than what its Hello
 /// said it runs. A later `Offer` replaces this one; an empty one means stop.
 ///
+/// Tag 1 is retired and must not be reused: it held format 1 manifests.
+///
 /// **Floor** (spec 5.1): frozen from M6; an old device must always be able to read it.
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct Offer {
-    #[prost(message, repeated, tag = "1")]
-    pub manifests: Vec<Manifest>,
     /// Signed release manifests (`v2::manifest`), as their COSE bytes.
     #[prost(bytes = "vec", repeated, tag = "2")]
     pub signed: Vec<Vec<u8>>,
@@ -98,7 +97,8 @@ pub struct Chunk {
     pub bytes: Vec<u8>,
 }
 
-/// Device → server: what became of an artifact (`Outcome`, and a `Reason` unless applied).
+/// Device → server: what became of an artifact: an `Outcome`, and why unless applied. `reason`
+/// is a `v2::refusal::Refusal` code when refused, and an `artifact::Reason` when failed.
 ///
 /// **Floor** (spec 5.1): frozen from M6; an old device must always be able to read it.
 #[derive(Clone, PartialEq, prost::Message)]
