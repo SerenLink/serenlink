@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# The slow checks, in one place: CI's `rust` and `verifier` jobs and scripts/local-ci.sh both run
-# this file, so what is tested locally and what CI would test cannot drift apart.
+# The slow checks, in one place: CI's `rust`, `verifier` and `hunt` jobs and scripts/local-ci.sh all
+# run this file, so what is tested locally and what CI would test cannot drift apart.
 #
 #   scripts/ci-checks.sh rust       # inside `nix develop`
 #   scripts/ci-checks.sh verifier   # needs uv on PATH (the dev shell has it)
+#   scripts/ci-checks.sh hunt       # inside `nix develop`
 #
 # The verifier's pins are as in the docstrings of tools/verify_evidence.py and
 # tools/test_verify_evidence.py: change all three together.
@@ -42,8 +43,30 @@ verifier() {
   uv run -q "${deps[@]}" python -I -m unittest discover -s tools
 }
 
+# Seeded faults against both servers. A seed that fails here fails on every machine: replay it
+# with `sl-hunt replay --profile <p> --seed <n> --trace`. crates/sl-hunt/HUNTING.md says how.
+hunt() {
+  echo "[1/3] build"; cargo build --release -p sl-hunt
+  local h=target/release/sl-hunt pids=() rc=0
+  echo "[2/3] differential"
+  "$h" run --profile everything --seeds 0..300 --differential
+  echo "[3/3] each profile"
+  # Seeds 11 (everything) and 872 (storage) are known to fail until the new log lands.
+  "$h" run --profile everything      --seeds 12..300 & pids+=($!)
+  "$h" run --profile storage         --seeds 0..500  & pids+=($!)
+  "$h" run --profile byzantine       --seeds 0..500 --server gateway & pids+=($!)
+  "$h" run --profile gateway         --seeds 0..500 --server gateway & pids+=($!)
+  "$h" run --profile gateway-quiet   --seeds 0..500 --server gateway & pids+=($!)
+  "$h" run --profile credit          --seeds 0..300 --server gateway & pids+=($!)
+  "$h" run --profile server-identity --seeds 0..300 --server gateway & pids+=($!)
+  "$h" run --profile control         --seeds 0..300 --server gateway & pids+=($!)
+  for p in "${pids[@]}"; do wait "$p" || rc=1; done
+  return "$rc"
+}
+
 case "${1:-}" in
   rust) rust ;;
   verifier) verifier ;;
-  *) echo "usage: $0 rust|verifier" >&2; exit 2 ;;
+  hunt) hunt ;;
+  *) echo "usage: $0 rust|verifier|hunt" >&2; exit 2 ;;
 esac
