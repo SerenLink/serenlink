@@ -30,8 +30,9 @@ flowchart LR
 | --- | --- | --- | --- |
 | `sl-proto` | everywhere (`no_std`) | session messages (protobuf), signed objects (COSE over deterministic CBOR), block codec, frames, Merkle log and receipt verification | v1 ported; format 2 is milestone M1 |
 | `sl-core` | device (`no_std`) | durable log (the queue), recorder (5 s seals, 60 s frames, record on change with heartbeat), upload session, control lane, trust store | v1 ported; format 2 is M2 |
-| `sl-server-core` | server (sans-IO) | the server half of the protocol as a pure state machine over a storage trait, with an in-memory store | M2, from the v2 gateway core |
-| `sl-sim`, `sl-hunt` | CI | reference server, simulated fleet, seeded fault-finding with invariants and a shrinker | M2 |
+| `sl-server-core` | server (sans-IO) | the server half of the protocol as a pure state machine over a storage trait, with an in-memory store | ported from v2, on protocol 1; protocol 2 is M2 |
+| `sl-sim` | CI | reference server, a second statement of the protocol, and the simulated boat | ported from v2, on protocol 1; protocol 2 is M2 |
+| `sl-hunt` | CI | seeded fault-finding against both servers, with invariants, a differential and a shrinker | ported from v2, on protocol 1; protocol 2 is M2 |
 | `sl-plugin` | the boat's Pi, inside SignalK | `wasm32-wasip1` shell around `sl-core`: SignalK deltas in, TLS upload out | M2 |
 | `sl-verify` + Python verifier | anywhere | check evidence from a pinned trust root; the Python one shares no code with Rust | M1 (Python), M5 (Rust CLI) |
 | `sl-firmware` | appliance | ESP32-S3 shell around `sl-core` | M7 |

@@ -16,14 +16,17 @@ IPs, personal names, ops detail, production data, keys. CI's public guard checks
 | --- | --- |
 | `crates/sl-proto` | wire types, codecs, signed objects (`no_std`). Format v2 lands in `sl_proto::v2` |
 | `crates/sl-core` | device engine: durable log, recorder, session, control lane, trust (`no_std`) |
+| `crates/sl-server-core` | the server half of the protocol as a sans-IO state machine, the store contract, an in-memory store |
+| `crates/sl-sim` | the reference server and the simulated boat, for tests |
+| `crates/sl-hunt` | seeded faults against both servers, an oracle, a shrinker; `crates/sl-hunt/HUNTING.md` is its manual |
 | `docs/specs/` | designs. `2026-12-04-format-and-trust-v2-design.md` is the format contract |
 | `docs/plans/` | implementation plans; each task is one Project issue |
 | `docs/adr/` | decisions on formats, trust and protocol (MADR short form) |
 | `docs/architecture.md` | how the units fit, and how this repo relates to the private server |
 | `scripts/` | `scripts/check-public.sh`, `scripts/check-agent-docs.py`, `scripts/project.py` (the Project from the CLI), `scripts/local-ci.sh` (CI's slow checks, run here) |
 
-Coming, as their milestone starts: `sl-server-core` (sans-IO server), `sl-sim` and `sl-hunt`,
-`sl-plugin` (SignalK WASM), `sl-verify`, and the independent Python verifier under tools/.
+Coming, as their milestone starts: `sl-plugin` (SignalK WASM), `sl-verify`, and the independent
+Python verifier under tools/.
 
 ## Commands
 
@@ -36,6 +39,7 @@ nix develop -c cargo nextest run --workspace --features sl-core/zstd
 nix develop -c cargo test --doc --workspace --features sl-core/zstd   # nextest skips doctests
 nix develop -c cargo check --no-default-features -p sl-proto -p sl-core   # must stay no_std
 nix develop -c scripts/ci-checks.sh verifier   # the independent verifier on the vectors
+nix develop -c scripts/ci-checks.sh hunt       # seeded faults against both servers
 nix shell --inputs-from . nixpkgs#cddl -c crates/sl-proto/cddl/check.sh   # the vectors against the CDDL
 scripts/local-ci.sh   # before each push: all the slow checks on HEAD, then signs it so CI skips them
 scripts/check-public.sh            # set PUBLIC_GUARD_PATTERNS for the private patterns
