@@ -407,11 +407,16 @@ impl<S: ProtocolServer> Driver<S> {
         self.step(index, "Heal", |d| d.heal())
     }
 
-    /// The blocks of every quarantined frame that opens under its device's key.
+    /// The blocks of every quarantined frame that opens under its device's key and was signed
+    /// for another epoch than the server's current one. A frame of the current epoch that opens
+    /// belonged in `stored`: a server that set it aside has not taken it, whatever it calls it.
+    /// A row does not say which epoch it arrived under, so one set aside before the epoch last
+    /// changed does count.
     fn quarantined_blocks(&self) -> BTreeMap<DevKey, [Vec<BlockKey>; 3]> {
         self.devices
             .iter()
             .map(|d| {
+                let current = self.server.epoch(&d.device_id);
                 let blocks = Class::ALL.map(|class| {
                     if self.server.quarantined(&d.device_id, class) == 0 {
                         return Vec::new();
@@ -421,7 +426,9 @@ impl<S: ProtocolServer> Driver<S> {
                         .iter()
                         .filter(|row| row.status != FrameStatus::Stored)
                         .filter_map(|row| frame::open(&row.frame, &d.public_key()).ok())
-                        .filter(|opened| opened.header.class == class)
+                        .filter(|opened| {
+                            opened.header.class == class && Some(opened.header.epoch) != current
+                        })
                         .flat_map(|opened| opened.blocks)
                         .map(|block| (block.first_seq, frame::block_hash(&block.encoded)))
                         .collect()
