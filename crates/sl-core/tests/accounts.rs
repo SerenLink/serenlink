@@ -186,7 +186,8 @@ impl Device {
                         .extend(gaps.map(|gap| Dated { end_boot, gap }));
                 }
                 self.log
-                    .mark_sent(class, sent.first_seq + u64::from(sent.count));
+                    .mark_sent(class, sent.first_seq + u64::from(sent.count))
+                    .unwrap();
             }
         }
         let next = self.log.next_seq(class);

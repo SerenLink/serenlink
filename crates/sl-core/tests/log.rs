@@ -276,7 +276,7 @@ fn a_new_epoch_clears_the_marks_and_resends_from_the_start() {
     let mut log = open(MemStorage::new(10_000));
     fill(&mut log, Class::P0, 3);
     log.ack(Class::P0, 3, 1).unwrap();
-    log.mark_sent(Class::P0, 2);
+    log.mark_sent(Class::P0, 2).unwrap();
     assert_eq!(unsent(&mut log, Class::P0), [2]);
 
     log.set_epoch([4; 16]).unwrap();
@@ -831,7 +831,7 @@ fn the_send_cursor_walks_forward_and_rewinds() {
         [0, 1, 2],
         "asking moves nothing"
     );
-    log.mark_sent(Class::P1, 2);
+    log.mark_sent(Class::P1, 2).unwrap();
     assert_eq!(unsent(&mut log, Class::P1), [2]);
     log.rewind(Class::P1, 1).unwrap();
     assert_eq!(unsent(&mut log, Class::P1), [1, 2]);
@@ -883,7 +883,7 @@ fn a_header_that_rots_at_run_time_is_noted_and_holds_the_trim() {
         assert_eq!(unsent(&mut log, Class::P1), left);
         assert_eq!(log.undeclared(), [lost(3 * n, 3)]);
 
-        log.mark_sent(Class::P1, 9);
+        log.mark_sent(Class::P1, 9).unwrap();
         log.ack(Class::P1, 9, 9).unwrap();
         assert_eq!(log.backed_up_next(Class::P1), 3 * n, "held at the loss");
         let (mut log, corrupt) = reopen(log.into_storage());

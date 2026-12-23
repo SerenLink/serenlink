@@ -1,11 +1,15 @@
 mod common;
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use common::keys;
 use sl_core::framer::Limits;
 use sl_core::log::DurableLog;
 use sl_core::mem_storage::MemStorage;
 use sl_core::record::HEADER_LEN;
 use sl_core::session::{Phase, Session, SessionConfig, SessionError};
+use sl_core::storage::{Storage, StorageError};
 use sl_proto::artifact::ArtifactKind;
 use sl_proto::auth::{KeySigner, Signer, auth_message, verify};
 use sl_proto::compress::Compression;
@@ -1550,4 +1554,184 @@ fn the_session_lets_control_messages_pass() {
     fresh(&mut s, &mut log);
     assert_eq!(s.on_message(offer(), &mut log), Ok(vec![]));
     assert_eq!(s.on_message(chunk(), &mut log), Ok(vec![]));
+}
+
+/// Storage in which one read fails: of those made while `armed`, the one `left` counts down to.
+struct OneBadRead {
+    mem: MemStorage,
+    armed: Rc<Cell<bool>>,
+    left: Cell<u32>,
+}
+
+impl Storage for OneBadRead {
+    fn capacity(&self) -> u64 {
+        self.mem.capacity()
+    }
+    fn start(&self, class: Class) -> u64 {
+        self.mem.start(class)
+    }
+    fn end(&self, class: Class) -> u64 {
+        self.mem.end(class)
+    }
+    fn append(&mut self, class: Class, data: &[u8]) -> Result<(), StorageError> {
+        self.mem.append(class, data)
+    }
+    fn read(&self, class: Class, offset: u64, buf: &mut [u8]) -> Result<(), StorageError> {
+        if self.armed.get() && self.left.get() > 0 {
+            self.left.set(self.left.get() - 1);
+            if self.left.get() == 0 {
+                return Err(StorageError::Io);
+            }
+        }
+        self.mem.read(class, offset, buf)
+    }
+    fn trim_front(&mut self, class: Class, new_start: u64) -> Result<(), StorageError> {
+        self.mem.trim_front(class, new_start)
+    }
+    fn truncate(&mut self, class: Class, new_end: u64) -> Result<(), StorageError> {
+        self.mem.truncate(class, new_end)
+    }
+    fn read_meta(&self, slot: usize) -> Result<Option<Vec<u8>>, StorageError> {
+        self.mem.read_meta(slot)
+    }
+    fn write_meta(&mut self, slot: usize, data: &[u8]) -> Result<(), StorageError> {
+        self.mem.write_meta(slot, data)
+    }
+}
+
+/// A backlog goes to a server that acknowledges every frame and gives its charge back, while the
+/// `fail_at`th read of the polls fails, and only that one. A frame built before the fault has
+/// spent its credit, so it must go: P0 here runs out of credit in its first poll, and would
+/// otherwise wait for an Ack that cannot come. Returns whether there was such a read.
+fn deliver_with_one_bad_read(fail_at: u32, rotted: bool) -> bool {
+    const RECORDS: [u64; 3] = [12, 3, 0];
+    let armed = Rc::new(Cell::new(false));
+    let storage = OneBadRead {
+        mem: MemStorage::new(1 << 20),
+        armed: armed.clone(),
+        left: Cell::new(fail_at),
+    };
+    let (mut log, _) = DurableLog::open(storage).unwrap();
+    for class in Class::ALL {
+        for k in 0..RECORDS[class.index()] {
+            log.append(class, BOOT, 0, 1, &block(k as u8)).unwrap();
+        }
+    }
+    if rotted {
+        // In the block of P0's sixth record.
+        let at = log.storage().start(Class::P0)
+            + log.storage().end(Class::P0) / RECORDS[0] * 5
+            + HEADER_LEN as u64
+            + 10;
+        log.storage_mut().mem.corrupt(Class::P0, at);
+    }
+    let mut s = Session::new(
+        SessionConfig {
+            limits: Limits {
+                max_records: 2,
+                ..Limits::default()
+            },
+            ..cfg()
+        },
+        KeySigner::from_seed([5; 32]),
+        keys::store(1, &[]),
+    );
+    s.on_connected(&log, [0xB1; 32], 0).unwrap();
+    s.on_message(challenge(), &mut log).unwrap();
+    let (blank, _) = DurableLog::open(MemStorage::new(1 << 20)).unwrap();
+    s.on_message(welcome(&blank, EPOCH, ACTIVE, [0; 3], [0; 3]), &mut log)
+        .unwrap();
+    for class in Class::ALL {
+        s.on_message(credit(class, 2 * CHARGE), &mut log).unwrap();
+    }
+
+    let mut faults = 0;
+    let mut arrived = [const { Vec::new() }; 3];
+    let mut mark = [0; 3];
+    for _ in 0..40 {
+        armed.set(true);
+        let polled = s.poll(&mut log, LATER);
+        armed.set(false);
+        let sent = match polled {
+            Ok(sent) => frames(sent),
+            Err(e) => {
+                assert_eq!(e, StorageError::Io);
+                faults += 1;
+                continue;
+            }
+        };
+        for frame in sent {
+            let i = frame.class as usize;
+            assert_eq!(frame.cursor_seq, Some(mark[i]), "read {fail_at}");
+            mark[i] = frame.end_seq;
+            arrived[i].extend(frame.first_seq..frame.end_seq);
+            let ack = Ack {
+                class: frame.class,
+                committed_next: frame.end_seq,
+                backed_up_next: 0,
+                check: Vec::new(),
+            };
+            s.on_message(Envelope::of(Body::Ack(ack.with_check())), &mut log)
+                .unwrap();
+            s.on_message(credit(Class::ALL[i], CHARGE), &mut log)
+                .unwrap();
+        }
+    }
+    for class in Class::ALL {
+        let whole: Vec<u64> = (0..RECORDS[class.index()])
+            .filter(|seq| !(rotted && class == Class::P0 && *seq == 5))
+            .collect();
+        assert_eq!(arrived[class.index()], whole, "read {fail_at}, {class:?}");
+    }
+    let undeclared = log.undeclared().len();
+    assert_eq!(undeclared, usize::from(rotted), "read {fail_at}");
+    let met = log.storage().left.get() == 0;
+    assert_eq!(faults, u32::from(met), "read {fail_at}: reported once");
+    met
+}
+
+#[test]
+fn one_failed_read_in_a_poll_costs_no_frame_and_is_reported() {
+    for rotted in [false, true] {
+        let reads = (1..)
+            .take_while(|n| deliver_with_one_bad_read(*n, rotted))
+            .count();
+        assert!(reads > 100, "{reads} reads");
+    }
+}
+
+#[test]
+fn a_fault_met_after_a_frame_was_built_outlives_the_connection() {
+    let armed = Rc::new(Cell::new(false));
+    let storage = |left| OneBadRead {
+        mem: MemStorage::new(1 << 20),
+        armed: armed.clone(),
+        left: Cell::new(left),
+    };
+    let mut held_back = 0;
+    for fail_at in 1..60 {
+        let (mut log, _) = DurableLog::open(storage(fail_at)).unwrap();
+        for k in 0..3 {
+            log.append(Class::P0, BOOT, 0, 1, &block(k)).unwrap();
+        }
+        let mut s = session();
+        s.on_connected(&log, [0xB1; 32], 0).unwrap();
+        s.on_message(challenge(), &mut log).unwrap();
+        let (blank, _) = DurableLog::open(MemStorage::new(1 << 20)).unwrap();
+        s.on_message(welcome(&blank, EPOCH, ACTIVE, [0; 3], [0; 3]), &mut log)
+            .unwrap();
+        s.on_message(credit(Class::P0, 10 * CHARGE), &mut log)
+            .unwrap();
+        armed.set(true);
+        let first = s.poll(&mut log, LATER);
+        armed.set(false);
+        if log.storage().left.get() == 0 && first.is_ok() {
+            held_back += 1;
+            assert!(!first.unwrap().is_empty());
+            s.on_disconnected();
+            assert_eq!(s.poll(&mut log, LATER), Err(StorageError::Io));
+            assert_eq!(s.poll(&mut log, LATER), Ok(Vec::new()));
+        }
+    }
+    assert!(held_back > 0);
 }

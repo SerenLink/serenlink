@@ -168,7 +168,7 @@ fn rot_found_at_run_time_blocks_the_trim_until_declared() {
 
     // Upload what reads: frames 0 and 2. The server's marks pass the rotted frame.
     while let Some(frame) = peek(&mut log, Class::P1) {
-        log.mark_sent(Class::P1, frame.end_seq());
+        log.mark_sent(Class::P1, frame.end_seq()).unwrap();
     }
     let rot = LostRange {
         class: Class::P1,
@@ -322,7 +322,7 @@ fn a_header_that_rots_at_run_time_is_found_by_the_upload_scan() {
     log.storage_mut().corrupt(Class::P2, newest + 20);
 
     while let Some(frame) = peek(&mut log, Class::P2) {
-        log.mark_sent(Class::P2, frame.end_seq());
+        log.mark_sent(Class::P2, frame.end_seq()).unwrap();
     }
     assert_eq!(
         log.undeclared(),
@@ -390,7 +390,7 @@ fn rot_that_grows_past_a_declared_range_is_declared_before_it_is_trimmed() {
     // B's header rots. The scan steps past it to C, which waits for credit.
     log.storage_mut().corrupt(Class::P1, frame + 20);
     let a = peek(&mut log, Class::P1).unwrap();
-    log.mark_sent(Class::P1, a.end_seq());
+    log.mark_sent(Class::P1, a.end_seq()).unwrap();
     let c = peek(&mut log, Class::P1).unwrap();
     assert_eq!(c.first_seq, 2);
     let mut rec = eager(1);
@@ -403,7 +403,7 @@ fn rot_that_grows_past_a_declared_range_is_declared_before_it_is_trimmed() {
     let d = peek(&mut log, Class::P1).unwrap();
     assert_eq!(d.first_seq, 3);
     assert!(!log.undeclared().is_empty(), "C's loss is noted");
-    log.mark_sent(Class::P1, d.end_seq());
+    log.mark_sent(Class::P1, d.end_seq()).unwrap();
     rec.tick(2, &mut log, &mut sealed).unwrap();
     log.ack(Class::P1, 4, 4).unwrap();
     assert!(
@@ -1077,7 +1077,7 @@ fn a_rot_met_twice_is_noted_once() {
     log.storage_mut()
         .corrupt(Class::P1, at(1, 100) + HEADER_LEN as u64 + 10);
     let first = peek(&mut log, Class::P1).unwrap();
-    log.mark_sent(Class::P1, first.end_seq());
+    log.mark_sent(Class::P1, first.end_seq()).unwrap();
     // The cursor stays where it is, so the next read meets the same rotted frame again.
     assert_eq!(peek(&mut log, Class::P1).unwrap().first_seq, 2);
     assert_eq!(peek(&mut log, Class::P1).unwrap().first_seq, 2);
@@ -1094,7 +1094,7 @@ fn equal_ranges_in_different_classes_are_different_losses() {
         log.storage_mut()
             .corrupt(class, at(1, 100) + HEADER_LEN as u64 + 10);
         while let Some(frame) = peek(&mut log, class) {
-            log.mark_sent(class, frame.end_seq());
+            log.mark_sent(class, frame.end_seq()).unwrap();
         }
     }
     let mut undeclared = log.undeclared();
@@ -1113,7 +1113,7 @@ fn a_stale_copy_between_contiguous_frames_loses_nothing() {
     log.append(Class::P1, 1, 0, 1, &[1; 100]).unwrap();
 
     let first = peek(&mut log, Class::P1).unwrap();
-    log.mark_sent(Class::P1, first.end_seq());
+    log.mark_sent(Class::P1, first.end_seq()).unwrap();
     let second = peek(&mut log, Class::P1).unwrap();
     assert_eq!(second.first_seq, 1);
     assert!(log.undeclared().is_empty(), "no sequence number is missing");
@@ -1178,7 +1178,7 @@ fn trimming_one_class_keeps_the_rot_of_another() {
     log.storage_mut()
         .corrupt(Class::P1, at(1, 100) + HEADER_LEN as u64 + 10);
     while let Some(frame) = peek(&mut log, Class::P1) {
-        log.mark_sent(Class::P1, frame.end_seq());
+        log.mark_sent(Class::P1, frame.end_seq()).unwrap();
     }
     log.ack(Class::P2, 4, 4).unwrap();
     assert_eq!(log.undeclared(), [range(Class::P1, 1, 1)]);
@@ -1193,7 +1193,7 @@ fn removing_a_rotted_frame_removes_its_loss() {
     log.storage_mut()
         .corrupt(Class::P1, at(1, 100) + HEADER_LEN as u64 + 10);
     while let Some(frame) = peek(&mut log, Class::P1) {
-        log.mark_sent(Class::P1, frame.end_seq());
+        log.mark_sent(Class::P1, frame.end_seq()).unwrap();
     }
     assert_eq!(log.undeclared().len(), 1);
     // The frame ends exactly where the removal does: nothing of it is left to declare.
