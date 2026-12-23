@@ -2668,6 +2668,16 @@ In parallel: `nix develop -c scripts/ci-checks.sh rust`, `verifier`, `hunt`; `ni
 git add -A && git commit -m "sl-proto: v1 is gone and format 2 is the crate"
 ```
 
+> **Amended 2026-12-23 (#171).** What was built differs from the steps above in these points.
+>
+> 1. *Tests ported first.* Some rules that format 2 keeps were held only by v1's `tests/block.rs`. `v2_block.rs` now has them: samples of one signal share a column, the record limit counts every kind of record, a column over the limit is refused before its samples are read, a count or length over the bytes left is refused, and so is a Bool over 1. `v2_frame.rs` has what the chain hash depends on. `hunt_primitives.rs` stays, with its block test on format 2's `Block`, and gains `no_compression_is_the_identity`.
+> 2. *Deleted with no equivalent*, because the code they tested is gone: `v1_decompression_has_no_window_limit`, `a_block_is_empty_until_it_holds_a_record` (`is_empty`) and `a_column_reports_its_signal` (accessors; format 2's fields are public).
+> 3. *`compress.rs`* loses v1's `decompress`, which took several zstd frames and any window. The strict `decompress_one` takes its name and is public, so sl-hunt's decode tests now exercise the path that frames use.
+> 4. *Commits.* The move is a commit of its own, renames only. So that it builds, `lib.rs` keeps `v2` as a list of re-exports for that one commit.
+> 5. *Step 3's grep* also lists `sl-hunt`'s `OldProtocol` fault (`op.rs`, `driver.rs`: a device that speaks only protocol 1) and a comment in `sl-sim/tests/control.rs` that names `Batch`. Both are right as they stand. Of the signed strings it lists only `Challenge`'s, `serenlink-server-v1`: `Auth`'s ends in `v2`, and format 2's certificates are COSE objects with no such string.
+> 6. *Documents.* `crates/sl-proto/vectors/README.md` and `.claude/rules/protocol.md` name no path that moved, so neither changes. The finding ADV-002 says that the `block.rs` it cites is v1's.
+> 7. *Comments* that named a section of the old design now name the new one where that is certain: `control.rs` (its first line), `wire.rs` (`Challenge`), `device_cert.rs`.
+
 ---
 
 ### Task 13: Close the slice
