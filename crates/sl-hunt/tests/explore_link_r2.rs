@@ -101,8 +101,14 @@ fn driver(capacity: u64, grant: Option<u64>) -> Driver {
     if let Some(g) = grant {
         d.server = RefServer::new(HOSTNAME, [g; 3]);
         for dev in &d.devices {
-            d.server
-                .register(dev.device_id, dev.public_key(), DeviceState::Active);
+            d.server.register(
+                dev.device_id,
+                sl_server_core::test_identity::registration(
+                    &dev.device_id,
+                    dev.public_key(),
+                    DeviceState::Active,
+                ),
+            );
         }
     }
     d

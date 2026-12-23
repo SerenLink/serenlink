@@ -305,8 +305,14 @@ fn driver_with_grant(grant: u64, devices: usize) -> Driver {
     let mut d = Driver::new(devices, 64 << 20, true);
     d.server = RefServer::new(HOSTNAME, [grant; 3]);
     for dev in &d.devices {
-        d.server
-            .register(dev.device_id, dev.public_key(), DeviceState::Active);
+        d.server.register(
+            dev.device_id,
+            sl_server_core::test_identity::registration(
+                &dev.device_id,
+                dev.public_key(),
+                DeviceState::Active,
+            ),
+        );
     }
     d
 }

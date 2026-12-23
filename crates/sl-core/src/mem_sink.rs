@@ -2,7 +2,8 @@
 //! failures, power cuts and corruption.
 use alloc::vec::Vec;
 
-use sl_proto::artifact::{ArtifactKind, Manifest};
+use sl_proto::artifact::ArtifactKind;
+use sl_proto::v2::manifest::Manifest;
 
 use crate::sink::{ApplyResult, ArtifactSink, SinkError};
 
@@ -64,10 +65,7 @@ impl MemSink {
 
     /// The last artifact of `kind` applied.
     pub fn running(&self, kind: ArtifactKind) -> Option<&(Manifest, Vec<u8>)> {
-        self.applied
-            .iter()
-            .rev()
-            .find(|(m, _)| m.kind() == Some(kind))
+        self.applied.iter().rev().find(|(m, _)| m.kind == kind)
     }
 
     /// The manifest of the partial (or verified, deferred) download held for `kind`.
@@ -78,10 +76,7 @@ impl MemSink {
     /// After a `Deferred`: make the partial for `m` active, as the shell does once its gates
     /// open. False if no partial for `m` is held.
     pub fn apply_now(&mut self, m: &Manifest) -> bool {
-        let Some(kind) = m.kind() else {
-            return false;
-        };
-        let slot = &mut self.partial[kind.index()];
+        let slot = &mut self.partial[m.kind.index()];
         if slot.as_ref().is_none_or(|(held, _)| held != m) {
             return false;
         }
@@ -100,8 +95,7 @@ impl ArtifactSink for MemSink {
     }
 
     fn begin(&mut self, m: &Manifest) -> Result<(), SinkError> {
-        let kind = m.kind().ok_or(SinkError::Io)?;
-        self.partial[kind.index()] = Some((m.clone(), Vec::new()));
+        self.partial[m.kind.index()] = Some((m.clone(), Vec::new()));
         Ok(())
     }
 

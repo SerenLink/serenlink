@@ -3,21 +3,25 @@
 mod common;
 
 use common::{DEVICE, GRANT, HOST, commit_all, record, sent, signer, with_config};
-use sl_proto::artifact::{ArtifactKind, MAX_CHUNK, Manifest, Outcome, Reason};
+use sl_proto::artifact::{ArtifactKind, MAX_CHUNK, Outcome};
 use sl_proto::auth::{Signer, auth_message};
+use sl_proto::v2::manifest::Manifest;
+use sl_proto::v2::refusal::Refusal;
 use sl_proto::wire::{Auth, Body, Chunk, DeviceState, Envelope, Fetch, Hello, Offer, Report};
 use sl_server_core::entropy::CounterEntropy;
 use sl_server_core::machine::{Config, Core, Output};
 use sl_server_core::mem_store::MemStore;
 use sl_server_core::store::{
-    ArtifactReport, ArtifactSet, CommitRequest, CommitResult, DeviceRecord, Store, StoreError,
-    TestStore,
+    ArtifactReport, ArtifactSet, CommitRequest, CommitResult, DeviceRecord, Fleet, Published,
+    Registration, Store, StoreError, TestStore,
 };
 use sl_server_core::sync_gateway::{SyncGateway, Witness};
-use sl_server_core::test_identity::{self, RELEASE_KEY_ID, RELEASE_SEED};
+use sl_server_core::test_identity::{self, HARDWARE_ID, RELEASE_SEED, registration};
 use sl_server_core::types::{Alert, DeviceKey, Epoch, Reply, SessionId};
 
 const OTHER: DeviceKey = [0xd2; 16];
+/// Hardware of no device that `gateway` registers.
+const OTHER_HARDWARE: &str = "sl-other";
 const BINDING: [u8; 32] = [0xB1; 32];
 
 type Gateway = SyncGateway<MemStore>;
@@ -29,11 +33,13 @@ fn gateway() -> Gateway {
         Box::new(CounterEntropy::default()),
         Witness::Never,
     );
-    g.register(DEVICE, signer().public_key(), DeviceState::Active)
-        .unwrap();
-    g.register(OTHER, signer().public_key(), DeviceState::Active)
-        .unwrap();
+    g.register(DEVICE, registered(&DEVICE)).unwrap();
+    g.register(OTHER, registered(&OTHER)).unwrap();
     g
+}
+
+fn registered(device: &DeviceKey) -> Registration {
+    registration(device, signer().public_key(), DeviceState::Active)
 }
 
 fn body(len: usize, seed: u8) -> Vec<u8> {
@@ -42,20 +48,34 @@ fn body(len: usize, seed: u8) -> Vec<u8> {
         .collect()
 }
 
-fn release(kind: ArtifactKind, version: u32, body: &[u8]) -> Manifest {
-    Manifest::sign_release(kind, version, body, RELEASE_KEY_ID, &RELEASE_SEED)
+fn release(kind: ArtifactKind, version: u32, body: &[u8]) -> Published {
+    release_for(HARDWARE_ID, kind, version, body)
 }
 
-fn config_for(device: &DeviceKey, version: u32, body: &[u8]) -> Manifest {
-    Manifest::sign_config(device, version, body, &test_identity::identity(HOST))
+fn release_for(hardware_id: &str, kind: ArtifactKind, version: u32, body: &[u8]) -> Published {
+    let manifest = Manifest {
+        hardware_id: hardware_id.into(),
+        ..test_identity::manifest_for(kind, version, body)
+    };
+    Published {
+        signed: test_identity::sign_manifest(&manifest, &[RELEASE_SEED]),
+        manifest,
+    }
 }
 
-/// Publish a release artifact and make it the fleet default; returns its manifest.
-fn fleet(g: &mut Gateway, kind: ArtifactKind, version: u32, b: &[u8]) -> Manifest {
-    let m = release(kind, version, b);
-    g.publish(&m, b).unwrap();
-    g.set_fleet(kind, Some(version)).unwrap();
-    m
+/// An Offer of `published`, each as it was signed.
+fn offer(published: &[&Published]) -> Offer {
+    Offer {
+        signed: published.iter().map(|p| p.signed.clone()).collect(),
+    }
+}
+
+/// Publish a release artifact and make it the default of the test hardware.
+fn fleet(g: &mut Gateway, kind: ArtifactKind, version: u32, b: &[u8]) -> Published {
+    let p = release(kind, version, b);
+    g.publish(&p.signed, b).unwrap();
+    g.set_fleet(kind, HARDWARE_ID, Some(version)).unwrap();
+    p
 }
 
 /// Hello versions by `ArtifactKind::index`: configuration, tables, firmware, trust.
@@ -175,53 +195,62 @@ fn the_offer_follows_the_welcome_and_skips_what_the_hello_runs() {
         out[1..4].iter().all(|b| matches!(b, Body::Credit(_))),
         "{out:?}"
     );
-    assert_eq!(
-        out[4..],
-        [Body::Offer(Offer {
-            manifests: vec![firmware],
-            ..Default::default()
-        })]
-    );
+    assert_eq!(out[4..], [Body::Offer(offer(&[&firmware]))]);
 }
 
 #[test]
 fn a_pin_overrides_the_fleet() {
     let mut g = gateway();
     let old = release(ArtifactKind::Tables, 2, &body(100, 1));
-    g.publish(&old, &body(100, 1)).unwrap();
-    fleet(&mut g, ArtifactKind::Tables, 3, &body(100, 3));
+    g.publish(&old.signed, &body(100, 1)).unwrap();
+    let newer = fleet(&mut g, ArtifactKind::Tables, 3, &body(100, 3));
     g.set_device_artifact(&DEVICE, ArtifactKind::Tables, Some(2))
         .unwrap();
     let (_, out) = session(&mut g, [0, 1, 0, 0]);
-    assert_eq!(
-        offers(&out),
-        [Offer {
-            manifests: vec![old],
-            ..Default::default()
-        }]
-    );
+    assert_eq!(offers(&out), [offer(&[&old])]);
     // Another device follows the fleet.
     let (_, out) = session_as(&mut g, OTHER, [0, 1, 0, 0]);
-    assert_eq!(offers(&out)[0].manifests[0].version, 3);
+    assert_eq!(offers(&out), [offer(&[&newer])]);
 }
 
 #[test]
-fn configuration_is_per_device() {
+fn a_pinned_configuration_is_for_its_device() {
     let mut g = gateway();
-    let cfg = config_for(&DEVICE, 1, &body(50, 4));
-    g.publish(&cfg, &body(50, 4)).unwrap();
+    let cfg = release(ArtifactKind::Configuration, 1, &body(50, 4));
+    g.publish(&cfg.signed, &body(50, 4)).unwrap();
     g.set_device_artifact(&DEVICE, ArtifactKind::Configuration, Some(1))
         .unwrap();
     let (_, out) = session(&mut g, [0; 4]);
-    assert_eq!(
-        offers(&out),
-        [Offer {
-            manifests: vec![cfg],
-            ..Default::default()
-        }]
-    );
+    assert_eq!(offers(&out), [offer(&[&cfg])]);
     let (_, out) = session_as(&mut g, OTHER, [0; 4]);
     assert!(offers(&out).is_empty(), "{out:?}");
+}
+
+/// Two boards, a default each: a device is offered its own, and a change of the other's sends
+/// it nothing.
+#[test]
+fn a_default_is_offered_to_its_hardware_alone() {
+    let mut g = gateway();
+    let theirs = Registration {
+        hardware_id: OTHER_HARDWARE.into(),
+        ..registered(&OTHER)
+    };
+    g.register(OTHER, theirs).unwrap();
+    let mine = fleet(&mut g, ArtifactKind::Firmware, 1, &body(100, 2));
+    let (sid, out) = session(&mut g, [0; 4]);
+    assert_eq!(offers(&out), [offer(&[&mine])]);
+    let (other_sid, out) = session_as(&mut g, OTHER, [0; 4]);
+    assert!(offers(&out).is_empty(), "{out:?}");
+
+    let theirs = release_for(OTHER_HARDWARE, ArtifactKind::Firmware, 2, &body(100, 2));
+    g.publish(&theirs.signed, &body(100, 2)).unwrap();
+    g.set_fleet(ArtifactKind::Firmware, OTHER_HARDWARE, Some(2))
+        .unwrap();
+    let sent = g.take_deferred();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0].sid, other_sid);
+    assert_eq!(sent[0].out, [Envelope::of(Body::Offer(offer(&[&theirs])))]);
+    assert_ne!(sid, other_sid);
 }
 
 #[test]
@@ -230,18 +259,12 @@ fn the_offer_holds_every_kind_in_kind_order() {
     let trust = fleet(&mut g, ArtifactKind::Trust, 2, &body(100, 9));
     let firmware = fleet(&mut g, ArtifactKind::Firmware, 1, &body(100, 8));
     let tables = fleet(&mut g, ArtifactKind::Tables, 1, &body(100, 7));
-    let cfg = config_for(&DEVICE, 1, &body(50, 4));
-    g.publish(&cfg, &body(50, 4)).unwrap();
+    let cfg = release(ArtifactKind::Configuration, 1, &body(50, 4));
+    g.publish(&cfg.signed, &body(50, 4)).unwrap();
     g.set_device_artifact(&DEVICE, ArtifactKind::Configuration, Some(1))
         .unwrap();
     let (_, out) = session(&mut g, [0, 0, 0, 1]);
-    assert_eq!(
-        offers(&out),
-        [Offer {
-            manifests: vec![cfg, tables, firmware, trust],
-            ..Default::default()
-        }]
-    );
+    assert_eq!(offers(&out), [offer(&[&cfg, &tables, &firmware, &trust])]);
 }
 
 #[test]
@@ -250,35 +273,24 @@ fn a_fleet_change_reoffers_mid_session() {
     let (sid, out) = session(&mut g, [0; 4]);
     assert!(offers(&out).is_empty());
     let firmware = fleet(&mut g, ArtifactKind::Firmware, 1, &body(100, 2));
-    assert_eq!(
-        deferred_offers(&mut g, sid),
-        [Offer {
-            manifests: vec![firmware],
-            ..Default::default()
-        }]
-    );
+    assert_eq!(deferred_offers(&mut g, sid), [offer(&[&firmware])]);
     // The same set again is not offered again.
-    g.set_fleet(ArtifactKind::Firmware, Some(1)).unwrap();
+    g.set_fleet(ArtifactKind::Firmware, HARDWARE_ID, Some(1))
+        .unwrap();
     assert!(deferred_offers(&mut g, sid).is_empty());
 }
 
 #[test]
 fn a_pin_change_reoffers_mid_session() {
     let mut g = gateway();
-    fleet(&mut g, ArtifactKind::Tables, 3, &body(100, 3));
+    let newer = fleet(&mut g, ArtifactKind::Tables, 3, &body(100, 3));
     let old = release(ArtifactKind::Tables, 2, &body(100, 1));
-    g.publish(&old, &body(100, 1)).unwrap();
+    g.publish(&old.signed, &body(100, 1)).unwrap();
     let (sid, out) = session(&mut g, [0; 4]);
-    assert_eq!(offers(&out)[0].manifests[0].version, 3);
+    assert_eq!(offers(&out), [offer(&[&newer])]);
     g.set_device_artifact(&DEVICE, ArtifactKind::Tables, Some(2))
         .unwrap();
-    assert_eq!(
-        deferred_offers(&mut g, sid),
-        [Offer {
-            manifests: vec![old],
-            ..Default::default()
-        }]
-    );
+    assert_eq!(deferred_offers(&mut g, sid), [offer(&[&old])]);
 }
 
 /// A version the device reports applied is what its session runs from then on: a pin cleared
@@ -288,17 +300,11 @@ fn an_applied_report_raises_what_the_session_runs() {
     let mut g = gateway();
     fleet(&mut g, ArtifactKind::Tables, 3, &body(100, 3));
     let pinned = release(ArtifactKind::Tables, 5, &body(100, 5));
-    g.publish(&pinned, &body(100, 5)).unwrap();
+    g.publish(&pinned.signed, &body(100, 5)).unwrap();
     g.set_device_artifact(&DEVICE, ArtifactKind::Tables, Some(5))
         .unwrap();
     let (sid, out) = session(&mut g, [0, 1, 0, 0]);
-    assert_eq!(
-        offers(&out),
-        [Offer {
-            manifests: vec![pinned],
-            ..Default::default()
-        }]
-    );
+    assert_eq!(offers(&out), [offer(&[&pinned])]);
 
     // A failure raises nothing; the applied report does.
     let reply = g.on_message(
@@ -319,13 +325,7 @@ fn an_applied_report_raises_what_the_session_runs() {
     // Back to the fleet default, version 3: older than what runs, so not offered.
     g.set_device_artifact(&DEVICE, ArtifactKind::Tables, None)
         .unwrap();
-    assert_eq!(
-        deferred_offers(&mut g, sid),
-        [Offer {
-            manifests: vec![],
-            ..Default::default()
-        }]
-    );
+    assert_eq!(deferred_offers(&mut g, sid), [offer(&[])]);
 }
 
 #[test]
@@ -334,14 +334,9 @@ fn clearing_the_last_wanted_artifact_offers_nothing_explicitly() {
     fleet(&mut g, ArtifactKind::Firmware, 1, &body(100, 2));
     let (sid, out) = session(&mut g, [0; 4]);
     assert_eq!(offers(&out).len(), 1);
-    g.set_fleet(ArtifactKind::Firmware, None).unwrap();
-    assert_eq!(
-        deferred_offers(&mut g, sid),
-        [Offer {
-            manifests: vec![],
-            ..Default::default()
-        }]
-    );
+    g.set_fleet(ArtifactKind::Firmware, HARDWARE_ID, None)
+        .unwrap();
+    assert_eq!(deferred_offers(&mut g, sid), [offer(&[])]);
 }
 
 #[test]
@@ -390,29 +385,24 @@ fn a_stale_fetch_gets_an_empty_chunk() {
     assert!(!reply.close);
     assert!(chunks(&bodies(&reply))[0].bytes.is_empty());
     // Withdrawn after the offer: empty as well.
-    g.set_fleet(ArtifactKind::Firmware, None).unwrap();
+    g.set_fleet(ArtifactKind::Firmware, HARDWARE_ID, None)
+        .unwrap();
     let reply = g.on_message(sid, fetch(ArtifactKind::Firmware, 1, 0));
     assert!(!reply.close);
     assert!(chunks(&bodies(&reply))[0].bytes.is_empty());
 }
 
 /// A core whose fleet holds a 40,000-byte firmware, with session 1 active.
-fn active_core_with_firmware() -> (Core, Manifest) {
+fn active_core_with_firmware() -> (Core, Published) {
     let b = body(40_000, 5);
     let m = release(ArtifactKind::Firmware, 1, &b);
     let mut core = with_config(Config {
-        fleet: ArtifactSet::from([(ArtifactKind::Firmware, m.clone())]),
+        fleet: Fleet::from([((ArtifactKind::Firmware, HARDWARE_ID.into()), m.clone())]),
         ..Config::reference(HOST, GRANT)
     });
     let out = common::handshake(&mut core, 1, &record(DeviceState::Active), &[], [0; 3]);
     let out = commit_all(&mut core, &out, 1);
-    assert_eq!(
-        offers(&sent(&out, 1)),
-        [Offer {
-            manifests: vec![m.clone()],
-            ..Default::default()
-        }]
-    );
+    assert_eq!(offers(&sent(&out, 1)), [offer(&[&m])]);
     (core, m)
 }
 
@@ -436,7 +426,7 @@ fn a_second_fetch_in_flight_closes() {
     let out = core.take_outputs();
     assert_eq!(
         read_chunk_in(&out),
-        Some((m.sha().unwrap(), 0, MAX_CHUNK as u32))
+        Some((m.manifest.sha256, 0, MAX_CHUNK as u32))
     );
     core.on_message(1, fetch(ArtifactKind::Firmware, 1, 16_384));
     assert_eq!(core.take_outputs(), [Output::Close(1)]);
@@ -471,14 +461,8 @@ fn a_chunk_read_answers_its_fetch_after_a_reoffer() {
     let (mut core, _) = active_core_with_firmware();
     core.on_message(1, fetch(ArtifactKind::Firmware, 1, 0));
     core.take_outputs();
-    core.on_fleet(ArtifactKind::Firmware, None);
-    assert_eq!(
-        offers(&sent(&core.take_outputs(), 1)),
-        [Offer {
-            manifests: vec![],
-            ..Default::default()
-        }]
-    );
+    core.on_fleet(ArtifactKind::Firmware, HARDWARE_ID, None);
+    assert_eq!(offers(&sent(&core.take_outputs(), 1)), [offer(&[])]);
     core.on_chunk_read(1, Ok(vec![7; 3]));
     assert_eq!(chunks(&sent(&core.take_outputs(), 1)).len(), 1);
 }
@@ -545,11 +529,11 @@ fn a_report_is_recorded_and_a_refusal_alerts() {
             ArtifactKind::Tables as u32,
             3,
             Outcome::Refused as u32,
-            Reason::Signature as u32,
+            Refusal::ThresholdNotMet.code().into(),
         ),
     );
     assert!(!reply.close);
-    // An unknown reason is kept as none.
+    // A reason this server does not know is kept as it came.
     g.on_message(
         sid,
         report(ArtifactKind::Trust as u32, 2, Outcome::Failed as u32, 99),
@@ -562,7 +546,7 @@ fn a_report_is_recorded_and_a_refusal_alerts() {
                 kind: ArtifactKind::Tables,
                 version: 3,
                 outcome: Outcome::Refused,
-                reason: Reason::Signature,
+                reason: Refusal::ThresholdNotMet.code().into(),
                 at_ms: 5_000,
             },
             ArtifactReport {
@@ -570,7 +554,7 @@ fn a_report_is_recorded_and_a_refusal_alerts() {
                 kind: ArtifactKind::Firmware,
                 version: 1,
                 outcome: Outcome::Applied,
-                reason: Reason::None,
+                reason: 0,
                 at_ms: 5_000,
             },
             ArtifactReport {
@@ -578,7 +562,7 @@ fn a_report_is_recorded_and_a_refusal_alerts() {
                 kind: ArtifactKind::Trust,
                 version: 2,
                 outcome: Outcome::Failed,
-                reason: Reason::None,
+                reason: 99,
                 at_ms: 5_000,
             },
         ]
@@ -591,14 +575,14 @@ fn a_report_is_recorded_and_a_refusal_alerts() {
                 kind: ArtifactKind::Tables,
                 version: 3,
                 outcome: Outcome::Refused,
-                reason: Reason::Signature,
+                reason: Refusal::ThresholdNotMet.code().into(),
             },
             Alert::Artifact {
                 device: DEVICE,
                 kind: ArtifactKind::Trust,
                 version: 2,
                 outcome: Outcome::Failed,
-                reason: Reason::None,
+                reason: 99,
             },
         ]
     );
@@ -629,7 +613,7 @@ fn a_device_artifact_change_during_a_load_is_not_lost() {
         core.take_outputs().as_slice(),
         [Output::Load { .. }]
     ));
-    let cfg = config_for(&DEVICE, 1, &body(50, 4));
+    let cfg = release(ArtifactKind::Configuration, 1, &body(50, 4));
     core.on_device_artifacts(
         &DEVICE,
         ArtifactSet::from([(ArtifactKind::Configuration, cfg.clone())]),
@@ -642,13 +626,7 @@ fn a_device_artifact_change_during_a_load_is_not_lost() {
     core.on_message(1, auth_for(&DEVICE, &nonce));
     let out = core.take_outputs();
     let out = commit_all(&mut core, &out, 1);
-    assert_eq!(
-        offers(&sent(&out, 1)),
-        [Offer {
-            manifests: vec![cfg],
-            ..Default::default()
-        }]
-    );
+    assert_eq!(offers(&sent(&out, 1)), [offer(&[&cfg])]);
 }
 
 #[test]
@@ -658,22 +636,10 @@ fn the_hello_versions_filter_the_offer_after_a_resync() {
     fleet(&mut g, ArtifactKind::Tables, 2, &body(100, 1));
     let firmware = fleet(&mut g, ArtifactKind::Firmware, 1, &body(200, 2));
     let (sid, out) = session(&mut g, [0, 2, 0, 0]);
-    assert_eq!(
-        offers(&out),
-        [Offer {
-            manifests: vec![firmware.clone()],
-            ..Default::default()
-        }]
-    );
+    assert_eq!(offers(&out), [offer(&[&firmware])]);
     let reply = g.on_message(sid, Envelope::of(Body::Resync(Default::default())));
     assert!(!reply.close);
-    assert_eq!(
-        offers(&bodies(&reply)),
-        [Offer {
-            manifests: vec![firmware],
-            ..Default::default()
-        }]
-    );
+    assert_eq!(offers(&bodies(&reply)), [offer(&[&firmware])]);
 }
 
 #[test]
@@ -700,13 +666,8 @@ fn a_resync_after_a_fetch_or_a_report_closes() {
 struct NoReports(MemStore);
 
 impl Store for NoReports {
-    fn register(
-        &mut self,
-        device: DeviceKey,
-        public_key: [u8; 32],
-        state: DeviceState,
-    ) -> Result<(), StoreError> {
-        self.0.register(device, public_key, state)
+    fn register(&mut self, device: DeviceKey, reg: Registration) -> Result<(), StoreError> {
+        self.0.register(device, reg)
     }
     fn set_state(&mut self, device: &DeviceKey, state: DeviceState) -> Result<(), StoreError> {
         self.0.set_state(device, state)
@@ -740,7 +701,7 @@ impl Store for NoReports {
     fn record_report(&mut self, _: &ArtifactReport) -> Result<(), StoreError> {
         Err(StoreError("reports are down".into()))
     }
-    fn fleet(&mut self) -> Result<ArtifactSet, StoreError> {
+    fn fleet(&mut self) -> Result<Fleet, StoreError> {
         self.0.fleet()
     }
 }
@@ -753,8 +714,7 @@ fn a_report_the_store_cannot_keep_is_kept_as_an_error() {
         Box::new(CounterEntropy::default()),
         Witness::Never,
     );
-    g.register(DEVICE, signer().public_key(), DeviceState::Active)
-        .unwrap();
+    g.register(DEVICE, registered(&DEVICE)).unwrap();
     let (sid, _) = session_as(&mut g, DEVICE, [0; 4]);
     let reply = g.on_message(
         sid,

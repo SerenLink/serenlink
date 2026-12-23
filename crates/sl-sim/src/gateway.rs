@@ -3,13 +3,13 @@
 //! reference server's sequence of nonces and epochs, and a backup that is a snapshot.
 use std::borrow::Cow;
 
-use sl_proto::artifact::{ArtifactKind, Manifest};
+use sl_proto::artifact::ArtifactKind;
 use sl_proto::ids::Class;
 use sl_proto::wire::{DeviceState, Envelope};
 use sl_server_core::entropy::CounterEntropy;
 use sl_server_core::machine::Config;
 use sl_server_core::mem_store::MemStore;
-use sl_server_core::store::{Archived, ArtifactReport, TestStore};
+use sl_server_core::store::{Archived, ArtifactReport, Registration, TestStore};
 use sl_server_core::sync_gateway::{CommitFault, SyncGateway, Witness};
 use sl_server_core::types::{Alert, Deferred, DeviceKey, Reply, SessionId, StoredBlock};
 
@@ -29,9 +29,8 @@ impl NewServer for SimGateway {
 }
 
 impl<S: TestStore> ProtocolServer for SyncGateway<S> {
-    fn register(&mut self, device: DeviceKey, public_key: [u8; 32], state: DeviceState) {
-        SyncGateway::register(self, device, public_key, state)
-            .expect("the store registers a device");
+    fn register(&mut self, device: DeviceKey, reg: Registration) {
+        SyncGateway::register(self, device, reg).expect("the store registers a device");
     }
 
     fn set_state(&mut self, device: &DeviceKey, state: DeviceState) {
@@ -114,12 +113,12 @@ impl<S: TestStore> ProtocolServer for SyncGateway<S> {
         SyncGateway::take_deferred(self)
     }
 
-    fn publish(&mut self, manifest: Manifest, body: Vec<u8>) {
-        SyncGateway::publish(self, &manifest, &body).expect("the store publishes an artifact");
+    fn publish(&mut self, signed: &[u8], body: &[u8]) {
+        SyncGateway::publish(self, signed, body).expect("the store publishes an artifact");
     }
 
-    fn set_fleet(&mut self, kind: ArtifactKind, version: Option<u32>) {
-        SyncGateway::set_fleet(self, kind, version)
+    fn set_fleet(&mut self, kind: ArtifactKind, hardware_id: &str, version: Option<u32>) {
+        SyncGateway::set_fleet(self, kind, hardware_id, version)
             .expect("the store sets a fleet default of a published version");
     }
 

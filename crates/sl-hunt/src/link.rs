@@ -2,7 +2,7 @@
 //! when the driver moves them, so every interleaving is reachable.
 use std::collections::VecDeque;
 
-use sl_proto::artifact::Manifest;
+use sl_proto::v2::manifest::Manifest;
 use sl_proto::wire::Offer;
 use sl_sim::refserver::SessionId;
 

@@ -4,6 +4,7 @@ use sl_proto::block::{Block, block_hash, chain_hash};
 use sl_proto::ids::Class;
 use sl_proto::value::Value;
 use sl_proto::wire::{Auth, Batch, Body, Cursor, DeviceState, Envelope, Hello, Resync, Welcome};
+use sl_server_core::test_identity::registration;
 use sl_sim::refserver::{Alert, MAX_RECORDS, QUARANTINE_QUOTA, Reply, SessionId};
 use sl_sim::server::{Fault, NewServer, ProtocolServer};
 
@@ -16,7 +17,7 @@ fn signer() -> KeySigner {
 
 fn server<S: NewServer>(state: DeviceState) -> S {
     let mut server = S::with_grant(HOST, [1_000; 3]);
-    server.register(DEVICE, signer().public_key(), state);
+    server.register(DEVICE, registration(&DEVICE, signer().public_key(), state));
     server
 }
 

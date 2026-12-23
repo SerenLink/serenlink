@@ -1,23 +1,28 @@
 //! The contract every `Store` keeps, as checks any store can be put through. `MemStore` runs
 //! them in this crate's tests, and a PostgreSQL store can run the same ones. A check
 //! panics, naming what broke, on the first thing that does not hold.
-use sl_proto::artifact::{self, ArtifactKind, Manifest, Reason};
+use sl_proto::artifact::{self, ArtifactKind, Reason};
 use sl_proto::block::{Block, block_hash};
 use sl_proto::ids::Class;
+use sl_proto::v2::manifest::Manifest;
+use sl_proto::v2::refusal::Refusal;
 use sl_proto::value::Value;
 use sl_proto::wire::DeviceState;
 
 use crate::store::{
     Archived, ArtifactReport, ArtifactSet, BatchRow, BatchStatus, ClassRecord, CommitKind,
-    CommitRequest, CommitResult, DeviceRecord, EpochReason, Outcome, TestStore,
+    CommitRequest, CommitResult, DeviceRecord, EpochReason, Fleet, Outcome, Published,
+    Registration, TestStore,
 };
-use crate::test_identity;
+use crate::test_identity::{self, HARDWARE_ID};
 use crate::types::{DeviceKey, Epoch, Lsn};
 
 const DEVICE: DeviceKey = [0xd1; 16];
 const OTHER: DeviceKey = [0xd2; 16];
 const THIRD: DeviceKey = [0xd3; 16];
 const KEY: [u8; 32] = [7; 32];
+/// The hardware of `OTHER` in the checks that need two.
+const OTHER_HARDWARE: &str = "sl-other";
 const E1: Epoch = [1; 16];
 const E2: Epoch = [2; 16];
 
@@ -25,7 +30,7 @@ type Check<S> = fn(&mut S);
 
 /// Put a store from `make` through every check, a fresh one for each.
 pub fn check_store<S: TestStore>(make: impl Fn() -> S) {
-    let checks: [(&str, Check<S>); 25] = [
+    let checks: [(&str, Check<S>); 27] = [
         (
             "an unknown device loads as none",
             unknown_device_loads_as_none,
@@ -92,14 +97,19 @@ pub fn check_store<S: TestStore>(make: impl Fn() -> S) {
             publishing_refuses_a_wrong_hash_or_size_and_a_repeated_version,
         ),
         (
-            "one body publishes under two versions and two devices",
-            one_body_publishes_under_two_versions_and_two_devices,
+            "one body publishes under two versions and for two hardware ids",
+            one_body_publishes_under_two_versions_and_for_two_hardware_ids,
+        ),
+        (
+            "a forged manifest can be published",
+            a_forged_manifest_can_be_published_and_reads_back_as_it_was,
         ),
         ("the fleet reads back", the_fleet_reads_back),
         (
-            "a device loads its pins and configuration",
-            a_device_loads_its_pins_and_configuration,
+            "a default is for one hardware id",
+            a_default_is_for_one_hardware_id,
         ),
+        ("a device loads its pins", a_device_loads_its_pins),
         (
             "a report is kept latest per kind",
             a_report_is_kept_latest_per_kind,
@@ -195,10 +205,16 @@ fn lsn_of(outcome: Outcome) -> Lsn {
 
 fn registered<S: TestStore>(store: &mut S) {
     store
-        .register(DEVICE, KEY, DeviceState::Active)
+        .register(
+            DEVICE,
+            test_identity::registration(&DEVICE, KEY, DeviceState::Active),
+        )
         .expect("register");
     store
-        .register(OTHER, KEY, DeviceState::Active)
+        .register(
+            OTHER,
+            test_identity::registration(&OTHER, KEY, DeviceState::Active),
+        )
         .expect("register");
 }
 
@@ -221,6 +237,8 @@ fn a_registered_device_starts_with_nothing<S: TestStore>(store: &mut S) {
         (rec.public_key, rec.state, rec.epoch, rec.retired),
         (KEY, DeviceState::Active, None, false)
     );
+    assert_eq!(rec.hardware_id, HARDWARE_ID);
+    assert_eq!(rec.certificate, test_identity::device_cert(&DEVICE, &KEY));
     assert_eq!(rec.classes, [ClassRecord::default(); 3]);
     assert_eq!(rec.quarantined_bytes, [0; 3]);
     assert!(rec.epochs_issued_ms.is_empty());
@@ -584,7 +602,10 @@ fn a_restore_returns_to_the_snapshot_and_keeps_the_registry<S: TestStore>(store:
         )],
     );
     store
-        .register(THIRD, KEY, DeviceState::Active)
+        .register(
+            THIRD,
+            test_identity::registration(&THIRD, KEY, DeviceState::Active),
+        )
         .expect("register");
     store
         .set_state(&DEVICE, DeviceState::Hold)
@@ -813,36 +834,44 @@ fn body(len: usize, tag: u8) -> Vec<u8> {
     (0..len).map(|i| (i % 251) as u8 ^ tag).collect()
 }
 
-fn release(kind: ArtifactKind, version: u32, body: &[u8]) -> Manifest {
-    Manifest::sign_release(
-        kind,
-        version,
-        body,
-        test_identity::RELEASE_KEY_ID,
-        &test_identity::RELEASE_SEED,
-    )
+fn release(kind: ArtifactKind, version: u32, body: &[u8]) -> Published {
+    release_for(HARDWARE_ID, kind, version, body)
 }
 
-fn config(device: &DeviceKey, version: u32, body: &[u8]) -> Manifest {
-    Manifest::sign_config(
-        device,
-        version,
-        body,
-        &test_identity::identity("ingest.test"),
-    )
+fn release_for(hardware_id: &str, kind: ArtifactKind, version: u32, body: &[u8]) -> Published {
+    signed(Manifest {
+        hardware_id: hardware_id.into(),
+        ..test_identity::manifest_for(kind, version, body)
+    })
 }
 
-fn sha(manifest: &Manifest) -> [u8; 32] {
-    manifest
-        .sha()
-        .expect("a signed manifest has a 32-byte hash")
+fn signed(manifest: Manifest) -> Published {
+    Published {
+        signed: test_identity::sign_manifest(&manifest, &[test_identity::RELEASE_SEED]),
+        manifest,
+    }
+}
+
+/// `DEVICE` of the test hardware and `OTHER` of another.
+fn registered_on_two_boards<S: TestStore>(store: &mut S) {
+    registered(store);
+    let reg = Registration {
+        hardware_id: OTHER_HARDWARE.into(),
+        ..test_identity::registration(&OTHER, KEY, DeviceState::Active)
+    };
+    store.register(OTHER, reg).expect("register");
+}
+
+fn default_for(p: &Published) -> ((ArtifactKind, String), Published) {
+    let m = &p.manifest;
+    ((m.kind, m.hardware_id.clone()), p.clone())
 }
 
 fn a_published_artifact_reads_back_in_slices<S: TestStore>(store: &mut S) {
     let b = body(40_000, 1);
     let m = release(ArtifactKind::Firmware, 1, &b);
-    store.publish(&m, &b).expect("publish");
-    let sha = sha(&m);
+    store.publish(&m.signed, &b).expect("publish");
+    let sha = m.manifest.sha256;
     assert_eq!(
         store.read_chunk(&sha, 0, 16_384).expect("read"),
         b[..16_384]
@@ -870,185 +899,202 @@ fn a_published_artifact_reads_back_in_slices<S: TestStore>(store: &mut S) {
     );
 }
 
-/// A rollback re-publishes old content under a newer version, and two devices may be given
-/// the same configuration.
-fn one_body_publishes_under_two_versions_and_two_devices<S: TestStore>(store: &mut S) {
-    registered(store);
+/// A rollback re-publishes old content under a newer version, and two boards may take the same
+/// tables.
+fn one_body_publishes_under_two_versions_and_for_two_hardware_ids<S: TestStore>(store: &mut S) {
+    registered_on_two_boards(store);
     let b = body(20_000, 11);
     let v1 = release(ArtifactKind::Tables, 1, &b);
     let v2 = release(ArtifactKind::Tables, 2, &b);
-    store.publish(&v1, &b).expect("publish v1");
-    store.publish(&v2, &b).expect("publish the same body as v2");
-    store
-        .set_fleet(ArtifactKind::Tables, Some(2))
-        .expect("set fleet");
-    assert_eq!(
-        store.fleet().expect("fleet"),
-        ArtifactSet::from([(ArtifactKind::Tables, v2)])
-    );
-    let c = body(64, 12);
-    let mine = config(&DEVICE, 1, &c);
-    let theirs = config(&OTHER, 1, &c);
-    store.publish(&mine, &c).expect("a configuration");
-    store
-        .publish(&theirs, &c)
-        .expect("the same configuration for another device");
-    store
-        .set_device_artifact(&DEVICE, ArtifactKind::Configuration, Some(1))
-        .expect("configure");
-    store
-        .set_device_artifact(&OTHER, ArtifactKind::Configuration, Some(1))
-        .expect("configure");
+    let theirs = release_for(OTHER_HARDWARE, ArtifactKind::Tables, 2, &b);
+    for p in [&v1, &v2, &theirs] {
+        store.publish(&p.signed, &b).expect("publish");
+    }
+    for device in [DEVICE, OTHER] {
+        store
+            .set_device_artifact(&device, ArtifactKind::Tables, Some(2))
+            .expect("pin");
+    }
     assert_eq!(
         load(store, &DEVICE).artifacts,
-        ArtifactSet::from([(ArtifactKind::Configuration, mine)])
+        ArtifactSet::from([(ArtifactKind::Tables, v2)])
     );
     assert_eq!(
         load(store, &OTHER).artifacts,
-        ArtifactSet::from([(ArtifactKind::Configuration, theirs)])
-    );
-    assert_eq!(
-        store.read_chunk(&sha(&v1), 16_384, 16_384).expect("read"),
-        b[16_384..]
+        ArtifactSet::from([(ArtifactKind::Tables, theirs)])
     );
     assert_eq!(
         store
-            .read_chunk(&sha(&release(ArtifactKind::Tables, 1, &c)), 0, 64)
+            .read_chunk(&v1.manifest.sha256, 16_384, 16_384)
             .expect("read"),
-        c
+        b[16_384..]
     );
 }
 
 fn publishing_refuses_a_wrong_hash_or_size_and_a_repeated_version<S: TestStore>(store: &mut S) {
-    registered(store);
     let b = body(100, 2);
-    let mut short = release(ArtifactKind::Tables, 1, &b);
-    short.size = 99;
-    assert!(store.publish(&short, &b).is_err(), "a size not the body's");
-    let other = body(100, 3);
+    let good = release(ArtifactKind::Tables, 1, &b);
+    let short = signed(Manifest {
+        size: 99,
+        ..good.manifest.clone()
+    });
     assert!(
-        store
-            .publish(&release(ArtifactKind::Tables, 1, &other), &b)
-            .is_err(),
+        store.publish(&short.signed, &b).is_err(),
+        "a size not the body's"
+    );
+    let b2 = body(100, 3);
+    let other = release(ArtifactKind::Tables, 1, &b2);
+    assert!(
+        store.publish(&other.signed, &b).is_err(),
         "a hash not the body's"
     );
-    store
-        .publish(&release(ArtifactKind::Tables, 1, &b), &b)
-        .expect("publish");
+    store.publish(&good.signed, &b).expect("publish");
     assert!(
-        store
-            .publish(&release(ArtifactKind::Tables, 1, &other), &other)
-            .is_err(),
-        "a (kind, version) already published"
-    );
-    store
-        .publish(&release(ArtifactKind::Firmware, 1, &other), &other)
-        .expect("the same version of another kind");
-    let c = body(50, 4);
-    store
-        .publish(&config(&DEVICE, 1, &c), &c)
-        .expect("a configuration");
-    let c2 = body(50, 5);
-    assert!(
-        store.publish(&config(&DEVICE, 1, &c2), &c2).is_err(),
-        "a (device, version) already published"
-    );
-    store
-        .publish(&config(&OTHER, 1, &c2), &c2)
-        .expect("the same version for another device");
-    let c3 = body(50, 6);
-    assert!(
-        store.publish(&config(&THIRD, 1, &c3), &c3).is_err(),
-        "a configuration for a device never registered"
+        store.publish(&good.signed, &b).is_err(),
+        "the same manifest again"
     );
     assert!(
-        store
-            .publish(&release(ArtifactKind::Trust, 0, &c3), &c3)
-            .is_err(),
-        "version 0"
+        store.publish(&other.signed, &b2).is_err(),
+        "a (kind, hardware id, version) already published"
+    );
+    for (p, what) in [
+        (
+            release(ArtifactKind::Firmware, 1, &b2),
+            "the same version of another kind",
+        ),
+        (
+            release_for(OTHER_HARDWARE, ArtifactKind::Tables, 1, &b2),
+            "the same version for other hardware",
+        ),
+    ] {
+        store.publish(&p.signed, &b2).expect(what);
+    }
+    let zero = release(ArtifactKind::Trust, 0, &b2);
+    assert!(store.publish(&zero.signed, &b2).is_err(), "version 0");
+    for unread in [&[][..], &b2, &test_identity::trust_store()] {
+        assert!(store.publish(unread, &b2).is_err(), "not a manifest");
+    }
+}
+
+fn a_forged_manifest_can_be_published_and_reads_back_as_it_was<S: TestStore>(store: &mut S) {
+    registered(store);
+    let b = body(100, 13);
+    let manifest = test_identity::manifest_for(ArtifactKind::Tables, 1, &b);
+    let forged = Published {
+        signed: test_identity::sign_manifest(&manifest, &[test_identity::ROGUE_SEED]),
+        manifest,
+    };
+    store.publish(&forged.signed, &b).expect("publish");
+    store
+        .set_fleet(ArtifactKind::Tables, HARDWARE_ID, Some(1))
+        .expect("set fleet");
+    assert_eq!(
+        store.fleet().expect("fleet"),
+        Fleet::from([default_for(&forged)])
     );
 }
 
 fn the_fleet_reads_back<S: TestStore>(store: &mut S) {
     let b = body(300, 7);
-    let m = release(ArtifactKind::Tables, 1, &b);
-    store.publish(&m, &b).expect("publish");
-    assert_eq!(store.fleet().expect("fleet"), ArtifactSet::new());
+    for kind in [ArtifactKind::Configuration, ArtifactKind::Tables] {
+        let p = release(kind, 1, &b);
+        store.publish(&p.signed, &b).expect("publish");
+        assert_eq!(store.fleet().expect("fleet"), Fleet::new());
+        assert!(
+            store.set_fleet(kind, HARDWARE_ID, Some(2)).is_err(),
+            "a version not published"
+        );
+        store
+            .set_fleet(kind, HARDWARE_ID, Some(1))
+            .expect("set fleet");
+        assert_eq!(
+            store.fleet().expect("fleet"),
+            Fleet::from([default_for(&p)])
+        );
+        store
+            .set_fleet(kind, HARDWARE_ID, None)
+            .expect("clear fleet");
+    }
+    assert_eq!(store.fleet().expect("fleet"), Fleet::new());
+}
+
+/// Each board has defaults of its own, and neither is given what was published for the other.
+fn a_default_is_for_one_hardware_id<S: TestStore>(store: &mut S) {
+    let b = body(300, 14);
+    let kind = ArtifactKind::Firmware;
+    let mine = release(kind, 1, &b);
+    let theirs = release_for(OTHER_HARDWARE, kind, 2, &b);
+    for p in [&mine, &theirs] {
+        store.publish(&p.signed, &b).expect("publish");
+    }
     assert!(
-        store.set_fleet(ArtifactKind::Tables, Some(2)).is_err(),
-        "a version not published"
+        store.set_fleet(kind, HARDWARE_ID, Some(2)).is_err(),
+        "published for other hardware"
     );
     store
-        .set_fleet(ArtifactKind::Tables, Some(1))
+        .set_fleet(kind, HARDWARE_ID, Some(1))
+        .expect("set fleet");
+    store
+        .set_fleet(kind, OTHER_HARDWARE, Some(2))
         .expect("set fleet");
     assert_eq!(
         store.fleet().expect("fleet"),
-        ArtifactSet::from([(ArtifactKind::Tables, m)])
+        Fleet::from([default_for(&mine), default_for(&theirs)])
     );
     store
-        .set_fleet(ArtifactKind::Tables, None)
+        .set_fleet(kind, HARDWARE_ID, None)
         .expect("clear fleet");
-    assert_eq!(store.fleet().expect("fleet"), ArtifactSet::new());
-    assert!(
-        store.set_fleet(ArtifactKind::Configuration, None).is_err(),
-        "configuration has no fleet default"
+    assert_eq!(
+        store.fleet().expect("fleet"),
+        Fleet::from([default_for(&theirs)])
     );
 }
 
-fn a_device_loads_its_pins_and_configuration<S: TestStore>(store: &mut S) {
-    registered(store);
+fn a_device_loads_its_pins<S: TestStore>(store: &mut S) {
+    registered_on_two_boards(store);
     let f = body(1_000, 8);
     let firmware = release(ArtifactKind::Firmware, 3, &f);
-    store.publish(&firmware, &f).expect("publish");
+    store.publish(&firmware.signed, &f).expect("publish");
     let c = body(64, 9);
-    let configuration = config(&DEVICE, 1, &c);
-    store.publish(&configuration, &c).expect("publish");
-    assert!(
+    let configuration = release(ArtifactKind::Configuration, 1, &c);
+    store.publish(&configuration.signed, &c).expect("publish");
+    let mut pin = |device: &DeviceKey, kind, version| {
         store
-            .set_device_artifact(&DEVICE, ArtifactKind::Firmware, Some(4))
-            .is_err(),
+            .set_device_artifact(device, kind, version)
+            .map(|()| load(store, device).artifacts)
+    };
+    assert!(
+        pin(&DEVICE, ArtifactKind::Firmware, Some(4)).is_err(),
         "a version not published"
     );
-    store
-        .set_device_artifact(&DEVICE, ArtifactKind::Firmware, Some(3))
-        .expect("pin");
-    store
-        .set_device_artifact(&DEVICE, ArtifactKind::Configuration, Some(1))
-        .expect("configure");
     assert!(
-        store
-            .set_device_artifact(&OTHER, ArtifactKind::Configuration, Some(1))
-            .is_err(),
-        "another device's configuration"
+        pin(&OTHER, ArtifactKind::Firmware, Some(3)).is_err(),
+        "published for other hardware"
     );
     assert!(
-        store
-            .set_device_artifact(&THIRD, ArtifactKind::Firmware, Some(3))
-            .is_err(),
+        pin(&THIRD, ArtifactKind::Firmware, Some(3)).is_err(),
         "a device never registered"
     );
+    pin(&DEVICE, ArtifactKind::Firmware, Some(3)).expect("pin");
     assert_eq!(
-        load(store, &DEVICE).artifacts,
+        pin(&DEVICE, ArtifactKind::Configuration, Some(1)).expect("pin"),
         ArtifactSet::from([
             (ArtifactKind::Configuration, configuration.clone()),
             (ArtifactKind::Firmware, firmware),
         ])
     );
-    assert_eq!(load(store, &OTHER).artifacts, ArtifactSet::new());
-    store
-        .set_device_artifact(&DEVICE, ArtifactKind::Firmware, None)
-        .expect("unpin");
     assert_eq!(
-        load(store, &DEVICE).artifacts,
+        pin(&DEVICE, ArtifactKind::Firmware, None).expect("unpin"),
         ArtifactSet::from([(ArtifactKind::Configuration, configuration)])
     );
+    assert_eq!(load(store, &OTHER).artifacts, ArtifactSet::new());
 }
 
 fn report(
     kind: ArtifactKind,
     version: u32,
     outcome: artifact::Outcome,
-    reason: Reason,
+    reason: u32,
     at_ms: u64,
 ) -> ArtifactReport {
     ArtifactReport {
@@ -1067,21 +1113,21 @@ fn a_report_is_kept_latest_per_kind<S: TestStore>(store: &mut S) {
         ArtifactKind::Tables,
         2,
         artifact::Outcome::Failed,
-        Reason::Hash,
+        Reason::Hash as u32,
         1_000,
     );
     let applied = report(
         ArtifactKind::Tables,
         2,
         artifact::Outcome::Applied,
-        Reason::None,
+        Reason::None as u32,
         2_000,
     );
     let refused = report(
         ArtifactKind::Firmware,
         7,
         artifact::Outcome::Refused,
-        Reason::Signature,
+        Refusal::ThresholdNotMet.code().into(),
         3_000,
     );
     for r in [&failed, &applied, &refused] {
@@ -1095,7 +1141,7 @@ fn a_report_is_kept_latest_per_kind<S: TestStore>(store: &mut S) {
             ArtifactKind::Tables,
             1,
             artifact::Outcome::Applied,
-            Reason::None,
+            Reason::None as u32,
             4_000,
         )
     };
@@ -1110,9 +1156,9 @@ fn a_restore_keeps_artifacts<S: TestStore>(store: &mut S) {
     store.snapshot();
     let b = body(500, 10);
     let m = release(ArtifactKind::Trust, 2, &b);
-    store.publish(&m, &b).expect("publish");
+    store.publish(&m.signed, &b).expect("publish");
     store
-        .set_fleet(ArtifactKind::Trust, Some(2))
+        .set_fleet(ArtifactKind::Trust, HARDWARE_ID, Some(2))
         .expect("set fleet");
     store
         .set_device_artifact(&DEVICE, ArtifactKind::Trust, Some(2))
@@ -1121,18 +1167,20 @@ fn a_restore_keeps_artifacts<S: TestStore>(store: &mut S) {
         ArtifactKind::Trust,
         2,
         artifact::Outcome::Applied,
-        Reason::None,
+        Reason::None as u32,
         5,
     );
     store.record_report(&r).expect("record");
     store.restore();
     assert_eq!(
-        store.read_chunk(&sha(&m), 0, 10).expect("still published"),
+        store
+            .read_chunk(&m.manifest.sha256, 0, 10)
+            .expect("still published"),
         b[..10]
     );
     assert_eq!(
         store.fleet().expect("fleet"),
-        ArtifactSet::from([(ArtifactKind::Trust, m.clone())])
+        Fleet::from([default_for(&m)])
     );
     assert_eq!(
         load(store, &DEVICE).artifacts,

@@ -8,10 +8,10 @@ use sl_hunt::differential::{
 use sl_hunt::driver::{Driver, GRANT, Sent};
 use sl_hunt::op::{GenOptions, Op, Profile, generate};
 use sl_hunt::oracle::Snapshot;
-use sl_proto::artifact::{ArtifactKind, Manifest};
+use sl_proto::artifact::ArtifactKind;
 use sl_proto::ids::Class;
 use sl_proto::wire::{Ack, Body, Credit, DeviceState, Envelope};
-use sl_server_core::store::ArtifactReport;
+use sl_server_core::store::{ArtifactReport, Registration};
 use sl_server_core::types::Deferred;
 use sl_sim::gateway::SimGateway;
 use sl_sim::refserver::{Alert, DeviceKey, Reply, SessionId, StoredBlock};
@@ -157,8 +157,8 @@ struct Mutant {
 }
 
 impl ProtocolServer for Mutant {
-    fn register(&mut self, device: DeviceKey, public_key: [u8; 32], state: DeviceState) {
-        ProtocolServer::register(&mut self.inner, device, public_key, state)
+    fn register(&mut self, device: DeviceKey, reg: Registration) {
+        ProtocolServer::register(&mut self.inner, device, reg)
     }
     fn set_state(&mut self, device: &DeviceKey, state: DeviceState) {
         ProtocolServer::set_state(&mut self.inner, device, state)
@@ -236,11 +236,11 @@ impl ProtocolServer for Mutant {
     fn take_deferred(&mut self) -> Vec<Deferred> {
         ProtocolServer::take_deferred(&mut self.inner)
     }
-    fn publish(&mut self, manifest: Manifest, body: Vec<u8>) {
-        ProtocolServer::publish(&mut self.inner, manifest, body)
+    fn publish(&mut self, signed: &[u8], body: &[u8]) {
+        ProtocolServer::publish(&mut self.inner, signed, body)
     }
-    fn set_fleet(&mut self, kind: ArtifactKind, version: Option<u32>) {
-        ProtocolServer::set_fleet(&mut self.inner, kind, version)
+    fn set_fleet(&mut self, kind: ArtifactKind, hardware_id: &str, version: Option<u32>) {
+        ProtocolServer::set_fleet(&mut self.inner, kind, hardware_id, version)
     }
     fn set_device_artifact(
         &mut self,

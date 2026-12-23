@@ -11,9 +11,9 @@ use sl_proto::artifact::{ArtifactKind, Outcome, Reason};
 use sl_proto::compress::Compression;
 use sl_proto::ids::Class;
 use sl_proto::record::{Define, Kind};
-use sl_proto::trust::SignedTrustStore;
 use sl_proto::value::{Value, ValueType};
 use sl_proto::wire::{Body, Envelope};
+use sl_server_core::test_identity::{self, HARDWARE_ID};
 
 pub const HOSTNAME: &str = "ingest.sim";
 
@@ -32,7 +32,7 @@ pub struct Boat {
     /// `None` only inside `reboot`, while the parts are taken apart.
     device: Option<Device<MemStorage, MemSink>>,
     /// The compiled-in trust store the trust anchor opens over.
-    baseline: SignedTrustStore,
+    baseline: Vec<u8>,
     defs: [Define; 4],
     step: u64,
 }
@@ -42,9 +42,9 @@ pub struct Boat {
 const RUNNING: [u32; 4] = [0, 1, 1, 0];
 
 /// The test trust store, signed: the baseline of every boat not given another. Signed once.
-fn test_baseline() -> &'static SignedTrustStore {
-    static BASELINE: OnceLock<SignedTrustStore> = OnceLock::new();
-    BASELINE.get_or_init(sl_server_core::test_identity::trust_store)
+fn test_baseline() -> &'static [u8] {
+    static BASELINE: OnceLock<Vec<u8>> = OnceLock::new();
+    BASELINE.get_or_init(test_identity::trust_store)
 }
 
 fn config(
@@ -58,6 +58,7 @@ fn config(
         device_id,
         seed,
         hostname: hostname.into(),
+        hardware_id: HARDWARE_ID.into(),
         boot_id,
         running,
         recorder: RecorderConfig {
@@ -122,7 +123,7 @@ impl Boat {
         seed: [u8; 32],
         hostname: &str,
         capacity: u64,
-        baseline: &SignedTrustStore,
+        baseline: &[u8],
     ) -> Result<Self, OpenError> {
         let cfg = config(device_id, seed, hostname, 1, RUNNING);
         let (device, _) =
@@ -140,7 +141,7 @@ impl Boat {
             seed,
             hostname: hostname.into(),
             device: Some(device),
-            baseline: baseline.clone(),
+            baseline: baseline.to_vec(),
             defs: defs(),
             step: 0,
         })
@@ -156,7 +157,7 @@ impl Boat {
 
     /// A boat whose compiled-in trust store is `baseline` rather than the test store. Every
     /// boat's trust store lives in its storage, so stores accepted later persist across reboots.
-    pub fn with_trust(index: u32, capacity: u64, baseline: &SignedTrustStore) -> Self {
+    pub fn with_trust(index: u32, capacity: u64, baseline: &[u8]) -> Self {
         let mut device_id = [0u8; 16];
         device_id[..4].copy_from_slice(&index.to_le_bytes());
         let mut seed = [7u8; 32];
@@ -172,7 +173,7 @@ impl Boat {
         seed: [u8; 32],
         hostname: &str,
         capacity: u64,
-        baseline: &SignedTrustStore,
+        baseline: &[u8],
     ) -> Result<Self, OpenError> {
         Self::build(device_id, seed, hostname, capacity, baseline)
     }
@@ -183,12 +184,12 @@ impl Boat {
     }
 
     /// Hand the boat a newer trust store, as the shell does when one arrives.
-    pub fn offer_trust(&mut self, next: &SignedTrustStore) -> Result<(), OfferError> {
+    pub fn offer_trust(&mut self, next: &[u8]) -> Result<(), OfferError> {
         self.dev_mut().offer_trust(next)
     }
 
     /// The version of the trust store the boat holds.
-    pub fn trust_version(&self) -> u32 {
+    pub fn trust_version(&self) -> u64 {
         self.dev().trust().version
     }
 
@@ -229,10 +230,7 @@ impl Boat {
     /// after a reboot: the newest the sink applied, else the factory's. Trust's entry is unused.
     fn running_of(sink: &MemSink) -> [u32; 4] {
         ArtifactKind::ALL.map(|kind| {
-            let applied = sink
-                .applied()
-                .iter()
-                .filter(|(m, _)| m.kind() == Some(kind));
+            let applied = sink.applied().iter().filter(|(m, _)| m.kind == kind);
             applied
                 .map(|(m, _)| m.version)
                 .fold(RUNNING[kind.index()], u32::max)

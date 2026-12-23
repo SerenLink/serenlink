@@ -80,19 +80,19 @@ pub enum Op {
     /// then a Welcome claiming every class backed up to the device's end.
     ForgedServer { dev: usize },
     /// Control lane: the server publishes the next version of `ArtifactKind::ALL[kind % 4]`,
-    /// about `size_kb` KiB (a trust store is its own size). A configuration is `dev`'s, signed
-    /// by the test identity; the rest by the test release key. A trust store keeps key 1.
-    Publish { dev: usize, kind: u8, size_kb: u32 },
-    /// The fleet default of release kind `RELEASE_KINDS[kind % 3]` becomes its newest
-    /// published version, or (`!set`) is dropped.
+    /// signed by the test release key, its body decided by kind and version alone. A trust
+    /// store keeps that key.
+    Publish { kind: u8 },
+    /// The fleet default of `RELEASE_KINDS[kind % 3]` becomes its newest published version, or
+    /// (`!set`) is dropped.
     Fleet { kind: u8, set: bool },
     /// `dev` is pinned to the newest published version of `RELEASE_KINDS[kind % 3]`, or
     /// (`!set`) unpinned.
     Pin { dev: usize, kind: u8, set: bool },
-    /// `dev`'s configuration becomes the newest published for it.
+    /// `dev` is pinned to the newest configuration published.
     ConfigSet { dev: usize },
     /// A byzantine server: an Offer joins the down queue, holding the last genuine offer and a
-    /// manifest with a forged signature, an older version, another device's configuration or
+    /// manifest signed by a key no store holds, of an older version, for other hardware or for
     /// an oversize body (`how % 4`). Skipped by the differential.
     ForgeOffer { dev: usize, how: u8 },
     /// A byzantine server: a Chunk with corrupt bytes, the wrong offset, or running past the
@@ -106,10 +106,9 @@ pub enum Op {
     /// `dev`'s gates open: every deferred apply is made active, or fails if its body is gone.
     FinishDeferred { dev: usize },
     /// A release-key rotation: the server publishes the next trust store, which adds release
-    /// key 2, then the next version of `ROTATED_KINDS[kind % 2]` (about `size_kb` KiB) signed
-    /// by key 2, and makes both the fleet defaults, the store first. Every trust store
-    /// published after it keeps key 2.
-    Rotate { kind: u8, size_kb: u32 },
+    /// key 2, then the next version of `ROTATED_KINDS[kind % 2]` signed by key 2, and makes both
+    /// the fleet defaults, the store first. Every trust store published after it keeps key 2.
+    Rotate { kind: u8 },
 }
 
 impl Op {
@@ -207,16 +206,6 @@ impl Op {
                 at: at / 2,
             }),
             Op::CommitDelay { ops } if ops > 1 => out.push(Op::CommitDelay { ops: 1 }),
-            Op::Publish { dev, kind, size_kb } if size_kb > 0 => {
-                out.push(Op::Publish {
-                    dev,
-                    kind,
-                    size_kb: 0,
-                });
-            }
-            Op::Rotate { kind, size_kb } if size_kb > 0 => {
-                out.push(Op::Rotate { kind, size_kb: 0 })
-            }
             Op::SlowRead {
                 dev,
                 rounds,
@@ -444,6 +433,12 @@ fn pick(rng: &mut SmallRng, weights: &[u32]) -> usize {
     unreachable!("weights sum to total")
 }
 
+/// `Publish` and `Rotate` once held a body size. It is still drawn, and not used, so that every
+/// seed goes on standing for the same ops.
+fn unused_size(rng: &mut SmallRng) {
+    let _: u32 = rng.gen_range(0..48);
+}
+
 /// The scenario a profile and seed stand for. The same inputs always give the same scenario.
 pub fn generate(profile: Profile, seed: u64, opts: &GenOptions) -> Scenario {
     let mut rng = SmallRng::seed_from_u64(seed ^ ((profile as u64) << 56));
@@ -556,11 +551,11 @@ pub fn generate(profile: Profile, seed: u64, opts: &GenOptions) -> Scenario {
                     Op::ForgedServer { dev }
                 }
             }
-            22 => Op::Publish {
-                dev,
-                kind: rng.gen_range(0..4),
-                size_kb: rng.gen_range(0..48),
-            },
+            22 => {
+                let kind = rng.gen_range(0..4);
+                unused_size(&mut rng);
+                Op::Publish { kind }
+            }
             23 => Op::Fleet {
                 kind: rng.gen_range(0..3),
                 set: rng.gen_bool(0.8),
@@ -585,10 +580,11 @@ pub fn generate(profile: Profile, seed: u64, opts: &GenOptions) -> Scenario {
                 on: rng.gen_bool(0.5),
             },
             30 => Op::FinishDeferred { dev },
-            _ => Op::Rotate {
-                kind: rng.gen_range(0..2),
-                size_kb: rng.gen_range(0..48),
-            },
+            _ => {
+                let kind = rng.gen_range(0..2);
+                unused_size(&mut rng);
+                Op::Rotate { kind }
+            }
         };
         ops.push(op);
     }

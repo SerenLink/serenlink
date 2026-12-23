@@ -2,10 +2,10 @@
 //! reference server and against the gateway alike.
 use std::borrow::Cow;
 
-use sl_proto::artifact::{ArtifactKind, Manifest};
+use sl_proto::artifact::ArtifactKind;
 use sl_proto::ids::Class;
 use sl_proto::wire::{DeviceState, Envelope};
-use sl_server_core::store::{Archived, ArtifactReport};
+use sl_server_core::store::{Archived, ArtifactReport, Registration};
 use sl_server_core::types::{Alert, Deferred, DeviceKey, Reply, SessionId, StoredBlock};
 
 /// A fault only a server with a commit pipeline has.
@@ -22,7 +22,7 @@ pub enum Fault {
 }
 
 pub trait ProtocolServer {
-    fn register(&mut self, device: DeviceKey, public_key: [u8; 32], state: DeviceState);
+    fn register(&mut self, device: DeviceKey, reg: Registration);
     /// Change a device's state; its session ends.
     fn set_state(&mut self, device: &DeviceKey, state: DeviceState);
     /// The wall clock the server stamps Welcomes with.
@@ -69,12 +69,12 @@ pub trait ProtocolServer {
         Vec::new()
     }
     /// Publish an artifact. Its signature is not checked: a device must refuse a forged one.
-    fn publish(&mut self, manifest: Manifest, body: Vec<u8>);
-    /// Make the published `version` of release kind `kind` the fleet default, or (`None`) drop
-    /// the default. Panics for a version not published.
-    fn set_fleet(&mut self, kind: ArtifactKind, version: Option<u32>);
-    /// Pin a release kind for one device, or set its configuration; `None` clears it. Panics
-    /// for a version not published.
+    fn publish(&mut self, signed: &[u8], body: &[u8]);
+    /// Make `version` of `kind`, published for `hardware_id`, the default of its devices, or
+    /// (`None`) drop the default. Panics for a version not published.
+    fn set_fleet(&mut self, kind: ArtifactKind, hardware_id: &str, version: Option<u32>);
+    /// Pin a kind for one device; `None` clears the pin. Panics for a version not published for
+    /// its hardware.
     fn set_device_artifact(&mut self, device: &DeviceKey, kind: ArtifactKind, version: Option<u32>);
     /// What the device last reported of each kind, in kind order.
     fn reports(&self, device: &DeviceKey) -> Vec<ArtifactReport>;

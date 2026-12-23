@@ -1,50 +1,182 @@
 //! Fixed keys for tests and simulations. Nothing a real device holds ever trusts
 //! `RELEASE_SEED`: it is public.
-use sl_proto::auth::{KeySigner, Signer as _};
-use sl_proto::identity::{IdentityCert, ServerIdentity, SignedIdentityCert};
-use sl_proto::trust::{ReleaseKey, SignedTrustStore, TrustStore};
-use sl_proto::wire::Challenge;
+use std::path::Path;
 
-pub const RELEASE_KEY_ID: u32 = 1;
+use sha2::{Digest, Sha256};
+use sl_proto::artifact::ArtifactKind;
+use sl_proto::auth::{KeySigner, Signer as _};
+use sl_proto::v2::device_cert::DeviceCert;
+use sl_proto::v2::identity::{IdentityCert, ServerIdentity};
+use sl_proto::v2::manifest::Manifest;
+use sl_proto::v2::release::{ReleaseKey, ReleaseSecret, Roles};
+use sl_proto::v2::signed::{self, Kind};
+use sl_proto::v2::trust::{Thresholds, TrustStore};
+use sl_proto::wire::{Challenge, DeviceState};
+
+use crate::store::Registration;
+use crate::types::DeviceKey;
+
+/// The Ed25519 half of the test release key, which decides the SLH-DSA half too: a release key
+/// is named by this seed here.
 pub const RELEASE_SEED: [u8; 32] = [0x52; 32];
 pub const IDENTITY_SEED: [u8; 32] = [0x49; 32];
 pub const SERIAL: u64 = 1;
 /// A release key no test trust store holds.
 pub const ROGUE_SEED: [u8; 32] = [0x66; 32];
+/// The hardware every simulated device is.
+pub const HARDWARE_ID: &str = "sl-test";
 
-fn public(seed: &[u8; 32]) -> Vec<u8> {
-    KeySigner::from_seed(*seed).public_key().to_vec()
+/// Signing with SLH-DSA takes over a second, and nextest runs each test in a process of its own,
+/// so what was signed once is kept under `target/`, by content. Fixed test keys only.
+pub fn signed_once(
+    kind: &str,
+    signers: &[[u8; 32]],
+    payload: &[u8],
+    sign: impl FnOnce() -> Vec<u8>,
+) -> Vec<u8> {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-signatures");
+    let mut h = Sha256::new();
+    for part in [kind.as_bytes(), &signers.concat(), payload] {
+        h.update((part.len() as u32).to_le_bytes());
+        h.update(part);
+    }
+    let name: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    let path = dir.join(name);
+    if let Some(kept) = std::fs::read(&path).ok().and_then(|b| unwrap_checked(&b)) {
+        return kept;
+    }
+    let signed = sign();
+    let aside = path.with_extension(std::process::id().to_string());
+    let _ = std::fs::create_dir_all(&dir);
+    let _ =
+        std::fs::write(&aside, wrap_checked(&signed)).and_then(|()| std::fs::rename(&aside, &path));
+    signed
 }
 
-/// Version 1: the test release key, `min_serial` 1, nothing revoked.
-pub fn trust_store() -> SignedTrustStore {
-    let store = TrustStore {
-        version: 1,
-        release_keys: vec![ReleaseKey {
-            id: RELEASE_KEY_ID,
-            pubkey: public(&RELEASE_SEED),
-        }],
-        min_serial: 1,
-        revoked_serials: vec![],
-        tls_roots: vec![],
-    };
-    SignedTrustStore::sign(&store, RELEASE_KEY_ID, &RELEASE_SEED)
+fn wrap_checked(bytes: &[u8]) -> Vec<u8> {
+    [bytes, &Sha256::digest(bytes)].concat()
 }
 
-/// The test identity for `hostname`, certified by the test release key.
+fn unwrap_checked(file: &[u8]) -> Option<Vec<u8>> {
+    let (bytes, sum) = file.split_last_chunk::<32>()?;
+    (Sha256::digest(bytes).as_slice() == sum).then(|| bytes.to_vec())
+}
+
+fn secret(seed: &[u8; 32]) -> ReleaseSecret {
+    ReleaseSecret::from_seeds(seed, &[seed[0]; 48])
+}
+
+/// The public half of the release key `seed`, holding every role.
+pub fn release_key(seed: &[u8; 32]) -> ReleaseKey {
+    let halves = signed_once("public halves", &[*seed], &[], || {
+        let key = secret(seed).public(Roles::ALL);
+        [key.ed25519, key.slh_dsa].concat()
+    });
+    let half = |at: usize| halves[at..at + 32].try_into().expect("two halves of 32");
+    ReleaseKey {
+        ed25519: half(0),
+        slh_dsa: half(32),
+        roles: Roles::ALL,
+        valid_from_ms: 0,
+        valid_until_ms: None,
+    }
+}
+
+/// `payload` signed as an object of `kind`, unchecked: it may be one no signer would make.
+fn sign(kind: Kind, payload: Vec<u8>, signers: &[[u8; 32]]) -> Vec<u8> {
+    signed_once(kind.content_type(), signers, &payload.clone(), || {
+        let secrets: Vec<ReleaseSecret> = signers.iter().map(secret).collect();
+        let secrets: Vec<&ReleaseSecret> = secrets.iter().collect();
+        signed::seal_multi(kind, payload, &secrets).expect("there is a signer")
+    })
+}
+
+/// Store `version` holding the release keys `keys`: never stale, identity serials from 1,
+/// nothing revoked.
+pub fn store_of(version: u64, keys: &[[u8; 32]]) -> TrustStore {
+    TrustStore {
+        version,
+        fresh_until_ms: u64::MAX,
+        release_keys: keys.iter().map(release_key).collect(),
+        thresholds: Thresholds::ONE,
+        min_identity_serial: 1,
+        identity_floor: vec![],
+        revoked_identity_serials: vec![],
+        min_full_version: 2,
+        appliance_tls_root: None,
+        device_floor: vec![],
+        revoked_devices: vec![],
+    }
+}
+
+pub fn sign_store(store: &TrustStore, signers: &[[u8; 32]]) -> Vec<u8> {
+    sign(Kind::TrustStore, store.to_payload(), signers)
+}
+
+/// Version 1, holding the test release key.
+pub fn trust_store() -> Vec<u8> {
+    sign_store(&store_of(1, &[RELEASE_SEED]), &[RELEASE_SEED])
+}
+
+/// The test identity for `hostname`, certified by the test release key for any hardware.
 pub fn identity(hostname: &str) -> ServerIdentity {
     identity_with(SERIAL, &[hostname], &RELEASE_SEED)
 }
 
 pub fn identity_with(serial: u64, hostnames: &[&str], release_seed: &[u8; 32]) -> ServerIdentity {
     let cert = IdentityCert {
-        identity_pubkey: public(&IDENTITY_SEED),
-        serial,
+        public_key: KeySigner::from_seed(IDENTITY_SEED).public_key(),
         hostnames: hostnames.iter().map(|h| (*h).to_string()).collect(),
+        serial,
+        hardware_ids: vec![],
     };
-    let signed = SignedIdentityCert::sign(&cert, RELEASE_KEY_ID, release_seed);
-    ServerIdentity::new(IDENTITY_SEED, signed.to_bytes())
-        .expect("the test certificate names the test key")
+    let signed = sign(Kind::IdentityCert, cert.to_payload(), &[*release_seed]);
+    ServerIdentity::new(IDENTITY_SEED, signed).expect("the test certificate names the test key")
+}
+
+/// The certificate of `device`, issued by the test identity key.
+pub fn device_cert(device: &DeviceKey, public_key: &[u8; 32]) -> Vec<u8> {
+    let cert = DeviceCert {
+        public_key: *public_key,
+        device_id: *device,
+        hardware_id: HARDWARE_ID.into(),
+        serial: 1,
+    };
+    cert.sign(&KeySigner::from_seed(IDENTITY_SEED))
+        .expect("the test certificate is well formed")
+}
+
+/// What the registry says of `device`: the test hardware, and its certificate.
+pub fn registration(device: &DeviceKey, public_key: [u8; 32], state: DeviceState) -> Registration {
+    Registration {
+        public_key,
+        hardware_id: HARDWARE_ID.into(),
+        certificate: device_cert(device, &public_key),
+        state,
+    }
+}
+
+/// What a manifest for `body` says: the test hardware, protocols 1 and 2, never stale.
+pub fn manifest_for(kind: ArtifactKind, version: u32, body: &[u8]) -> Manifest {
+    Manifest {
+        kind,
+        version,
+        hardware_id: HARDWARE_ID.into(),
+        size: body.len() as u64,
+        sha256: Sha256::digest(body).into(),
+        protocol_versions: vec![1, 2],
+        fresh_until_ms: Some(u64::MAX),
+    }
+}
+
+/// `m` signed as it stands: no check is made, so that a test can forge one.
+pub fn sign_manifest(m: &Manifest, signers: &[[u8; 32]]) -> Vec<u8> {
+    sign(Kind::ReleaseManifest, m.to_payload(), signers)
+}
+
+/// `manifest_for`, signed by the test release key.
+pub fn manifest(kind: ArtifactKind, version: u32, body: &[u8]) -> Vec<u8> {
+    sign_manifest(&manifest_for(kind, version, body), &[RELEASE_SEED])
 }
 
 /// The Challenge an honest server with the test identity for `hostname` sends `device_id` on
@@ -71,9 +203,7 @@ pub fn trust() -> TrustStore {
     static TRUST: std::sync::OnceLock<TrustStore> = std::sync::OnceLock::new();
     TRUST
         .get_or_init(|| {
-            trust_store()
-                .open_baseline()
-                .expect("the test trust store verifies")
+            TrustStore::open_baseline(&trust_store()).expect("the test trust store verifies")
         })
         .clone()
 }

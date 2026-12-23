@@ -10,16 +10,21 @@
 //! what the device runs is refused `NotNewer`, so a rollback is a re-publish under a newer
 //! version. A device's factory configuration is version 0.
 use alloc::collections::BTreeSet;
+use alloc::string::String;
 use alloc::vec::Vec;
 
 use sha2::{Digest, Sha256};
-use sl_proto::artifact::{ArtifactKind, MAX_CHUNK, Manifest, Outcome, Reason, verify_manifest};
-use sl_proto::trust::{MAX_TRUST_STORE_BYTES, SignedTrustStore, TrustError, TrustStore};
+use sl_proto::artifact::{ArtifactKind, MAX_CHUNK, Outcome, Reason};
+use sl_proto::v2::manifest::{MAX_MANIFEST_BYTES, Manifest};
+use sl_proto::v2::refusal::Refusal;
+use sl_proto::v2::signed::{self, Kind};
+use sl_proto::v2::trust::{MAX_TRUST_STORE_BYTES, TrustStore};
 use sl_proto::wire::{Body, Chunk, Envelope, Fetch, Offer, Report};
 
+use crate::session::stated_version;
 use crate::sink::{ApplyResult, ArtifactSink};
 use crate::storage::Storage;
-use crate::trust::{OfferError, TrustAnchor};
+use crate::trust::{OfferError, TrustAnchor, parse_unverified};
 
 /// What a `Chunk` changed that the shell must act on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,10 +41,16 @@ pub enum Event {
 /// offer endlessly many bad manifests, and the device's memory must not grow with them.
 pub const MAX_REFUSED: usize = 32;
 
+/// A manifest that verified, and the bytes it verified as: what it is judged again by when the
+/// trust store changes.
+struct Verified {
+    m: Manifest,
+    signed: Vec<u8>,
+}
+
 /// The download under way: one at a time, across all kinds.
 struct Download {
     m: Manifest,
-    kind: ArtifactKind,
     /// The offset the next `Fetch` asks for; every byte below it is in the sink.
     next: u64,
     /// The body already failed its hash once and was fetched again from 0.
@@ -47,15 +58,19 @@ struct Download {
 }
 
 pub struct Control {
-    device_id: [u8; 16],
+    hardware_id: String,
     /// By `ArtifactKind::index`; Trust's entry is unused (the trust store knows its version).
     running: [u32; 4],
     /// The last `Offer` as it arrived, and the trust store it was last judged against: judged
     /// again when the store changes, or when a trust store it holds fails.
     offer: Option<Offer>,
     store: Option<TrustStore>,
+    /// The protocol versions the server speaks, and trusted time if the device had any, both as
+    /// of the last `Offer`.
+    server_versions: Vec<u32>,
+    now_utc_ms: Option<u64>,
     /// The current offer, by kind, with every manifest already verified.
-    offered: [Option<Manifest>; 4],
+    offered: [Option<Verified>; 4],
     current: Option<Download>,
     /// The (kind, version) of the `Fetch` not yet answered. It outlives a withdrawn download:
     /// the server allows one `Fetch` outstanding, so nothing is fetched until its `Chunk`
@@ -63,35 +78,58 @@ pub struct Control {
     in_flight: Option<(u32, u32)>,
     /// (kind, version) already reported refused this session, so each is reported once; at
     /// most `MAX_REFUSED` of them.
-    refused: BTreeSet<(u32, u32)>,
+    refused: BTreeSet<(ArtifactKind, u32)>,
     /// Failed this session: not fetched again until the next one.
     failed: BTreeSet<(ArtifactKind, u32)>,
     /// The server answered an empty `Chunk`: no longer offered, until the next `Offer` says.
     gone: BTreeSet<(ArtifactKind, u32)>,
     /// Verified and held by the sink, waiting on the device's own gates for `finish`. Kept
     /// across sessions: the shell may apply one long after the link dropped.
-    deferred: Vec<Manifest>,
+    deferred: Vec<Verified>,
     reports: Vec<Report>,
+    /// Offered manifests that named nothing to report.
+    skipped: u64,
 }
 
-fn report(kind: u32, version: u32, outcome: Outcome, reason: Reason) -> Report {
+fn report(kind: ArtifactKind, version: u32, outcome: Outcome, reason: u32) -> Report {
     Report {
-        kind,
+        kind: kind as u32,
         version,
         outcome: outcome as u32,
-        reason: reason as u32,
+        reason,
     }
+}
+
+fn applied(kind: ArtifactKind, version: u32) -> Report {
+    report(kind, version, Outcome::Applied, Reason::None as u32)
+}
+
+/// Whether a trust store still to come could turn this refusal: its new keys may be the ones that
+/// signed, or its thresholds others.
+fn may_yet_verify(refusal: Refusal) -> bool {
+    matches!(
+        refusal,
+        Refusal::BadSignature | Refusal::ThresholdNotMet | Refusal::UnknownAlgorithm
+    )
+}
+
+/// What a signed manifest says, not believed: only to tell which (kind, version) it is about.
+fn read_unverified(signed: &[u8]) -> Result<Manifest, Refusal> {
+    let payload = signed::payload_unverified(signed, Kind::ReleaseManifest, MAX_MANIFEST_BYTES)?;
+    Manifest::from_payload(&payload)
 }
 
 impl Control {
     /// `running[k.index()]` for Configuration, Tables, Firmware; Trust's entry is ignored
     /// (the trust store's own version is used).
-    pub fn new(device_id: [u8; 16], running: [u32; 4]) -> Self {
+    pub fn new(hardware_id: String, running: [u32; 4]) -> Self {
         Self {
-            device_id,
+            hardware_id,
             running,
             offer: None,
             store: None,
+            server_versions: Vec::new(),
+            now_utc_ms: None,
             offered: Default::default(),
             current: None,
             in_flight: None,
@@ -100,14 +138,21 @@ impl Control {
             gone: BTreeSet::new(),
             deferred: Vec::new(),
             reports: Vec::new(),
+            skipped: 0,
         }
     }
 
     pub fn running(&self, kind: ArtifactKind, trust: &TrustStore) -> u32 {
         match kind {
-            ArtifactKind::Trust => trust.version,
+            ArtifactKind::Trust => stated_version(trust),
             k => self.running[k.index()],
         }
+    }
+
+    /// How many offered manifests could not be read, or were of a kind this build does not know.
+    /// They name nothing a report could be about.
+    pub fn skipped(&self) -> u64 {
+        self.skipped
     }
 
     /// The session ended. The sink keeps its partial, so the next session resumes it; what was
@@ -126,91 +171,121 @@ impl Control {
     /// Replace what is offered (spec 2.1). A manifest is believed only once it verifies; a
     /// refusal is reported once per (kind, version) per session, so a server that keeps
     /// offering the same bad manifest hears about it once.
-    pub fn on_offer(&mut self, offer: Offer, trust: &TrustStore) {
+    ///
+    /// `server_versions` are the protocol versions this server speaks, and `now_utc_ms` is
+    /// trusted time, if the device has any: never the server's.
+    pub fn on_offer(
+        &mut self,
+        offer: Offer,
+        trust: &TrustStore,
+        server_versions: &[u32],
+        now_utc_ms: Option<u64>,
+    ) {
         self.gone.clear();
+        for signed in &offer.signed {
+            self.skipped += u64::from(read_unverified(signed).is_err());
+        }
         self.offer = Some(offer);
         self.store = Some(trust.clone());
+        self.server_versions = server_versions.to_vec();
+        self.now_utc_ms = now_utc_ms;
         self.judge();
+    }
+
+    /// The manifest in `signed`, if this device may install it.
+    fn verify(&self, signed: &[u8], trust: &TrustStore) -> Result<Manifest, Refusal> {
+        let m = Manifest::open(signed, trust, &self.hardware_id, None, self.now_utc_ms)?;
+        if m.kind == ArtifactKind::Firmware
+            && !m
+                .protocol_versions
+                .iter()
+                .any(|v| self.server_versions.contains(v))
+        {
+            // It could never reach this server again.
+            return Err(Refusal::Unsupported);
+        }
+        Ok(m)
     }
 
     /// A newer trust store this offer holds, that verifies, has not failed this session and
     /// was not withdrawn (an empty `Chunk`): it may carry the key that signs the rest (amended
     /// in the final review).
     fn pending_trust(&self, offer: &Offer, trust: &TrustStore) -> bool {
-        offer.manifests.iter().any(|m| {
-            m.kind == ArtifactKind::Trust as u32
-                && m.version > trust.version
-                && !self.failed.contains(&(ArtifactKind::Trust, m.version))
-                && !self.gone.contains(&(ArtifactKind::Trust, m.version))
-                && verify_manifest(m, trust, &self.device_id).is_ok()
+        offer.signed.iter().any(|signed| {
+            read_unverified(signed).is_ok_and(|m| {
+                let at = (ArtifactKind::Trust, m.version);
+                m.kind == ArtifactKind::Trust
+                    && m.version > stated_version(trust)
+                    && !self.failed.contains(&at)
+                    && !self.gone.contains(&at)
+            }) && self.verify(signed, trust).is_ok()
         })
     }
 
     /// Judge the kept offer against the kept store. While it holds a pending trust store, a
-    /// manifest of another kind whose signature does not verify is neither refused nor
+    /// manifest of another kind whose signatures do not verify is neither refused nor
     /// fetched: it is judged again once that store is applied, refused or failed. A manifest
-    /// of a kind this device does not know is skipped without a report, for a newer server's
-    /// sake. Deferred applies the store no longer verifies are dropped and refused.
+    /// that cannot be read, or of a kind this device does not know, is skipped without a
+    /// report, for a newer server's sake. Deferred applies that no longer verify are dropped
+    /// and refused.
     fn judge(&mut self) {
         let (Some(offer), Some(trust)) = (self.offer.take(), self.store.take()) else {
             return;
         };
         let pending = self.pending_trust(&offer, &trust);
-        let mut offered: [Option<Manifest>; 4] = Default::default();
-        for m in &offer.manifests {
-            // An unknown kind is skipped, and so is the version the device runs, before its
-            // signature: the store may since have dropped the key that signed it, and nothing
-            // is fetched either way.
-            let Some(known) = ArtifactKind::from_u32(m.kind) else {
+        let mut offered: [Option<Verified>; 4] = Default::default();
+        for signed in &offer.signed {
+            let Ok(stated) = read_unverified(signed) else {
                 continue;
             };
-            if m.version == self.running(known, &trust) {
+            let (kind, version) = (stated.kind, stated.version);
+            let running = self.running(kind, &trust);
+            // The version the device runs is skipped before its signature: the store may since
+            // have dropped the key that signed it, and nothing is fetched either way.
+            if version == running {
                 continue;
             }
-            let kind = match verify_manifest(m, &trust, &self.device_id) {
-                Ok(kind) => kind,
-                Err(e) => {
-                    let held_back = pending
-                        && e.reason() == Reason::Signature
-                        && m.kind != ArtifactKind::Trust as u32;
+            let m = match self.verify(signed, &trust) {
+                Ok(m) => m,
+                Err(refusal) => {
+                    let held_back =
+                        pending && may_yet_verify(refusal) && kind != ArtifactKind::Trust;
                     if !held_back {
-                        self.refuse(m.kind, m.version, e.reason());
+                        self.refuse(kind, version, refusal);
                     }
                     continue;
                 }
             };
-            let running = self.running(kind, &trust);
-            if self.failed.contains(&(kind, m.version))
-                || self
-                    .deferred
-                    .iter()
-                    .any(|d| d.kind() == Some(kind) && d.version == m.version)
-            {
+            if self.failed.contains(&(kind, version)) || self.is_deferred(kind, version) {
                 continue;
             }
-            if m.version < running {
-                self.refuse(m.kind, m.version, Reason::NotNewer);
+            if version < running {
+                self.refuse(kind, version, Refusal::NotNewer);
                 continue;
             }
             // Two of one kind in one offer: the newer is the one worth having.
             let slot = &mut offered[kind.index()];
-            if slot.as_ref().is_none_or(|held| held.version < m.version) {
-                *slot = Some(m.clone());
+            if slot.as_ref().is_none_or(|held| held.m.version < version) {
+                *slot = Some(Verified {
+                    m,
+                    signed: signed.clone(),
+                });
             }
         }
-        // A deferred apply is believed only while the store still verifies it. Dropping one is
-        // always reported, past `MAX_REFUSED` too: the shell held it, and the server must
-        // learn it will not run. The cap bounds what is remembered, not this.
+        // A deferred apply is believed only while it still verifies. Dropping one is always
+        // reported, past `MAX_REFUSED` too: the shell held it, and the server must learn it
+        // will not run. The cap bounds what is remembered, not this.
         let mut kept = Vec::new();
         for d in core::mem::take(&mut self.deferred) {
-            match verify_manifest(&d, &trust, &self.device_id) {
+            let at = (d.m.kind, d.m.version);
+            match self.verify(&d.signed, &trust) {
                 Ok(_) => kept.push(d),
-                Err(e) if !self.refused.contains(&(d.kind, d.version)) => {
+                Err(refusal) if !self.refused.contains(&at) => {
                     if self.refused.len() < MAX_REFUSED {
-                        self.refused.insert((d.kind, d.version));
+                        self.refused.insert(at);
                     }
                     self.reports
-                        .push(report(d.kind, d.version, Outcome::Refused, e.reason()));
+                        .push(report(at.0, at.1, Outcome::Refused, refusal.code().into()));
                 }
                 Err(_) => {}
             }
@@ -218,12 +293,12 @@ impl Control {
         self.deferred = kept;
         self.offered = offered;
         if let Some(d) = &self.current
-            // The whole manifest, not just (kind, version): one re-signed at the same version
-            // restarts the download, as the sink's partial may be of different bytes.
-            && (self.offered[d.kind.index()].as_ref() != Some(&d.m)
+            // The whole manifest, not just (kind, version): one of other bytes under the same
+            // version restarts the download, since the sink's partial is of the old ones.
+            && (self.offered[d.m.kind.index()].as_ref().map(|o| &o.m) != Some(&d.m)
                 // A pending trust store goes first, so what it revokes is never applied; the
                 // sink keeps the partial, and the download resumes from it afterwards.
-                || (pending && d.kind != ArtifactKind::Trust))
+                || (pending && d.m.kind != ArtifactKind::Trust))
         {
             // Withdrawn: its Fetch stays in flight, and the Chunk answering it is ignored,
             // being no longer current.
@@ -242,13 +317,14 @@ impl Control {
         self.judge();
     }
 
-    fn refuse(&mut self, kind: u32, version: u32, reason: Reason) {
+    fn refuse(&mut self, kind: ArtifactKind, version: u32, refusal: Refusal) {
         if self.refused.len() >= MAX_REFUSED || self.refused.contains(&(kind, version)) {
             return;
         }
         self.refused.insert((kind, version));
+        let code = refusal.code().into();
         self.reports
-            .push(report(kind, version, Outcome::Refused, reason));
+            .push(report(kind, version, Outcome::Refused, code));
     }
 
     /// Queue a `Failed` report and stop fetching (kind, version) this session. A trust store
@@ -256,7 +332,7 @@ impl Control {
     fn fail(&mut self, kind: ArtifactKind, version: u32, reason: Reason) {
         self.failed.insert((kind, version));
         self.reports
-            .push(report(kind as u32, version, Outcome::Failed, reason));
+            .push(report(kind, version, Outcome::Failed, reason as u32));
         if kind == ArtifactKind::Trust {
             self.rejudge(None);
         }
@@ -290,11 +366,11 @@ impl Control {
         );
         if let Some(d) = &self.current {
             out.push(Envelope::of(Body::Fetch(Fetch {
-                kind: d.kind as u32,
+                kind: d.m.kind as u32,
                 version: d.m.version,
                 offset: d.next,
             })));
-            self.in_flight = Some((d.kind as u32, d.m.version));
+            self.in_flight = Some((d.m.kind as u32, d.m.version));
         }
         out
     }
@@ -304,12 +380,12 @@ impl Control {
     /// always below the size, and that byte arriving completes it and runs the check.
     fn start<K: ArtifactSink>(&mut self, sink: &mut K) {
         for kind in ArtifactKind::FETCH_ORDER {
-            let Some(m) = self.offered[kind.index()].clone() else {
+            let Some(m) = self.offered[kind.index()].as_ref().map(|o| o.m.clone()) else {
                 continue;
             };
             // A deferred apply owns the sink's slot for its kind until `finish`: beginning
             // another download would discard its body.
-            if self.deferred.iter().any(|d| d.kind() == Some(kind)) {
+            if self.deferred.iter().any(|d| d.m.kind == kind) {
                 continue;
             }
             if self.gone.contains(&(kind, m.version)) || self.failed.contains(&(kind, m.version)) {
@@ -329,7 +405,6 @@ impl Control {
             };
             self.current = Some(Download {
                 m,
-                kind,
                 next,
                 mismatched: false,
             });
@@ -358,7 +433,7 @@ impl Control {
         let Some(d) = &mut self.current else {
             return Event::None;
         };
-        let (kind, version) = (d.kind, d.m.version);
+        let (kind, version) = (d.m.kind, d.m.version);
         if chunk.bytes.is_empty() {
             self.gone.insert((kind, version));
             self.drop_download();
@@ -393,12 +468,14 @@ impl Control {
                 self.fail(kind, version, Reason::Storage);
                 Event::None
             }
-            Some(sha) if Some(sha) == d.m.sha() => {
-                let m = d.m.clone();
+            Some(sha) if sha == d.m.sha256 => {
                 // The download is over whatever `complete` decides; the offer no longer holds it.
                 self.drop_download();
-                self.offered[kind.index()] = None;
-                self.complete(&m, kind, sink, anchor, storage)
+                match self.offered[kind.index()].take() {
+                    Some(done) => self.complete(done, sink, anchor, storage),
+                    // Not reached: `judge` drops a download the offer does not hold.
+                    None => Event::None,
+                }
             }
             Some(_) if !d.mismatched => {
                 d.mismatched = true;
@@ -432,7 +509,7 @@ impl Control {
         let Some(at) = self
             .deferred
             .iter()
-            .position(|m| m.kind() == Some(kind) && m.version == version)
+            .position(|d| d.m.kind == kind && d.m.version == version)
         else {
             return false;
         };
@@ -444,7 +521,7 @@ impl Control {
             }
         }
         self.reports
-            .push(report(kind as u32, version, outcome, reason));
+            .push(report(kind, version, outcome, reason as u32));
         true
     }
 
@@ -452,7 +529,7 @@ impl Control {
     pub fn is_deferred(&self, kind: ArtifactKind, version: u32) -> bool {
         self.deferred
             .iter()
-            .any(|m| m.kind() == Some(kind) && m.version == version)
+            .any(|d| d.m.kind == kind && d.m.version == version)
     }
 
     /// An artifact the shell applied outside a live deferral, such as firmware that passed its
@@ -461,8 +538,7 @@ impl Control {
     /// `Session::set_running`.
     pub fn report_applied(&mut self, kind: ArtifactKind, version: u32) {
         self.raise(kind, version);
-        self.reports
-            .push(report(kind as u32, version, Outcome::Applied, Reason::None));
+        self.reports.push(applied(kind, version));
     }
 
     /// The failing twin of `report_applied`: an artifact the shell tried outside a live
@@ -484,32 +560,27 @@ impl Control {
     /// A verified body: make it active (spec 2.3).
     fn complete<K: ArtifactSink, S: Storage>(
         &mut self,
-        m: &Manifest,
-        kind: ArtifactKind,
+        done: Verified,
         sink: &mut K,
         anchor: &mut TrustAnchor,
         storage: &mut S,
     ) -> Event {
+        let (kind, version) = (done.m.kind, done.m.version);
         if kind == ArtifactKind::Trust {
-            return self.complete_trust(m, sink, anchor, storage);
+            return self.complete_trust(&done.m, sink, anchor, storage);
         }
-        match sink.apply(m) {
+        match sink.apply(&done.m) {
             ApplyResult::Applied => {
-                self.raise(kind, m.version);
-                self.reports.push(report(
-                    kind as u32,
-                    m.version,
-                    Outcome::Applied,
-                    Reason::None,
-                ));
-                Event::Applied(kind, m.version)
+                self.raise(kind, version);
+                self.reports.push(applied(kind, version));
+                Event::Applied(kind, version)
             }
             ApplyResult::Deferred => {
-                self.deferred.push(m.clone());
+                self.deferred.push(done);
                 Event::None
             }
             ApplyResult::Failed => {
-                self.fail(kind, m.version, Reason::Apply);
+                self.fail(kind, version, Reason::Apply);
                 Event::None
             }
         }
@@ -525,23 +596,23 @@ impl Control {
         let v = m.version;
         // Refusals go straight to `reports`, not through `refused`: the `failed` set below is
         // what stops the same store being fetched again.
-        let refuse = |c: &mut Self, reason| {
+        let refuse = |c: &mut Self, refusal: Refusal| {
             // Not fetched again this session: the same bytes would be refused again.
             c.failed.insert((ArtifactKind::Trust, v));
             c.reports.push(report(
-                ArtifactKind::Trust as u32,
+                ArtifactKind::Trust,
                 v,
                 Outcome::Refused,
-                reason,
+                refusal.code().into(),
             ));
             // What waited on this store is judged without it.
             c.rejudge(None);
             Event::None
         };
         let size = m.size as usize;
-        // A backstop: `verify_manifest` already caps a Trust manifest's size.
+        // A backstop: `Manifest::open` already caps a Trust manifest's size.
         if size > MAX_TRUST_STORE_BYTES {
-            return refuse(self, Reason::TooBig);
+            return refuse(self, Refusal::TooLarge);
         }
         let mut bytes = alloc::vec![0u8; size];
         let mut at = 0;
@@ -554,30 +625,23 @@ impl Control {
                 }
             }
         }
-        let Ok(signed) = SignedTrustStore::from_bytes(&bytes) else {
-            return refuse(self, Reason::Signature);
-        };
         // The store must be the version its manifest names, or the version the device reports
         // and the server records are not the store it holds (amended in the final review).
-        // Only the version is read before the anchor checks the signature.
-        if signed.open_unverified().map(|s| s.version) != Ok(v) {
-            return refuse(self, Reason::Signature);
+        // Only the version is read before the anchor checks the signatures.
+        match parse_unverified(&bytes) {
+            Ok(store) if store.version == u64::from(v) => {}
+            Ok(_) => return refuse(self, Refusal::Malformed),
+            Err(refusal) => return refuse(self, refusal),
         }
-        match anchor.offer(storage, &signed) {
+        match anchor.offer(storage, &bytes) {
             Ok(()) => {
-                self.reports.push(report(
-                    ArtifactKind::Trust as u32,
-                    v,
-                    Outcome::Applied,
-                    Reason::None,
-                ));
+                self.reports.push(applied(ArtifactKind::Trust, v));
                 // Judge what is offered again under the new store: what it revokes is dropped,
                 // what its new keys sign is taken.
                 self.rejudge(Some(anchor.active()));
                 Event::TrustChanged
             }
-            Err(OfferError::Refused(TrustError::NotNewer)) => refuse(self, Reason::NotNewer),
-            Err(OfferError::Refused(_)) => refuse(self, Reason::Signature),
+            Err(OfferError::Refused(refusal)) => refuse(self, refusal),
             Err(OfferError::Storage(_)) => {
                 self.fail(ArtifactKind::Trust, v, Reason::Storage);
                 Event::None

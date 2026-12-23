@@ -6,10 +6,12 @@ use sl_hunt::differential::{Comparison, differential};
 use sl_hunt::driver::{Driver, Sent, Target, run_on};
 use sl_hunt::op::{Dir, GenOptions, Op, Op::*, Profile, Scenario, generate};
 use sl_hunt::oracle::{DeviceView, Event, Invariant, Oracle, Snapshot};
-use sl_proto::artifact::{ArtifactKind, Manifest, Outcome, Reason};
-use sl_proto::trust::TrustStore;
+use sl_proto::artifact::{ArtifactKind, Outcome, Reason};
+use sl_proto::v2::manifest::Manifest;
+use sl_proto::v2::refusal::Refusal;
+use sl_proto::v2::trust::TrustStore;
 use sl_proto::wire::{Body, Envelope};
-use sl_server_core::test_identity::{self, RELEASE_KEY_ID, RELEASE_SEED, ROGUE_SEED};
+use sl_server_core::test_identity::{self, RELEASE_SEED, ROGUE_SEED};
 
 /// How many Chunks the server sent device `dev`.
 fn chunks_sent(d: &Driver, dev: usize) -> usize {
@@ -103,27 +105,15 @@ fn published_artifacts_reach_an_active_device() {
     let mut ops = active();
     ops.extend([
         // Firmware version 2, the fleet default, over three chunks.
-        Publish {
-            dev: 0,
-            kind: 2,
-            size_kb: 40,
-        },
+        Publish { kind: 2 },
         Fleet { kind: 1, set: true },
         Pump { dev: 0 },
         // A trust store, version 2.
-        Publish {
-            dev: 0,
-            kind: 3,
-            size_kb: 0,
-        },
+        Publish { kind: 3 },
         Fleet { kind: 2, set: true },
         Pump { dev: 0 },
         // Tables version 2, pinned for device 0 alone.
-        Publish {
-            dev: 1,
-            kind: 1,
-            size_kb: 3,
-        },
+        Publish { kind: 1 },
         Pin {
             dev: 0,
             kind: 0,
@@ -131,11 +121,7 @@ fn published_artifacts_reach_an_active_device() {
         },
         Pump { dev: 0 },
         // Device 0's first configuration.
-        Publish {
-            dev: 0,
-            kind: 0,
-            size_kb: 1,
-        },
+        Publish { kind: 0 },
         ConfigSet { dev: 0 },
         Pump { dev: 0 },
     ]);
@@ -183,10 +169,7 @@ fn check_scenario(ops: Vec<Op>) {
 fn a_rotation_lands_whether_online_or_not() {
     let mut ops = active();
     ops.extend([
-        Rotate {
-            kind: 0,
-            size_kb: 20,
-        },
+        Rotate { kind: 0 },
         Pump { dev: 0 },
         Connect { dev: 1 },
         Pump { dev: 1 },
@@ -201,17 +184,10 @@ fn a_rotation_lands_whether_online_or_not() {
         );
     }
     ops.extend([
-        Publish {
-            dev: 0,
-            kind: 3,
-            size_kb: 0,
-        },
+        Publish { kind: 3 },
         Fleet { kind: 2, set: true },
         Pump { dev: 0 },
-        Rotate {
-            kind: 1,
-            size_kb: 0,
-        },
+        Rotate { kind: 1 },
         Pump { dev: 0 },
     ]);
     let d = driven(&ops);
@@ -226,21 +202,14 @@ fn a_rotation_lands_whether_online_or_not() {
 fn a_device_pinned_below_a_rotation_refuses_what_it_cannot_verify() {
     let mut ops = active();
     ops.extend([
-        Publish {
-            dev: 0,
-            kind: 3,
-            size_kb: 0,
-        },
+        Publish { kind: 3 },
         Pin {
             dev: 0,
             kind: 2,
             set: true,
         },
         Pump { dev: 0 },
-        Rotate {
-            kind: 0,
-            size_kb: 0,
-        },
+        Rotate { kind: 0 },
         Pump { dev: 0 },
     ]);
     let d = driven(&ops);
@@ -255,16 +224,12 @@ fn a_device_pinned_below_a_rotation_refuses_what_it_cannot_verify() {
 #[test]
 fn a_pin_cleared_back_to_an_older_default_is_not_offered() {
     let mut ops = active();
-    let tables = |dev| Publish {
-        dev,
-        kind: 1,
-        size_kb: 0,
-    };
+    let tables = Publish { kind: 1 };
     ops.extend([
-        tables(0),
+        tables,
         Fleet { kind: 0, set: true },
         Pump { dev: 0 },
-        tables(0),
+        tables,
         Pin {
             dev: 0,
             kind: 0,
@@ -287,7 +252,7 @@ fn a_pin_cleared_back_to_an_older_default_is_not_offered() {
             .iter()
             .map(|r| (r.version, r.outcome, r.reason))
             .collect::<Vec<_>>(),
-        [(3, Outcome::Applied, Reason::None)]
+        [(3, Outcome::Applied, Reason::None as u32)]
     );
     check_scenario(ops);
 }
@@ -297,13 +262,14 @@ fn a_pin_cleared_back_to_an_older_default_is_not_offered() {
 fn forged_offers_are_refused() {
     // `how % 4` picks the forgery, `how / 4 % 4` the kind.
     for (how, kind, reason) in [
-        (0, ArtifactKind::Configuration, Reason::Signature),
-        (4, ArtifactKind::Tables, Reason::Signature),
-        (9, ArtifactKind::Firmware, Reason::NotNewer),
-        (13, ArtifactKind::Trust, Reason::NotNewer),
-        (2, ArtifactKind::Configuration, Reason::WrongDevice),
-        (3, ArtifactKind::Configuration, Reason::TooBig),
-        (7, ArtifactKind::Trust, Reason::TooBig),
+        (0, ArtifactKind::Configuration, Refusal::ThresholdNotMet),
+        (4, ArtifactKind::Tables, Refusal::ThresholdNotMet),
+        (9, ArtifactKind::Firmware, Refusal::NotNewer),
+        (13, ArtifactKind::Trust, Refusal::NotNewer),
+        (2, ArtifactKind::Configuration, Refusal::WrongHardware),
+        (10, ArtifactKind::Firmware, Refusal::WrongHardware),
+        (3, ArtifactKind::Configuration, Refusal::TooLarge),
+        (7, ArtifactKind::Trust, Refusal::TooLarge),
     ] {
         let mut ops = active();
         ops.extend([ForgeOffer { dev: 0, how }, Pump { dev: 0 }]);
@@ -314,7 +280,7 @@ fn forged_offers_are_refused() {
         let r = &reports[0];
         assert_eq!(
             (r.kind, r.outcome, r.reason),
-            (kind, Outcome::Refused, reason),
+            (kind, Outcome::Refused, reason.code().into()),
             "how {how}"
         );
         assert!(dev.sink().mem.applied().is_empty(), "how {how}");
@@ -333,11 +299,7 @@ fn forged_offers_are_refused() {
 fn a_forged_offer_beside_a_genuine_one_does_not_stop_it() {
     let mut ops = active();
     ops.extend([
-        Publish {
-            dev: 0,
-            kind: 2,
-            size_kb: 40,
-        },
+        Publish { kind: 2 },
         Fleet { kind: 1, set: true },
         ForgeOffer { dev: 0, how: 8 },
         Pump { dev: 0 },
@@ -355,11 +317,7 @@ fn a_forged_offer_beside_a_genuine_one_does_not_stop_it() {
 fn forged_chunks_in_the_queue_are_survived() {
     for (how, chunks) in [(0u8, 6), (1, 4), (2, 4)] {
         let ops = vec![
-            Publish {
-                dev: 0,
-                kind: 2,
-                size_kb: 40,
-            },
+            Publish { kind: 2 },
             Fleet { kind: 1, set: true },
             Connect { dev: 0 },
             Deliver {
@@ -411,11 +369,7 @@ fn a_forged_chunk_answering_the_fetch_is_survived() {
     for how in [0u8, 1, 2] {
         let mut ops = active();
         ops.extend([
-            Publish {
-                dev: 0,
-                kind: 2,
-                size_kb: 20,
-            },
+            Publish { kind: 2 },
             Fleet { kind: 1, set: true },
             Deliver {
                 dev: 0,
@@ -443,11 +397,7 @@ fn a_deferred_apply_runs_once_finished() {
     let mut ops = vec![Defer { dev: 0, on: true }];
     ops.extend(active());
     ops.extend([
-        Publish {
-            dev: 0,
-            kind: 2,
-            size_kb: 5,
-        },
+        Publish { kind: 2 },
         Fleet { kind: 1, set: true },
         Pump { dev: 0 },
     ]);
@@ -480,11 +430,7 @@ fn a_deferral_forgotten_at_a_reboot_is_fetched_again() {
     let mut ops = vec![Defer { dev: 0, on: true }];
     ops.extend(active());
     ops.extend([
-        Publish {
-            dev: 0,
-            kind: 2,
-            size_kb: 5,
-        },
+        Publish { kind: 2 },
         Fleet { kind: 1, set: true },
         Pump { dev: 0 },
         SinkLoss { dev: 0 },
@@ -503,7 +449,7 @@ fn a_deferral_forgotten_at_a_reboot_is_fetched_again() {
             .collect::<Vec<_>>(),
         []
     );
-    assert_eq!(chunks_sent(&d, 0), 2, "the body was fetched twice");
+    assert_eq!(chunks_sent(&d, 0), 6, "three chunks, fetched twice");
     // Still deferring: the new session fetched it again and deferred it again.
     assert_eq!(dev.running(ArtifactKind::Firmware), 1);
     assert_eq!(dev.sink().deferred.len(), 1);
@@ -515,11 +461,7 @@ fn a_deferral_forgotten_at_a_reboot_is_fetched_again() {
 fn a_download_resumes_across_a_reboot() {
     let mut ops = active();
     ops.extend([
-        Publish {
-            dev: 0,
-            kind: 1,
-            size_kb: 40,
-        },
+        Publish { kind: 1 },
         Fleet { kind: 0, set: true },
         Deliver {
             dev: 0,
@@ -568,14 +510,7 @@ fn the_differential_skips_forged_ops() {
 fn offer_stuck_fires_on_a_device_that_ignores_offers() {
     let s = Scenario {
         profile: Profile::Baseline,
-        ..scenario(vec![
-            Publish {
-                dev: 0,
-                kind: 2,
-                size_kb: 1,
-            },
-            Fleet { kind: 1, set: true },
-        ])
+        ..scenario(vec![Publish { kind: 2 }, Fleet { kind: 1, set: true }])
     };
     let f = run_on(&s, Target::Ref).expect_err("no device can run what it is offered");
     assert_eq!(f.invariant, Invariant::OfferStuck, "{f}");
@@ -601,25 +536,24 @@ fn view(applied: Vec<(Manifest, [u8; 32])>, trust: TrustStore) -> Snapshot {
     }
 }
 
-fn published(m: &Manifest) -> Event {
+/// `m` published, signed by the release key made from `signer`.
+fn published_by(m: &Manifest, signer: [u8; 32]) -> Event {
     Event::Published {
-        kind: m.kind().unwrap(),
+        kind: m.kind,
         version: m.version,
-        device_id: m.device_id.clone(),
-        sha256: m.sha().unwrap(),
+        signed: test_identity::sign_manifest(m, &[signer]),
+        sha256: m.sha256,
         store: None,
     }
 }
 
+fn published(m: &Manifest) -> Event {
+    published_by(m, RELEASE_SEED)
+}
+
 fn firmware(version: u32, body: &[u8]) -> (Manifest, [u8; 32]) {
-    let m = Manifest::sign_release(
-        ArtifactKind::Firmware,
-        version,
-        body,
-        RELEASE_KEY_ID,
-        &RELEASE_SEED,
-    );
-    let sha = m.sha().unwrap();
+    let m = test_identity::manifest_for(ArtifactKind::Firmware, version, body);
+    let sha = m.sha256;
     (m, sha)
 }
 
@@ -656,18 +590,23 @@ fn bad_apply_fires_on_anything_unsigned_older_foreign_or_unpublished() {
         ),
         Some(Invariant::BadApply)
     );
-    // Signed by a key no store holds.
-    let forged = Manifest::sign_release(
-        ArtifactKind::Firmware,
-        2,
-        b"two",
-        RELEASE_KEY_ID,
-        &ROGUE_SEED,
-    );
+    // Another manifest than the one published.
+    let relabelled = Manifest {
+        protocol_versions: vec![1],
+        ..good.clone()
+    };
     assert_eq!(
         verdict(
-            &[published(&forged)],
-            &view(vec![(forged.clone(), sha)], trust.clone())
+            &[published(&good)],
+            &view(vec![(relabelled, sha)], trust.clone())
+        ),
+        Some(Invariant::BadApply)
+    );
+    // Signed by a key no store holds.
+    assert_eq!(
+        verdict(
+            &[published_by(&good, ROGUE_SEED)],
+            &view(vec![(good.clone(), sha)], trust.clone())
         ),
         Some(Invariant::BadApply)
     );
@@ -694,25 +633,14 @@ fn bad_apply_fires_on_anything_unsigned_older_foreign_or_unpublished() {
         ),
         None
     );
-    // Another device's configuration.
-    let mut other = DEV;
-    other[0] ^= 1;
-    let config = Manifest::sign_config(&other, 1, b"cfg", &test_identity::identity(HOSTNAME));
-    let csha = config.sha().unwrap();
+    // For other hardware.
+    let other = Manifest {
+        hardware_id: "sl-other".into(),
+        ..good.clone()
+    };
     assert_eq!(
-        verdict(
-            &[published(&config)],
-            &view(vec![(config.clone(), csha)], trust.clone())
-        ),
+        verdict(&[published(&other)], &view(vec![(other, sha)], trust)),
         Some(Invariant::BadApply)
-    );
-    let mine = Manifest::sign_config(&DEV, 1, b"cfg", &test_identity::identity(HOSTNAME));
-    assert_eq!(
-        verdict(
-            &[published(&mine)],
-            &view(vec![(mine, csha)], trust.clone())
-        ),
-        None
     );
 }
 
@@ -731,9 +659,9 @@ fn bad_apply_fires_on_a_trust_store_never_published_or_older() {
     let store = Event::Published {
         kind: ArtifactKind::Trust,
         version: 2,
-        device_id: Vec::new(),
+        signed: Vec::new(),
         sha256: [0; 32],
-        store: Some(prost::Message::encode_to_vec(&two)),
+        store: Some(two.to_payload()),
     };
     let mut o = Oracle::new();
     assert!(
@@ -756,11 +684,7 @@ fn a_control_failure_shrinks_and_prints() {
         },
     );
     s.ops.extend([
-        Publish {
-            dev: 1,
-            kind: 2,
-            size_kb: 30,
-        },
+        Publish { kind: 2 },
         Defer { dev: 1, on: false },
         Fleet { kind: 1, set: true },
     ]);
@@ -769,19 +693,11 @@ fn a_control_failure_shrinks_and_prints() {
     assert_eq!(f2.signature(), "OfferStuck:Heal");
     assert_eq!(
         small.ops,
-        [
-            Publish {
-                dev: 1,
-                kind: 2,
-                size_kb: 0,
-            },
-            Fleet { kind: 1, set: true },
-        ]
+        [Publish { kind: 2 }, Fleet { kind: 1, set: true },]
     );
     let test = small.to_test("CTL-001", "OfferStuck");
     assert!(
-        test.contains("Publish { dev: 1, kind: 2, size_kb: 0 }")
-            && test.contains("Fleet { kind: 1, set: true }"),
+        test.contains("Publish { kind: 2 }") && test.contains("Fleet { kind: 1, set: true }"),
         "{test}"
     );
 }
@@ -794,14 +710,9 @@ fn a_control_failure_shrinks_and_prints() {
 fn an_accepted_forgery_is_served_and_caught() {
     let mut d = driven(&active());
     let body = vec![0x77; 40 * 1024];
-    let m = Manifest::sign_release(
-        ArtifactKind::Firmware,
-        5,
-        &body,
-        RELEASE_KEY_ID,
-        &RELEASE_SEED,
-    );
-    d.offer_forged(0, m, body, Reason::Signature);
+    let m = test_identity::manifest_for(ArtifactKind::Firmware, 5, &body);
+    let signed = test_identity::sign_manifest(&m, &[RELEASE_SEED]);
+    d.offer_forged(0, signed, body, Refusal::ThresholdNotMet);
     let f = d
         .op_step(2, &Pump { dev: 0 })
         .expect_err("the forged firmware was applied");
@@ -828,10 +739,10 @@ struct IgnoresFleet(sl_sim::refserver::RefServer);
 mod wrapper {
     use std::borrow::Cow;
 
-    use sl_proto::artifact::{ArtifactKind, Manifest};
+    use sl_proto::artifact::ArtifactKind;
     use sl_proto::ids::Class;
     use sl_proto::wire::{DeviceState, Envelope};
-    use sl_server_core::store::ArtifactReport;
+    use sl_server_core::store::{ArtifactReport, Registration};
     use sl_server_core::types::Deferred;
     use sl_sim::refserver::{Alert, DeviceKey, Reply, SessionId, StoredBlock};
     use sl_sim::server::{Fault, ProtocolServer};
@@ -839,8 +750,8 @@ mod wrapper {
     use super::IgnoresFleet;
 
     impl ProtocolServer for IgnoresFleet {
-        fn register(&mut self, device: DeviceKey, public_key: [u8; 32], state: DeviceState) {
-            ProtocolServer::register(&mut self.0, device, public_key, state)
+        fn register(&mut self, device: DeviceKey, reg: Registration) {
+            ProtocolServer::register(&mut self.0, device, reg)
         }
         fn set_state(&mut self, device: &DeviceKey, state: DeviceState) {
             ProtocolServer::set_state(&mut self.0, device, state)
@@ -887,10 +798,10 @@ mod wrapper {
         fn take_deferred(&mut self) -> Vec<Deferred> {
             ProtocolServer::take_deferred(&mut self.0)
         }
-        fn publish(&mut self, manifest: Manifest, body: Vec<u8>) {
-            ProtocolServer::publish(&mut self.0, manifest, body)
+        fn publish(&mut self, signed: &[u8], body: &[u8]) {
+            ProtocolServer::publish(&mut self.0, signed, body)
         }
-        fn set_fleet(&mut self, _kind: ArtifactKind, _version: Option<u32>) {}
+        fn set_fleet(&mut self, _kind: ArtifactKind, _hardware_id: &str, _version: Option<u32>) {}
         fn set_device_artifact(
             &mut self,
             device: &DeviceKey,
@@ -907,14 +818,7 @@ mod wrapper {
 
 #[test]
 fn offer_stuck_fires_on_a_server_that_offers_other_than_the_ops_asked() {
-    let s = scenario(vec![
-        Publish {
-            dev: 0,
-            kind: 2,
-            size_kb: 1,
-        },
-        Fleet { kind: 1, set: true },
-    ]);
+    let s = scenario(vec![Publish { kind: 2 }, Fleet { kind: 1, set: true }]);
     let server = IgnoresFleet(sl_sim::refserver::RefServer::new(
         HOSTNAME,
         sl_hunt::op::GRANT,
@@ -929,7 +833,7 @@ fn offer_stuck_fires_on_a_server_that_offers_other_than_the_ops_asked() {
     assert!(f.detail.contains("the ops say [(3, 2)]"), "{f}");
 }
 
-fn artifact_alert(outcome: Outcome, reason: Reason) -> sl_sim::refserver::Alert {
+fn artifact_alert(outcome: Outcome, reason: u32) -> sl_sim::refserver::Alert {
     sl_sim::refserver::Alert::Artifact {
         device: DEV,
         kind: ArtifactKind::Firmware,
@@ -945,52 +849,54 @@ fn artifact_alert(outcome: Outcome, reason: Reason) -> sl_sim::refserver::Alert 
 fn an_unexplained_artifact_alert_is_unexpected() {
     use sl_hunt::oracle::Expected;
     let fw = |v| (ArtifactKind::Firmware, v);
+    let unsigned = u32::from(Refusal::ThresholdNotMet.code());
+    let not_newer = u32::from(Refusal::NotNewer.code());
+    let (hash, apply, storage) = (
+        Reason::Hash as u32,
+        Reason::Apply as u32,
+        Reason::Storage as u32,
+    );
     for (outcome, reason, why, ok) in [
-        (Outcome::Refused, Reason::Signature, None, false),
+        (Outcome::Refused, unsigned, None, false),
         (
             Outcome::Refused,
-            Reason::Signature,
-            Some(Expected::Refused(fw(4).0, 4, Reason::Signature)),
+            unsigned,
+            Some(Expected::Refused(fw(4).0, 4, unsigned)),
             true,
         ),
         (
             Outcome::Refused,
-            Reason::NotNewer,
-            Some(Expected::Refused(fw(3).0, 3, Reason::NotNewer)),
+            not_newer,
+            Some(Expected::Refused(fw(3).0, 3, not_newer)),
             false,
         ),
         // A forgery of the same kind and version, refused for another reason, explains nothing.
         (
             Outcome::Refused,
-            Reason::Signature,
-            Some(Expected::Refused(fw(4).0, 4, Reason::NotNewer)),
+            unsigned,
+            Some(Expected::Refused(fw(4).0, 4, not_newer)),
             false,
         ),
         (
             Outcome::Failed,
-            Reason::Hash,
+            hash,
             Some(Expected::Hash(fw(4).0, 4)),
             true,
         ),
         (
             Outcome::Failed,
-            Reason::Hash,
-            Some(Expected::Refused(fw(4).0, 4, Reason::Hash)),
+            hash,
+            Some(Expected::Refused(fw(4).0, 4, hash)),
             false,
         ),
         (
             Outcome::Failed,
-            Reason::Apply,
+            apply,
             Some(Expected::Apply(fw(4).0, 4)),
             true,
         ),
-        (
-            Outcome::Failed,
-            Reason::Storage,
-            Some(Expected::Storage),
-            true,
-        ),
-        (Outcome::Failed, Reason::Storage, None, false),
+        (Outcome::Failed, storage, Some(Expected::Storage), true),
+        (Outcome::Failed, storage, None, false),
     ] {
         let mut snap = view(Vec::new(), test_identity::trust());
         snap.alert_log = vec![artifact_alert(outcome, reason)];
@@ -1010,7 +916,7 @@ fn an_unexplained_artifact_alert_is_unexpected() {
         assert_eq!(
             got,
             (!ok).then_some(Invariant::UnexpectedAlert),
-            "{outcome:?} {reason:?} {why:?}"
+            "{outcome:?} {reason} {why:?}"
         );
     }
 }

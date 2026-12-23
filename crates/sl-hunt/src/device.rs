@@ -12,13 +12,17 @@ use sl_core::recorder::{RecorderConfig, Sealed};
 use sl_core::session::Phase;
 use sl_core::sink::{ApplyResult, ArtifactSink, SinkError};
 use sl_core::storage::Storage;
-use sl_proto::artifact::{ArtifactKind, Manifest, Outcome, Reason, verify_manifest};
+use sl_proto::artifact::{ArtifactKind, Outcome, Reason};
 use sl_proto::compress::Compression;
 use sl_proto::ids::Class;
 use sl_proto::record::{AnchorSource, Define, Kind, TimeAnchor};
-use sl_proto::trust::{SignedTrustStore, TrustStore};
+use sl_proto::v2::manifest::{MAX_MANIFEST_BYTES, Manifest};
+use sl_proto::v2::refusal::Refusal;
+use sl_proto::v2::signed::{Kind as ObjectKind, payload_unverified};
+use sl_proto::v2::trust::TrustStore;
 use sl_proto::value::{Value, ValueType};
 use sl_proto::wire::{Body, Envelope, Fetch, Offer, Report};
+use sl_server_core::test_identity::{self, HARDWARE_ID};
 
 pub const HOSTNAME: &str = "ingest.sim";
 
@@ -38,9 +42,37 @@ pub const RUNNING: [u32; 4] = [0, 1, 1, 0];
 const RUNNING_WITHOUT_LANE: [u32; 4] = [1, 1, 1, 0];
 
 /// The test trust store, signed: every hunt device's compiled-in baseline. Signed once.
-pub fn baseline() -> &'static SignedTrustStore {
-    static BASELINE: OnceLock<SignedTrustStore> = OnceLock::new();
-    BASELINE.get_or_init(sl_server_core::test_identity::trust_store)
+pub fn baseline() -> &'static [u8] {
+    static BASELINE: OnceLock<Vec<u8>> = OnceLock::new();
+    BASELINE.get_or_init(test_identity::trust_store)
+}
+
+/// What a signed manifest says, believed by nobody yet; `None` if it cannot be read.
+pub fn read_manifest(signed: &[u8]) -> Option<Manifest> {
+    let payload = payload_unverified(signed, ObjectKind::ReleaseManifest, MAX_MANIFEST_BYTES);
+    Manifest::from_payload(&payload.ok()?).ok()
+}
+
+/// The manifests of `offer` that can be read, in its order.
+pub fn manifests(offer: &Offer) -> impl Iterator<Item = Manifest> + '_ {
+    offer.signed.iter().filter_map(|s| read_manifest(s))
+}
+
+/// The refusals of a manifest that a newer store could make go away: its signatures are
+/// refused, not what it says.
+const UNVERIFIED: [Refusal; 3] = [
+    Refusal::BadSignature,
+    Refusal::ThresholdNotMet,
+    Refusal::UnknownAlgorithm,
+];
+
+pub fn is_unverified(refusal: Refusal) -> bool {
+    UNVERIFIED.contains(&refusal)
+}
+
+/// What `store` makes of a signed manifest, leaving out what the device runs and the time.
+pub fn verify_manifest(signed: &[u8], store: &TrustStore) -> Result<Manifest, Refusal> {
+    Manifest::open(signed, store, HARDWARE_ID, None, None)
 }
 
 /// `MemSink`, noting each apply it deferred, since `Control` does not say which those are.
@@ -111,7 +143,7 @@ pub struct HuntDevice {
     /// `None` only inside `reboot` and `enable_control`, while the parts are taken apart.
     device: Option<Device<MemStorage, HuntSink>>,
     /// The compiled-in trust store the trust anchor opens over.
-    baseline: SignedTrustStore,
+    baseline: Vec<u8>,
     defs: [Define; 4],
     step: u64,
     /// Storage offsets of the bytes `corrupt` has hit, per class. Flash does not heal, and
@@ -140,20 +172,20 @@ pub struct HuntDevice {
     /// Trust store versions withdrawn by an empty Chunk since the last Offer: no longer
     /// pending, as the control lane's `gone`.
     trust_withdrawn: BTreeSet<u32>,
-    /// What the device may rightly refuse as `Signature` as things stand, though no forger
-    /// offered it: signed by a key its store lacks, with no newer store in the offer that may
-    /// still bring the key. An entry goes once the store verifies its manifest.
-    refusable: BTreeMap<(ArtifactKind, u32), Manifest>,
+    /// The signed manifests whose signatures the device may rightly refuse as things stand,
+    /// though no forger offered them: signed by a key its store lacks, with no newer store in
+    /// the offer that may still bring the key. An entry goes once the store verifies it.
+    refusable: BTreeMap<(ArtifactKind, u32), Vec<u8>>,
     /// What of `refusable` the last connection had not yet sent a refusal for, until the
     /// first active poll of the next: refusals queued before a disconnect are sent then. A
     /// reboot discards the queue, and this with it.
-    refusable_before: BTreeMap<(ArtifactKind, u32), Manifest>,
+    refusable_before: BTreeMap<(ArtifactKind, u32), Vec<u8>>,
     /// Refusals sent this connection: the control lane reports each once per session.
     refusals_sent: BTreeSet<(ArtifactKind, u32)>,
     /// The (kind, version) of the Fetch sent and not yet answered this connection.
     fetch_in_flight: Option<(u32, u32)>,
     /// Refusals the device sent while `refusable` held them: the driver expects each.
-    pub explained: Vec<(ArtifactKind, u32)>,
+    pub explained: Vec<(ArtifactKind, u32, u32)>,
 }
 
 fn recorder(compression: Compression) -> RecorderConfig {
@@ -179,6 +211,7 @@ fn config(
         device_id,
         seed,
         hostname: HOSTNAME.into(),
+        hardware_id: HARDWARE_ID.into(),
         boot_id,
         running,
         recorder: recorder(compression),
@@ -191,7 +224,7 @@ fn open(
     cfg: DeviceConfig,
     storage: MemStorage,
     sink: HuntSink,
-    baseline: &SignedTrustStore,
+    baseline: &[u8],
 ) -> Device<MemStorage, HuntSink> {
     // Every caller's storage has opened before, or is fresh, and the baseline is the test store.
     let (device, _) = Device::open(cfg, storage, sink, baseline)
@@ -271,7 +304,7 @@ impl HuntDevice {
             seed,
             compression,
             device: Some(device),
-            baseline: baseline().clone(),
+            baseline: baseline().to_vec(),
             defs: defs(),
             step: 0,
             rotted: Default::default(),
@@ -509,7 +542,7 @@ impl HuntDevice {
             sink.mem
                 .applied()
                 .iter()
-                .filter(|(m, _)| m.kind() == Some(kind))
+                .filter(|(m, _)| m.kind == kind)
                 .map(|(m, _)| m.version)
                 .fold(factory[kind.index()], u32::max)
         })
@@ -553,37 +586,37 @@ impl HuntDevice {
             .extend(before.into_iter().filter(|(key, _)| !sent.contains(key)));
     }
 
-    /// Note what of the last Offer the device may refuse as `Signature` as things stand: a manifest
-    /// of a kind other than Trust, signed by a key its store lacks, while the offer holds no newer
-    /// store that verifies and has not failed this connection; and forget what the store now
-    /// verifies. That is the control lane's rule, stated from outside it: a device that refuses
+    /// Note what of the last Offer the device may refuse for its signatures (`is_unverified`) as
+    /// things stand: a manifest of a kind other than Trust, signed by a key its store lacks,
+    /// while the offer holds no newer store that verifies and has not failed this connection;
+    /// and forget what the store now verifies. That is the control lane's rule, stated from outside it: a device that refuses
     /// such a manifest while a store that may carry its key is on its way raises an alert nothing
     /// explains.
     fn note_refusable(&mut self) {
         let trust = self.device.as_ref().expect("device is present").trust();
-        let id = self.device_id;
-        self.refusable.retain(|_, m| {
-            verify_manifest(m, trust, &id).is_err_and(|e| e.reason() == Reason::Signature)
-        });
+        let unverified = |signed: &[u8]| verify_manifest(signed, trust).is_err_and(is_unverified);
+        self.refusable.retain(|_, signed| unverified(signed));
         let Some(offer) = &self.last_offer else {
             return;
         };
-        let pending = offer.manifests.iter().any(|m| {
-            m.kind == ArtifactKind::Trust as u32
-                && m.version > trust.version
+        let offered: Vec<(Manifest, &Vec<u8>)> = offer
+            .signed
+            .iter()
+            .filter_map(|signed| Some((read_manifest(signed)?, signed)))
+            .collect();
+        let pending = offered.iter().any(|(m, signed)| {
+            m.kind == ArtifactKind::Trust
+                && u64::from(m.version) > trust.version
                 && !self.trust_failed.contains(&m.version)
                 && !self.trust_withdrawn.contains(&m.version)
-                && verify_manifest(m, trust, &id).is_ok()
+                && verify_manifest(signed, trust).is_ok()
         });
         if pending {
             return;
         }
-        for m in &offer.manifests {
-            let Some(kind) = m.kind().filter(|k| *k != ArtifactKind::Trust) else {
-                continue;
-            };
-            if verify_manifest(m, trust, &id).is_err_and(|e| e.reason() == Reason::Signature) {
-                self.refusable.insert((kind, m.version), m.clone());
+        for (m, signed) in offered {
+            if m.kind != ArtifactKind::Trust && unverified(signed) {
+                self.refusable.insert((m.kind, m.version), signed.clone());
             }
         }
     }
@@ -616,7 +649,7 @@ impl HuntDevice {
     pub fn finish_deferred(&mut self) -> Vec<(ArtifactKind, u32)> {
         let mut failed = Vec::new();
         for m in std::mem::take(&mut self.sink_mut().deferred) {
-            let Some(kind) = m.kind() else { continue };
+            let kind = m.kind;
             let held = self.sink().mem.partial(kind) == Some(&m);
             let (outcome, reason) = if held {
                 (Outcome::Applied, Reason::None)
@@ -776,11 +809,11 @@ impl HuntDevice {
                     self.refusals_sent.insert((kind, r.version));
                 }
                 if r.outcome == Outcome::Refused as u32
-                    && r.reason == Reason::Signature as u32
+                    && UNVERIFIED.iter().any(|u| u32::from(u.code()) == r.reason)
                     && (self.refusable.contains_key(&(kind, r.version))
                         || self.refusable_before.contains_key(&(kind, r.version)))
                 {
-                    self.explained.push((kind, r.version));
+                    self.explained.push((kind, r.version, r.reason));
                 }
             }
             // The first active poll sends everything queued before the last drop.

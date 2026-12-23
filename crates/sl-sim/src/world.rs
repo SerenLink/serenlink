@@ -2,6 +2,7 @@ use std::collections::VecDeque;
 
 use prost::Message;
 use sl_proto::wire::{DeviceState, Envelope};
+use sl_server_core::test_identity::registration;
 
 use crate::boat::{Boat, HOSTNAME};
 use crate::refserver::{RefServer, SessionId};
@@ -32,7 +33,8 @@ impl<S: NewServer> World<S> {
             .map(|i| Boat::new(i, capacity))
             .collect();
         for boat in &boats {
-            server.register(boat.device_id, boat.public_key(), DeviceState::Active);
+            let reg = registration(&boat.device_id, boat.public_key(), DeviceState::Active);
+            server.register(boat.device_id, reg);
         }
         Self {
             server,
