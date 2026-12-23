@@ -137,7 +137,7 @@ pub fn peek<S: Storage>(log: &mut DurableLog<S>, class: Class) -> Option<Header>
 pub fn upload<S: Storage>(log: &mut DurableLog<S>) {
     for class in Class::ALL {
         while let Some(record) = peek(log, class) {
-            log.mark_sent(class, record.end_seq());
+            log.mark_sent(class, record.end_seq()).unwrap();
         }
     }
 }

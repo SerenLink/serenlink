@@ -787,8 +787,11 @@ impl<S: Storage> DurableLog<S> {
         }
     }
 
-    /// Move the upload cursor to `end_seq`, the end of a record `unsent` returned.
-    pub fn mark_sent(&mut self, class: Class, end_seq: u64) {
+    /// Move the upload cursor to `end_seq`, the end of a record `unsent` returned. It moves even
+    /// when a read fails, which is only reported: the error leaves the cursor's place in the
+    /// bytes further back, but its sequence is what counts, and a scan from there passes over
+    /// the records below it.
+    pub fn mark_sent(&mut self, class: Class, end_seq: u64) -> Result<(), StorageError> {
         let i = class.index();
         let mut scan = Scan::new(
             &self.storage,
@@ -797,16 +800,16 @@ impl<S: Storage> DurableLog<S> {
             self.send_floor[i],
         );
         let mut offset = self.send_offset[i];
-        // A read error only leaves the cursor's place in the bytes further back. Its sequence
-        // is what counts: a scan from here passes over the records below it.
-        while let Ok(Some(found)) = scan.next_header() {
-            if found.header.end_seq() > end_seq {
-                break;
+        let read = loop {
+            match scan.next_header() {
+                Ok(Some(found)) if found.header.end_seq() <= end_seq => offset = found.next_offset,
+                Ok(_) => break Ok(()),
+                Err(e) => break Err(e),
             }
-            offset = found.next_offset;
-        }
+        };
         self.send_offset[i] = offset;
         self.send_floor[i] = self.send_floor[i].max(end_seq);
+        read
     }
 
     /// Record the server's marks and trim every record wholly below `backed_up_next`.

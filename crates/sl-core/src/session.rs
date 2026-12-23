@@ -118,6 +118,8 @@ pub struct Session<G: Signer> {
     /// The server's wall clock from the Welcome of this authenticated session, until the
     /// shell takes it as an anchor.
     server_time: Option<u64>,
+    /// A failed read met by a poll that had frames to return: the next poll returns it.
+    fault: Option<StorageError>,
 }
 
 /// The uncertainty of a server anchor whose round trip took `rtt_ms`, on a log2 scale:
@@ -150,6 +152,7 @@ impl<G: Signer> Session<G> {
             binding: [0; 32],
             hello_at_ms: 0,
             server_time: None,
+            fault: None,
         }
     }
 
@@ -411,18 +414,44 @@ impl<G: Signer> Session<G> {
 
     /// The frames that are due and the credit allows, highest class first. Call after every
     /// received message, whenever the recorder has sealed something, and as time passes.
+    ///
+    /// A read that fails after frames were built does not cost those frames: they are returned,
+    /// and the next poll returns the error, whatever the phase is by then. Their credit is
+    /// spent and the cursor is past them, so were they dropped, no Ack could come for them, and
+    /// a class out of credit would wait for one until the link went.
     pub fn poll<S: Storage>(
         &mut self,
         log: &mut DurableLog<S>,
         now_ms: u64,
     ) -> Result<Vec<Envelope>, StorageError> {
+        if let Some(fault) = self.fault.take() {
+            return Err(fault);
+        }
         let mut out = Vec::new();
+        match self.build(log, now_ms, &mut out) {
+            Err(e) if out.is_empty() => Err(e),
+            Err(e) => {
+                self.fault = Some(e);
+                Ok(out)
+            }
+            Ok(()) => Ok(out),
+        }
+    }
+
+    /// Put the frames `poll` returns in `out`. A frame counts as sent once it is in there, and
+    /// nothing in the session changes for one that is not.
+    fn build<S: Storage>(
+        &mut self,
+        log: &mut DurableLog<S>,
+        now_ms: u64,
+        out: &mut Vec<Envelope>,
+    ) -> Result<(), StorageError> {
         if self.phase != Phase::Active {
-            return Ok(out);
+            return Ok(());
         }
         // An active session has one: the Welcome set it.
         let Some(epoch) = log.epoch() else {
-            return Ok(out);
+            return Ok(());
         };
         let mut all_sent = true;
         for class in Class::ALL {
@@ -434,7 +463,7 @@ impl<G: Signer> Session<G> {
                     break;
                 }
                 if out.len() >= self.cfg.max_frames_per_poll {
-                    return Ok(out);
+                    return Ok(());
                 }
                 // Any credit at all lets one frame go, however large: a frame bigger than the
                 // whole allowance would otherwise never be sent, and would block its class for
@@ -444,7 +473,7 @@ impl<G: Signer> Session<G> {
                     // Waiting for an Ack: what is below it waits too. With nothing in flight the
                     // server is taking nothing of this class, and the rest must not wait for that.
                     if self.sent_next[i] > self.acked[i] {
-                        return Ok(out);
+                        return Ok(());
                     }
                     all_sent = false;
                     break;
@@ -463,7 +492,7 @@ impl<G: Signer> Session<G> {
                 let cursor_seq = core::mem::replace(&mut self.cursor[i], built.end_seq);
                 self.sent_next[i] = self.sent_next[i].max(built.end_seq);
                 self.sent_since[i] = true;
-                log.mark_sent(class, built.end_seq);
+                let marked = log.mark_sent(class, built.end_seq);
                 let frame = Frame {
                     class: class as u32,
                     first_seq: built.first_seq,
@@ -474,11 +503,12 @@ impl<G: Signer> Session<G> {
                     check: Vec::new(),
                 };
                 out.push(Envelope::of(Body::Frame(frame.with_check())));
+                marked?;
             }
         }
         if all_sent {
             self.send_all = false;
         }
-        Ok(out)
+        Ok(())
     }
 }

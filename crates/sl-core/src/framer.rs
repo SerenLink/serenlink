@@ -121,7 +121,8 @@ pub struct Built {
 }
 
 /// The next frame of a class from the log's cursor, which it does not move. `None`: nothing
-/// unsent.
+/// unsent. After an error, asking again gives the frame it would have given: until the last read
+/// has succeeded nothing changes but the losses noted, and those are true whatever comes after.
 ///
 /// Rot found on the way is noted in the log as an undeclared loss, and the frame ends before it:
 /// a record missing between two others shows as a jump in sequence from one frame to the next.
