@@ -188,6 +188,125 @@ fn limits_and_versions_are_enforced() {
     );
 }
 
+/// Samples of one signal go in one column, whatever comes between, until their type changes.
+#[test]
+fn samples_of_one_signal_share_a_column_until_the_type_changes() {
+    let mut b = Block::new(1, 1, 0);
+    for t in 0..50 {
+        b.push_sample(9, None, t, Value::F64(1.0));
+        b.push_sample(8, None, t, Value::Bool(true));
+    }
+    let shape = |b: &Block| -> Vec<_> {
+        let of = |c: &Column| (c.local_id, c.value_type, c.samples.len());
+        b.columns.iter().map(of).collect()
+    };
+    let (f64s, bools) = ((9, ValueType::F64, 50), (8, ValueType::Bool, 50));
+    assert_eq!(shape(&b), [f64s, bools]);
+    b.push_sample(9, None, 50, Value::I64(2));
+    b.push_sample(9, None, 51, Value::I64(3));
+    assert_eq!(shape(&b), [f64s, bools, (9, ValueType::I64, 2)]);
+}
+
+/// Each kind of record counts towards the limit: one of each alone is over a limit of nothing.
+#[test]
+fn the_record_limit_counts_every_kind_of_record() {
+    let empty = Block::new(1, 1, 0);
+    assert_eq!(empty.record_count(), 0);
+    assert_eq!(
+        Block::decode_bounded(&encoded(&empty), 0),
+        Ok(empty.clone())
+    );
+
+    let mut defines = empty.clone();
+    defines.defines.push(define(ValueType::F64, None));
+    let mut anchors = empty.clone();
+    anchors.anchors.push(TimeAnchor {
+        mono_ms: 1_000,
+        utc_ms: 2_000,
+        source: AnchorSource::Gnss,
+        quality: 3,
+        valid: true,
+        leap: Leap::None,
+    });
+    let mut gaps = empty.clone();
+    gaps.gaps.push(Gap {
+        reason: GapReason::PowerOff,
+        lost_class: 0,
+        from_boot: 0,
+        from_mono_ms: 99,
+        to_mono_ms: 0,
+        lost_first_seq: 0,
+        lost_records: 0,
+    });
+    let entries = with_entry("a note".into(), 1);
+    let mut samples = empty;
+    samples.push_sample(1, None, 5, Value::Bool(true));
+    for block in [defines, anchors, gaps, entries, samples] {
+        let bytes = encoded(&block);
+        assert_eq!(block.record_count(), 1);
+        assert_eq!(
+            Block::decode_bounded(&bytes, 0),
+            Err(DecodeError::TooManyRecords),
+            "{block:?}"
+        );
+        assert_eq!(Block::decode_bounded(&bytes, 1), Ok(block));
+    }
+}
+
+/// A column that says it holds three samples and then stops: with room for three records the
+/// samples are looked for and found missing, without it they are never looked for.
+#[test]
+fn a_column_over_the_record_limit_is_refused_before_its_samples_are_read() {
+    let mut bytes = with_columns(&[vec![1, ValueType::Bool as u8, 3, 0]]);
+    assert_eq!(
+        Block::decode_bounded(&bytes, 3),
+        Err(DecodeError::Truncated)
+    );
+    assert_eq!(
+        Block::decode_bounded(&bytes, 2),
+        Err(DecodeError::TooManyRecords)
+    );
+    // Three equal times and three `false`: a first value and two runs at width 0.
+    bytes.extend([0, 0, 0]);
+    assert_eq!(
+        Block::decode_bounded(&bytes, 3).map(|b| b.record_count()),
+        Ok(3)
+    );
+}
+
+/// A count of columns, or a length, over the bytes left is malformed (spec 3.1), and is refused
+/// before anything is allocated for it.
+#[test]
+fn a_count_or_length_over_the_bytes_left_is_refused() {
+    let about_four_billion = [0xff, 0xff, 0xff, 0xff, 0x0f];
+    // Version, boot, table, base and four empty sections, then the count of columns.
+    let columns = [&[2, 1, 1, 0, 0, 0, 0, 0][..], &about_four_billion].concat();
+    // Version, boot, table, base, one define of signal 1 with no stable key, its path's length.
+    let path = [&[2, 1, 1, 0, 1, 1, 0][..], &about_four_billion].concat();
+    for bytes in [columns, path] {
+        assert_eq!(
+            Block::decode_bounded(&bytes, u32::MAX),
+            Err(DecodeError::BadLength)
+        );
+    }
+}
+
+/// Spec 3.1: a Bool value over 1 is malformed.
+#[test]
+fn a_bool_other_than_zero_or_one_is_refused() {
+    let bool_of = |value: u64| {
+        // Signal 1, one sample, raw, at time 0; then the value, bit-packed.
+        let mut c = vec![1, ValueType::Bool as u8, 1, 0, 0, 0];
+        pack(&mut c, &[value]);
+        Block::decode_bounded(&with_columns(&[c]), u32::MAX)
+    };
+    assert_eq!(
+        bool_of(1).map(|b| b.columns[0].samples.clone()),
+        Ok(vec![(0, Value::Bool(true))])
+    );
+    assert_eq!(bool_of(2), Err(DecodeError::BadTag(2)));
+}
+
 #[test]
 fn a_position_far_from_zero_packs_by_its_movement() {
     let mut b = Block::new(1, 1, 0);

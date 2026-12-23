@@ -129,6 +129,21 @@ fn a_frame_whose_chain_does_not_match_is_refused() {
 }
 
 #[test]
+fn the_chain_depends_on_everything_before_it() {
+    let start = [0u8; 32];
+    let a = chain_hash(&start, 0, 3, &[1; 32]);
+    assert_eq!(a, chain_hash(&start, 0, 3, &[1; 32]));
+    for other in [
+        chain_hash(&[9; 32], 0, 3, &[1; 32]),
+        chain_hash(&start, 1, 3, &[1; 32]),
+        chain_hash(&start, 0, 4, &[1; 32]),
+        chain_hash(&start, 0, 3, &[2; 32]),
+    ] {
+        assert_ne!(a, other);
+    }
+}
+
+#[test]
 fn another_device_key_is_refused_and_every_byte_change_too() {
     let device = KeySigner::from_seed([5; 32]);
     let signed = seal(&header(Compression::None), &blocks(2, 100), &device).unwrap();
