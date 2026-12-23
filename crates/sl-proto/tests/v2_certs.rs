@@ -223,6 +223,9 @@ fn a_certificate_read_without_its_issuer_is_still_held_to_the_format() {
     let read = |bytes: &[u8]| DeviceCert::read_unverified(bytes).err();
     assert_eq!(read(&[]), Some(Refusal::Malformed));
     assert_eq!(read(&signed[..signed.len() - 1]), Some(Refusal::Malformed));
+    // An empty signature, written canonically: 0x58 0x40 and 64 bytes become 0x40.
+    let unsigned = [&signed[..signed.len() - 66], &[0x40]].concat();
+    assert_eq!(read(&unsigned), Some(Refusal::BadSignature));
     let too_long = [&signed[..], &[0; MAX_DEVICE_CERT_BYTES][..]].concat();
     assert_eq!(read(&too_long), Some(Refusal::TooLarge));
     let frame = seal_one(
