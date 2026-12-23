@@ -457,49 +457,90 @@ class Chain(unittest.TestCase):
         raises(self, "empty", ve.check_blocks, frame(b""))
 
     def test_zstd_is_exactly_one_frame(self):
-        """Spec 3.3, the cases of compressed_blocks_are_exactly_one_zstd_frame in v2_frame.rs."""
+        """Spec 3.3, the cases of compressed_blocks_are_exactly_one_zstd_frame in v2_frame.rs, on
+        frames with and without a stated content size and a checksum."""
         def skippable(magic, data):
             return struct.pack("<II", magic, len(data)) + data
         f = chained((1, ONE), (1, ONE))
-        body, z = f[10], zstandard.ZstdCompressor(level=1).compress
-        one, half = z(body), len(body) // 2
-        f[8], f[10] = 1, one
-        self.assertEqual(len(ve.check_blocks(f)), 2)
+        body, half = f[10], len(f[10]) // 2
+        f[8] = 1
         # A zstd v0.7 frame: window byte, one raw block with a big-endian size, the end mark.
         legacy = b"\x27\xb5\x2f\xfd\x00\x38\x40" + len(body).to_bytes(2, "big") + body + b"\xc0\x00\x00"
-        not_a_frame, unused = "not a zstd frame", "unused data"
-        for name, packed, why in (
-            ("two frames", z(body[:half]) + z(body[half:]), unused),
-            ("an empty second frame", one + z(b""), unused),
-            ("a skippable frame before", skippable(0x184D2A50, b"note") + one, not_a_frame),
-            ("an empty skippable frame before", skippable(0x184D2A5F, b"") + one, not_a_frame),
-            ("a skippable frame after", one + skippable(0x184D2A50, b"note"), unused),
-            ("a skippable frame alone", skippable(0x184D2A50, body), not_a_frame),
-            ("one trailing byte", one + b"\x00", unused),
-            ("trailing bytes", one + b"trailing", unused),
-            ("a cut frame", one[:-1], "bad zstd payload"),
-            ("a corrupt block", b"\x28\xb5\x2f\xfd\x00\x38\x1d\x00\x00\xff\xff\xff", "bad zstd payload"),
-            ("a pre-1.0 frame", legacy, not_a_frame),
-        ):
-            with self.subTest(name):
-                raises(self, "bad zstd payload", ve.check_blocks, {**f, 10: packed})
-                raises(self, why, ve.check_blocks, {**f, 10: packed})
+        not_a_frame, after, cut = "not a zstd frame", "data after the zstd frame", "a cut zstd frame"
+        for sized in (True, False):
+            for checksum in (True, False):
+                z = zstandard.ZstdCompressor(level=1, write_content_size=sized, write_checksum=checksum).compress
+                one = z(body)
+                self.assertEqual(zstandard.get_frame_parameters(one).content_size,
+                                 len(body) if sized else zstandard.CONTENTSIZE_UNKNOWN)
+                self.assertEqual(len(ve.check_blocks({**f, 10: one})), 2)
+                for name, packed, why in (
+                    ("two frames", z(body[:half]) + z(body[half:]), after),
+                    ("the frame twice", one + one, after),
+                    ("an empty second frame", one + z(b""), after),
+                    ("an empty first frame", z(b"") + one, after),
+                    ("a skippable frame before", skippable(0x184D2A50, b"note") + one, not_a_frame),
+                    ("an empty skippable frame before", skippable(0x184D2A5F, b"") + one, not_a_frame),
+                    ("a skippable frame after", one + skippable(0x184D2A50, b"note"), after),
+                    ("an empty skippable frame after", one + skippable(0x184D2A5F, b""), after),
+                    ("a skippable frame alone", skippable(0x184D2A50, body), not_a_frame),
+                    ("one trailing byte", one + b"\x00", after),
+                    ("trailing bytes", one + b"trailing", after),
+                    ("a pre-1.0 frame", legacy, not_a_frame),
+                    ("no frame", b"", not_a_frame),
+                    *((f"cut at {n}", one[:n], cut) for n in range(4, len(one))),
+                ):
+                    with self.subTest(name, sized=sized, checksum=checksum):
+                        raises(self, "bad zstd payload", ve.check_blocks, {**f, 10: packed})
+                        raises(self, why, ve.check_blocks, {**f, 10: packed})
 
-        # python-zstandard stops at a frame that states it is empty, and never sees the next.
-        raises(self, "frame blocks empty", ve.check_blocks, {**f, 10: z(b"") + one})
+    def test_a_zstd_frame_ends_with_its_last_block(self):
+        """RFC 8878, 3.1.1: blocks up to the one marked last, then the checksum if the header has one."""
+        def piece(kind, size, content, last=False):
+            return (size << 3 | kind << 1 | last).to_bytes(3, "little") + content
+        raw, rle, compressed, reserved = range(4)
+        for name, header in (("no size", b"\x00\x00"), ("a size of 8", b"\x20\x08")):
+            start = b"\x28\xb5\x2f\xfd" + header
+            # An RLE block's size is what it decodes to: its content is one byte.
+            whole = start + piece(raw, 3, b"abc") + piece(rle, 5, b"d") + piece(raw, 0, b"", last=True)
+            with self.subTest(name):
+                self.assertEqual(ve.unzstd(whole), b"abcddddd")
+                raises(self, "data after the zstd frame", ve.unzstd, whole + b"\t")
+                raises(self, "data after the zstd frame", ve.unzstd, whole + whole)
+                raises(self, "a cut zstd frame", ve.unzstd, whole[:-3])  # no block marked last
+                raises(self, "bad zstd payload", ve.unzstd, start + piece(reserved, 1, b"a", last=True))
+                raises(self, "bad zstd payload", ve.unzstd, start + piece(compressed, 3, b"\xff\xff\xff", last=True))
+        # A size of 0, which python-zstandard takes at its word without reading the blocks.
+        empty = b"\x28\xb5\x2f\xfd\x20\x00"
+        self.assertEqual(ve.unzstd(empty + piece(raw, 0, b"", last=True)), b"")
+        raises(self, "a cut zstd frame", ve.unzstd, empty)
+        raises(self, "bad zstd payload", ve.unzstd, empty + piece(raw, 3, b"abc", last=True))
+        # A checksum is part of the frame, and must match.
+        summed = zstandard.ZstdCompressor(write_content_size=False, write_checksum=True).compress(b"abc")
+        self.assertEqual(ve.unzstd(summed), b"abc")
+        raises(self, "bad zstd payload", ve.unzstd, summed[:-1] + bytes([summed[-1] ^ 1]))
 
     def test_zstd_output_over_256_kib(self):
         # A frame header stating its content size: python-zstandard would allocate it whole,
-        # whatever max_output_size says. Single segment, an 8-byte size, one empty raw block.
+        # whatever limit it is given. Single segment, an 8-byte size, one empty raw block.
         def claiming(size):
             return b"\x28\xb5\x2f\xfd\xe0" + size.to_bytes(8, "little") + b"\x01\x00\x00"
         for size in (ve.MAX_BLOCKS + 1, 64 << 20, 1 << 40):
             with self.subTest(size=size):
                 raises(self, "zstd frame over 256 KiB", ve.check_blocks, frame(claiming(size), compression=1))
         raises(self, "bad zstd payload", ve.check_blocks, frame(claiming(5), compression=1))
-        # Without a stated size, decompression stops at the cap.
-        unsized = zstandard.ZstdCompressor(write_content_size=False)
-        raises(self, "bad zstd payload", ve.check_blocks, frame(unsized.compress(bytes(ve.MAX_BLOCKS + 1)), compression=1))
+        # Without a stated size, decompression stops just past the cap, with the same reason.
+        over = "zstd frame over 256 KiB"
+        for checksum in (True, False):
+            unsized = zstandard.ZstdCompressor(write_content_size=False, write_checksum=checksum)
+            with self.subTest(checksum=checksum):
+                self.assertEqual(ve.unzstd(unsized.compress(bytes(ve.MAX_BLOCKS))), bytes(ve.MAX_BLOCKS))
+                packed = unsized.compress(bytes(ve.MAX_BLOCKS + 1))
+                raises(self, over, ve.check_blocks, frame(packed, compression=1))
+                raises(self, "data after the zstd frame", ve.check_blocks, frame(packed + b"\t", compression=1))
+        # As many RLE blocks of 128 KiB as a frame holds: 8 GiB, if decompressed whole.
+        bomb = b"\x28\xb5\x2f\xfd\x00\x68" + b"\x02\x00\x10a" * (ve.MAX_BLOCKS // 4) + b"\x01\x00\x00"
+        raises(self, over, ve.check_blocks, frame(bomb, compression=1))
         f = chained((1, ONE))
         f[8], f[10] = 1, unsized.compress(f[10])
         ve.check_blocks(f)
