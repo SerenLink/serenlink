@@ -31,6 +31,17 @@ fn a_record_reads_back_and_its_trailer_carries_the_chain() {
 }
 
 #[test]
+fn a_trailer_needs_its_length_and_its_magic_whatever_its_checksum() {
+    let (h, _) = rec(0, 1, b"x");
+    let mut raw = Trailer::of(&h).encode();
+    assert_eq!(Trailer::parse(&raw[..TRAILER_LEN - 1]), None);
+    raw[0] ^= 1;
+    let crc = crc32fast::hash(&raw[..TRAILER_LEN - 4]);
+    raw[TRAILER_LEN - 4..].copy_from_slice(&crc.to_le_bytes());
+    assert_eq!(Trailer::parse(&raw), None);
+}
+
+#[test]
 fn a_header_no_append_could_write_is_not_a_header() {
     for (count, len) in [(0, 5), (65_537, 5), (1, MAX_RECORD_BLOCK as u32 + 1)] {
         let (mut h, _) = rec(0, 1, b"x");

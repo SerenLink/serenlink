@@ -47,6 +47,34 @@ fn an_outage_survives_a_merge_and_keeps_the_boot_it_ends_in() {
 }
 
 #[test]
+fn a_loss_ends_no_earlier_than_it_starts_on_its_own_boots_clock() {
+    // `loss` is noted by boot 3, at 10.
+    let ends = |this_boot, now_ms| {
+        let blocks = by_block(&[loss(0, 5, 5)], this_boot, now_ms);
+        blocks[&this_boot][0].to_mono_ms
+    };
+    assert_eq!((ends(3, 4), ends(3, 77)), (10, 77));
+    assert_eq!((ends(6, 4), ends(6, 77)), (4, 77), "clocks do not compare");
+}
+
+#[test]
+fn losses_collapse_to_one_a_class_only_past_the_bound() {
+    let apart = |n: usize| -> Vec<Dated> { (0..n as u64).map(|k| loss(0, 10 * k, 5)).collect() };
+    assert_eq!(merge(apart(MAX_LOSS_GAPS)), apart(MAX_LOSS_GAPS));
+    let merged = merge(apart(MAX_LOSS_GAPS + 1));
+    assert_eq!(merged.len(), 1);
+    assert_eq!(merged[0].gap.lost_records, 10 * MAX_LOSS_GAPS as u64 + 5);
+}
+
+#[test]
+fn an_outage_covers_only_what_lies_between_both_its_ends() {
+    let off = outage((2, 100), (3, 50));
+    assert!(off.covers(&off) && off.covers(&outage((2, 101), (3, 49))));
+    assert!(!off.covers(&outage((2, 99), (3, 50))), "it began earlier");
+    assert!(!off.covers(&outage((2, 100), (3, 51))), "it ended later");
+}
+
+#[test]
 fn past_the_bound_only_the_oldest_outages_lose_precision() {
     let offs: Vec<Dated> = (1..=6).map(|b| outage((b, 100), (b + 1, 5))).collect();
     let merged = merge(offs.clone());

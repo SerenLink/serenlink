@@ -292,6 +292,23 @@ fn a_new_epoch_clears_the_marks_and_resends_from_the_start() {
 }
 
 #[test]
+fn the_front_is_measured_from_where_the_class_starts() {
+    let mut log = open(MemStorage::new(10_000));
+    fill(&mut log, Class::P2, 6);
+    let record = (OVERHEAD + 100) as u64;
+    let lost = |first_seq| LostRange {
+        class: Class::P2,
+        first_seq,
+        count: 1,
+    };
+    for k in 0..3 {
+        assert_eq!(log.front_records(Class::P2, record).unwrap().len(), 1);
+        assert_eq!(log.front_records(Class::P2, 2 * record).unwrap().len(), 2);
+        assert_eq!(evict_oldest(&mut log, Class::P2), Some(lost(k)));
+    }
+}
+
+#[test]
 fn evicting_removes_the_oldest_record_and_says_what_was_lost() {
     let mut log = open(MemStorage::new(10_000));
     put(&mut log, Class::P2, 4, b"old").unwrap();
@@ -779,12 +796,43 @@ fn a_log_of_another_version_is_an_error_and_never_an_empty_log() {
         Err(OpenError::Version(1))
     ));
 
+    // Its 60-byte header is enough, whatever became of the block.
+    let mut storage = MemStorage::new(1 << 20);
+    storage.append(Class::P0, &unhex(V1_FRAME)[..60]).unwrap();
+    assert!(matches!(
+        DurableLog::open(storage),
+        Err(OpenError::Version(1))
+    ));
+
     let mut storage = MemStorage::new(1 << 20);
     storage.write_meta(0, &unhex(V1_META)).unwrap();
     assert!(matches!(
         DurableLog::open(storage),
         Err(OpenError::Version(1))
     ));
+}
+
+#[test]
+fn bytes_that_only_start_like_a_v1_log_are_a_torn_write() {
+    let mut raw = unhex(V1_FRAME);
+    raw[1] ^= 1;
+    let mut storage = MemStorage::new(1 << 20);
+    storage.append(Class::P0, &raw).unwrap();
+    let (log, recovery) = DurableLog::open(storage).unwrap();
+    assert_eq!(recovery.truncated_bytes, [raw.len() as u64, 0, 0]);
+    assert_eq!(log.next_seq(Class::P0), 0);
+}
+
+#[test]
+fn a_block_is_read_only_from_the_record_asked_for() {
+    let mut log = open(MemStorage::new(10_000));
+    fill(&mut log, Class::P0, 1);
+    let held = log.front_records(Class::P0, 1).unwrap()[0];
+    let block = log.read_block(Class::P0, &held).unwrap();
+    assert_eq!(block, Some(vec![0; 100]));
+    let mut other = held;
+    other.header.first_seq += 1;
+    assert_eq!(log.read_block(Class::P0, &other).unwrap(), None);
 }
 
 #[test]
@@ -833,10 +881,32 @@ fn the_send_cursor_walks_forward_and_rewinds() {
     );
     log.mark_sent(Class::P1, 2).unwrap();
     assert_eq!(unsent(&mut log, Class::P1), [2]);
+    log.mark_sent(Class::P1, 2).unwrap();
+    assert_eq!(
+        unsent(&mut log, Class::P1),
+        [2],
+        "nor does marking it again"
+    );
     log.rewind(Class::P1, 1).unwrap();
     assert_eq!(unsent(&mut log, Class::P1), [1, 2]);
     log.rewind(Class::P1, 99).unwrap();
     assert!(unsent(&mut log, Class::P1).is_empty());
+}
+
+#[test]
+fn what_was_sent_is_not_read_again() {
+    let mut log = open(MemStorage::new(100_000));
+    fill(&mut log, Class::P1, 50);
+    let (inner, counts) = (log.into_storage(), &Counts::default());
+    let mut log = DurableLog::open(Counting { inner, counts }).unwrap().0;
+    log.mark_sent(Class::P1, 49).unwrap();
+    counts.reads.set(0);
+    assert_eq!(log.unsent(Class::P1).unwrap().len(), 1);
+    let reads = counts.reads.get();
+    assert!(
+        reads < 10,
+        "{reads} reads for one record after 49 sent ones"
+    );
 }
 
 #[test]
