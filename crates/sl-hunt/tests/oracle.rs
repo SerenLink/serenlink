@@ -10,18 +10,24 @@ fn rec(class: usize, first_seq: u64, count: u32, tag: u8) -> SealRec {
         class,
         first_seq,
         count,
-        hash: [tag; 16],
+        hash: [tag; 32],
     }
 }
 
 /// One device whose ledger is `ledger`, holding `held` in class 0, with the server storing
-/// blocks tagged `stored` in class 0.
+/// blocks tagged `stored` in class 0: each where the ledger has it, else at sequence 0.
 fn snap(ledger: &[SealRec], held: &[SealRec], stored: &[u8]) -> Snapshot {
     let mut s = Snapshot::default();
     s.stored.insert(
         DEV,
         [
-            stored.iter().map(|t| [*t; 16]).collect(),
+            stored
+                .iter()
+                .map(|t| {
+                    let made = ledger.iter().find(|r| r.hash == [*t; 32]);
+                    made.map_or((0, [*t; 32]), |r| r.key())
+                })
+                .collect(),
             Vec::new(),
             Vec::new(),
         ],
@@ -229,17 +235,71 @@ fn alerts_fail_only_a_quiet_scenario() {
 }
 
 #[test]
-fn a_session_closed_on_a_batch_is_a_credit_close_only_where_every_batch_must_be_taken() {
+fn a_session_closed_on_a_frame_is_a_credit_close_only_where_every_frame_must_be_taken() {
     let a = rec(0, 0, 2, 1);
     let s = snap(&[a], &[a], &[1]);
-    let closed = [Event::ClosedOnBatch { device: 0 }];
+    let closed = [Event::ClosedOnFrame { device: 0 }];
     let mut o = Oracle::new();
     assert!(
         o.observe(0, "Test", &s, &closed).is_ok(),
         "a refusal may have its reasons"
     );
     let mut o = Oracle::new();
-    o.batches_taken = true;
+    o.frames_taken = true;
     let f = o.observe(0, "Test", &s, &closed).unwrap_err();
     assert_eq!(f.invariant, Invariant::CreditClose);
+}
+
+/// A declaration made again holds the bytes of the first, so its hash is the first's. It is
+/// another block all the same: one of them on the server does not stand for both.
+#[test]
+fn two_blocks_of_the_same_bytes_are_told_apart_by_their_sequences() {
+    let a = rec(0, 0, 2, 1);
+    let b = rec(0, 2, 3, 2);
+    let again = rec(0, 5, 2, 1);
+    let made = [a, b, again];
+    let mut s = snap(&made, &made, &[]);
+    let class = |blocks: &[SealRec]| {
+        let blocks = blocks.iter().map(SealRec::key).collect();
+        [blocks, Vec::new(), Vec::new()]
+    };
+    s.stored.insert(DEV, class(&made));
+    assert_eq!(observe(&mut Oracle::new(), &s), None);
+    assert!(Oracle::new().finish(1, &s, true).is_ok());
+
+    s.stored.insert(DEV, class(&[again, b]));
+    assert_eq!(
+        observe(&mut Oracle::new(), &s),
+        Some(Invariant::OutOfOrder),
+        "the later copy came before a block made ahead of it"
+    );
+    s.stored.insert(DEV, class(&[a, b]));
+    let f = Oracle::new().finish(1, &s, true).unwrap_err();
+    assert_eq!(f.invariant, Invariant::Undelivered);
+    assert!(f.detail.contains("seq 5..7"), "{f}");
+}
+
+#[test]
+fn a_block_in_a_quarantined_frame_is_kept_though_it_is_not_stored() {
+    let a = rec(0, 0, 2, 1);
+    let b = rec(0, 2, 3, 2);
+    let mut o = Oracle::new();
+    assert_eq!(observe(&mut o, &snap(&[a, b], &[a, b], &[])), None);
+    let mut gone = snap(&[a, b], &[], &[]);
+    gone.quarantined
+        .insert(DEV, [vec![a.key(), b.key()], Vec::new(), Vec::new()]);
+    assert_eq!(observe(&mut o, &gone), None);
+    assert!(o.finish(2, &gone, false).is_ok());
+
+    // It stands for the blocks it holds, in its own class, and for nothing else.
+    for kept in [
+        [vec![a.key()], Vec::new(), Vec::new()],
+        [vec![a.key(), (9, b.hash)], Vec::new(), Vec::new()],
+        [vec![a.key()], vec![b.key()], Vec::new()],
+    ] {
+        gone.quarantined.insert(DEV, kept);
+        let f = o.finish(2, &gone, false).unwrap_err();
+        assert_eq!(f.invariant, Invariant::PrematureTrim);
+        assert!(f.detail.contains("seq 2..5"), "{f}");
+    }
 }

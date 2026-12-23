@@ -8,11 +8,13 @@ use sha2::{Digest, Sha256};
 use sl_core::session::Phase;
 use sl_proto::artifact::{ArtifactKind, MAX_CHUNK};
 use sl_proto::ids::Class;
+use sl_proto::v2::frame;
 use sl_proto::v2::manifest::Manifest;
 use sl_proto::v2::refusal::Refusal;
 use sl_proto::wire::{
     Body, Challenge, Chunk, DeviceState, Envelope, Mark, PROTOCOL_VERSION, Welcome,
 };
+use sl_server_core::store::FrameStatus;
 use sl_server_core::test_identity::{self, HARDWARE_ID, RELEASE_SEED, ROGUE_SEED};
 use sl_sim::gateway::SimGateway;
 use sl_sim::refserver::RefServer;
@@ -399,6 +401,30 @@ impl<S: ProtocolServer> Driver<S> {
     /// Heal, and check the invariants that hold after every op.
     pub fn heal_step(&mut self, index: usize) -> Result<Snapshot, Failure> {
         self.step(index, "Heal", |d| d.heal())
+    }
+
+    /// The blocks of every quarantined frame that opens under its device's key.
+    fn quarantined_blocks(&self) -> BTreeMap<DevKey, [Vec<BlockKey>; 3]> {
+        self.devices
+            .iter()
+            .map(|d| {
+                let blocks = Class::ALL.map(|class| {
+                    if self.server.quarantined(&d.device_id, class) == 0 {
+                        return Vec::new();
+                    }
+                    self.server
+                        .frames(&d.device_id, class)
+                        .iter()
+                        .filter(|row| row.status != FrameStatus::Stored)
+                        .filter_map(|row| frame::open(&row.frame, &d.public_key()).ok())
+                        .filter(|opened| opened.header.class == class)
+                        .flat_map(|opened| opened.blocks)
+                        .map(|block| (block.first_seq, frame::block_hash(&block.encoded)))
+                        .collect()
+                });
+                (d.device_id, blocks)
+            })
+            .collect()
     }
 
     /// Check what must hold once the world has healed.
@@ -1335,6 +1361,7 @@ impl<S: ProtocolServer> Driver<S> {
             snap.committed.insert(id, committed);
             snap.epochs.insert(id, self.server.epoch(&id));
         }
+        snap.quarantined = self.quarantined_blocks();
         for d in &snap.devices {
             self.digest.update((d.ledger.len() as u64).to_le_bytes());
         }

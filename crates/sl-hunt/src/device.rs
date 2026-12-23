@@ -867,7 +867,11 @@ impl HuntDevice {
             mem: self.sink().mem.clone(),
             deferred: Vec::new(),
         };
-        let image = self.log().storage().clone();
+        let mut image = self.log().storage().clone();
+        // Taken from a storage whose power is cut, it is written to one whose power is on.
+        if image.is_dead() {
+            image.power_on();
+        }
         let (device, sealed) = open(cfg, image, sink, &self.baseline, self.mono_ms);
         // The image carries the original's rot, at the same offsets.
         let mut twin = HuntDevice {
