@@ -12,11 +12,11 @@ use sl_core::session::{Phase, Session, SessionConfig, SessionError};
 use sl_core::storage::{Storage, StorageError};
 use sl_proto::artifact::ArtifactKind;
 use sl_proto::auth::{KeySigner, Signer, auth_message, verify};
+use sl_proto::block::{Block, Leap};
 use sl_proto::compress::Compression;
+use sl_proto::frame::{self, SealedBlock};
+use sl_proto::identity::ServerIdentity;
 use sl_proto::ids::Class;
-use sl_proto::v2::block::{Block, Leap};
-use sl_proto::v2::frame::{self, SealedBlock};
-use sl_proto::v2::identity::ServerIdentity;
 use sl_proto::value::Value;
 use sl_proto::wire::{
     Ack, Body, Challenge, Chunk, Credit, DeviceState, Envelope, Frame, MIN_FRAME_CHARGE, Mark,

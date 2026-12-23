@@ -6,9 +6,9 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use sl_proto::artifact::{self, ArtifactKind};
+use sl_proto::frame::ChainHash;
 use sl_proto::ids::Class;
-use sl_proto::v2::frame::ChainHash;
-use sl_proto::v2::manifest::Manifest;
+use sl_proto::manifest::Manifest;
 use sl_proto::wire::DeviceState;
 
 use crate::check::QuarantineReason;

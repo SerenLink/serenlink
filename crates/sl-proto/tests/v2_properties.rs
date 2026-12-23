@@ -5,15 +5,15 @@ use std::sync::LazyLock;
 
 use proptest::prelude::*;
 use sl_proto::auth::Signer as _;
-use sl_proto::v2::bitpack::unpack;
-use sl_proto::v2::block::Block;
-use sl_proto::v2::device_cert::DeviceCert;
-use sl_proto::v2::identity::IdentityCert;
-use sl_proto::v2::manifest::Manifest;
-use sl_proto::v2::receipt::{Checkpoint, verify_evidence};
-use sl_proto::v2::release::Roles;
-use sl_proto::v2::signed::{Kind, open_multi, open_one, seal_one};
-use sl_proto::v2::trust::TrustStore;
+use sl_proto::bitpack::unpack;
+use sl_proto::block::Block;
+use sl_proto::device_cert::DeviceCert;
+use sl_proto::identity::IdentityCert;
+use sl_proto::manifest::Manifest;
+use sl_proto::receipt::{Checkpoint, verify_evidence};
+use sl_proto::release::Roles;
+use sl_proto::signed::{Kind, open_multi, open_one, seal_one};
+use sl_proto::trust::TrustStore;
 use sl_proto::value::Value;
 
 /// Built once: each world costs SLH-DSA key generation and signing.
@@ -55,7 +55,7 @@ proptest! {
         let device = w.device.public_key();
         let _ = open_multi(&b, Kind::TrustStore, 64 * 1024, &w.store.release_keys, Roles::TRUST, 1);
         let _ = open_one(&b, Kind::DeviceCert, 1024, &device);
-        let _ = sl_proto::v2::frame::open(&b, &device);
+        let _ = sl_proto::frame::open(&b, &device);
         let _ = Checkpoint::open(&b, &w.store);
         let _ = verify_evidence(&b, &w.device_cert, &w.identity_cert, None, &w.store);
     }
@@ -65,7 +65,7 @@ proptest! {
     fn device_signed_frame_payloads_never_panic(b in bytes()) {
         let w = &*WORLD;
         let signed = seal_one(Kind::Frame, b, &w.device);
-        let _ = sl_proto::v2::frame::open(&signed, &w.device.public_key());
+        let _ = sl_proto::frame::open(&signed, &w.device.public_key());
     }
 
     #[test]
@@ -75,7 +75,7 @@ proptest! {
         let at = i.index(payload.len());
         payload[at] ^= x;
         let signed = seal_one(Kind::Frame, payload, &w.device);
-        let _ = sl_proto::v2::frame::open(&signed, &w.device.public_key());
+        let _ = sl_proto::frame::open(&signed, &w.device.public_key());
     }
 
     #[test]
@@ -151,7 +151,7 @@ proptest! {
 fn the_mutated_inputs_start_valid() {
     let w = &*WORLD;
     let signed = seal_one(Kind::Frame, FRAME_PAYLOAD.to_vec(), &w.device);
-    sl_proto::v2::frame::open(&signed, &w.device.public_key()).expect("vector payload opens");
+    sl_proto::frame::open(&signed, &w.device.public_key()).expect("vector payload opens");
     verify_evidence(FRAME, DEVICE, IDENTITY, None, &VECTOR_STORE)
         .expect("vector evidence verifies");
 }

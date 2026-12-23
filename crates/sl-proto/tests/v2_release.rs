@@ -1,8 +1,8 @@
 mod common;
 
 use common::secret;
-use sl_proto::v2::alg::Alg;
-use sl_proto::v2::release::Roles;
+use sl_proto::alg::Alg;
+use sl_proto::release::Roles;
 
 #[test]
 fn both_halves_verify_and_refuse_another_message() {

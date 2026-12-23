@@ -5,9 +5,9 @@ use std::fmt;
 
 use sl_core::session::Phase;
 use sl_proto::artifact::{ArtifactKind, Outcome, Reason};
-use sl_proto::v2::frame::ChainHash;
-use sl_proto::v2::manifest::Manifest;
-use sl_proto::v2::trust::TrustStore;
+use sl_proto::frame::ChainHash;
+use sl_proto::manifest::Manifest;
+use sl_proto::trust::TrustStore;
 use sl_sim::refserver::Alert;
 
 use crate::device::{BlockKey, SealRec, verify_manifest};

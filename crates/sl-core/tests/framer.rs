@@ -7,13 +7,13 @@ use sl_core::mem_storage::MemStorage;
 use sl_core::record::{HEADER_LEN, Header, MAX_RECORD_BLOCK, build};
 use sl_core::storage::Storage as _;
 use sl_proto::auth::{KeySigner, Signer as _};
+use sl_proto::block::Block;
 use sl_proto::compress::Compression;
-use sl_proto::ids::Class;
-use sl_proto::v2::block::Block;
-use sl_proto::v2::frame::{
+use sl_proto::frame::{
     Frame, FrameHeader, MAX_FRAME_BLOCKS_BYTES, MAX_FRAME_RECORDS, SealedBlock, block_hash, open,
     seal,
 };
+use sl_proto::ids::Class;
 use sl_proto::value::Value;
 
 /// A log of `(boot, samples, hole before it)`, as headers and blocks.

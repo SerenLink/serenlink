@@ -1,4 +1,4 @@
-//! The device's half of the control lane (spec 2): which offered artifacts to take, fetching
+//! The device's half of the control lane (spec 4.5): which offered artifacts to take, fetching
 //! them one chunk at a time, checking what arrived, and the reports the server is owed.
 //!
 //! `Control` sits beside `Session`, not inside it: the shell routes `Offer` and `Chunk` here
@@ -15,10 +15,10 @@ use alloc::vec::Vec;
 
 use sha2::{Digest, Sha256};
 use sl_proto::artifact::{ArtifactKind, MAX_CHUNK, Outcome, Reason};
-use sl_proto::v2::manifest::{MAX_MANIFEST_BYTES, Manifest};
-use sl_proto::v2::refusal::Refusal;
-use sl_proto::v2::signed::{self, Kind};
-use sl_proto::v2::trust::{MAX_TRUST_STORE_BYTES, TrustStore};
+use sl_proto::manifest::{MAX_MANIFEST_BYTES, Manifest};
+use sl_proto::refusal::Refusal;
+use sl_proto::signed::{self, Kind};
+use sl_proto::trust::{MAX_TRUST_STORE_BYTES, TrustStore};
 use sl_proto::wire::{Body, Chunk, Envelope, Fetch, Offer, Report};
 
 use crate::session::stated_version;

@@ -12,9 +12,9 @@ use sl_core::mem_storage::MemStorage;
 use sl_core::sink::ArtifactSink;
 use sl_core::trust::TrustAnchor;
 use sl_proto::artifact::{ArtifactKind, MAX_CHUNK, Outcome, Reason};
-use sl_proto::v2::manifest::Manifest;
-use sl_proto::v2::refusal::Refusal;
-use sl_proto::v2::trust::TrustStore;
+use sl_proto::manifest::Manifest;
+use sl_proto::refusal::Refusal;
+use sl_proto::trust::TrustStore;
 use sl_proto::wire::{Body, Chunk, Envelope, Fetch, Offer, Report};
 
 use ArtifactKind::{Configuration, Firmware, Tables, Trust};

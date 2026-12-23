@@ -1,8 +1,8 @@
 use sl_proto::auth::{KeySigner, Signer as _};
+use sl_proto::block::Block;
+use sl_proto::frame::{MAX_FRAME_BYTES, MAX_FRAME_RECORDS};
 use sl_proto::ids::Class;
-use sl_proto::v2::block::Block;
-use sl_proto::v2::frame::{MAX_FRAME_BYTES, MAX_FRAME_RECORDS};
-use sl_proto::v2::refusal::Refusal;
+use sl_proto::refusal::Refusal;
 use sl_proto::value::Value;
 use sl_proto::wire::Frame;
 use sl_server_core::check::{Outer, Place, QuarantineReason, Verdict, check_frame, place};

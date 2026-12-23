@@ -5,8 +5,8 @@ mod common;
 use common::{DEVICE, GRANT, HOST, commit_all, record, sent, signer, with_config};
 use sl_proto::artifact::{ArtifactKind, MAX_CHUNK, Outcome};
 use sl_proto::auth::{Signer, auth_message};
-use sl_proto::v2::manifest::Manifest;
-use sl_proto::v2::refusal::Refusal;
+use sl_proto::manifest::Manifest;
+use sl_proto::refusal::Refusal;
 use sl_proto::wire::{
     Auth, Body, Chunk, DeviceState, Envelope, Fetch, Hello, Offer, PROTOCOL_VERSION, Report,
 };

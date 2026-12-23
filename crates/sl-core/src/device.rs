@@ -11,11 +11,11 @@ use alloc::vec::Vec;
 
 use sl_proto::artifact::{ArtifactKind, Outcome, Reason};
 use sl_proto::auth::{KeySigner, Signer};
+use sl_proto::block::{Define, Entry, TimeAnchor};
 use sl_proto::compress::Compression;
 use sl_proto::ids::Class;
 use sl_proto::record::AnchorSource;
-use sl_proto::v2::block::{Define, Entry, TimeAnchor};
-use sl_proto::v2::trust::TrustStore;
+use sl_proto::trust::TrustStore;
 use sl_proto::value::Value;
 use sl_proto::wire::{Body, DeviceState, Envelope};
 

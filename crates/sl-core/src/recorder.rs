@@ -8,12 +8,12 @@ use alloc::borrow::Cow;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
 
-use sl_proto::ids::Class;
-use sl_proto::record::{Gap, GapReason};
-use sl_proto::v2::block::{
+use sl_proto::block::{
     Block, Define, Entry, MAX_ATTACHMENTS, MAX_BLOB, MAX_ENTRY_TEXT, MAX_SCALE, TimeAnchor,
 };
-use sl_proto::v2::frame::{ChainHash, MAX_FRAME_RECORDS};
+use sl_proto::frame::{ChainHash, MAX_FRAME_RECORDS};
+use sl_proto::ids::Class;
+use sl_proto::record::{Gap, GapReason};
 use sl_proto::value::{Value, ValueType};
 
 use crate::changes::{Changes, UNSEALED};

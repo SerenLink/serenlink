@@ -3,11 +3,11 @@
 //! panics, naming what broke, on the first thing that does not hold.
 use sl_proto::artifact::{self, ArtifactKind, Reason};
 use sl_proto::auth::{KeySigner, Signer as _};
+use sl_proto::block::Block;
+use sl_proto::frame as format;
 use sl_proto::ids::Class;
-use sl_proto::v2::block::Block;
-use sl_proto::v2::frame as format;
-use sl_proto::v2::manifest::Manifest;
-use sl_proto::v2::refusal::Refusal;
+use sl_proto::manifest::Manifest;
+use sl_proto::refusal::Refusal;
 use sl_proto::value::Value;
 use sl_proto::wire::DeviceState;
 

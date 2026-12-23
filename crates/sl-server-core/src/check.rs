@@ -3,9 +3,9 @@
 //! connection task, off the core's thread, and `SyncGateway` runs the same function inline.
 //! Opening a frame (its signature, its blocks and its chain) is the costly step, and it happens
 //! only here.
+use sl_proto::frame::{ChainHash, FrameHeader, MAX_FRAME_BYTES, MAX_FRAME_RECORDS, open};
 use sl_proto::ids::Class;
-use sl_proto::v2::frame::{ChainHash, FrameHeader, MAX_FRAME_BYTES, MAX_FRAME_RECORDS, open};
-use sl_proto::v2::refusal::Refusal;
+use sl_proto::refusal::Refusal;
 use sl_proto::wire::Frame;
 
 use crate::types::DeviceKey;

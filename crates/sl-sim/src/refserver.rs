@@ -10,13 +10,13 @@ use std::collections::{BTreeMap, HashSet};
 use sha2::{Digest, Sha256};
 use sl_proto::artifact::{ArtifactKind, MAX_CHUNK, Outcome};
 use sl_proto::auth::{auth_message, verify};
+use sl_proto::block::Block;
+use sl_proto::device_cert::DeviceCert;
+use sl_proto::frame::{ChainHash, block_hash, open};
+use sl_proto::identity::ServerIdentity;
 use sl_proto::ids::Class;
-use sl_proto::v2::block::Block;
-use sl_proto::v2::device_cert::DeviceCert;
-use sl_proto::v2::frame::{ChainHash, block_hash, open};
-use sl_proto::v2::identity::ServerIdentity;
-use sl_proto::v2::manifest::{MAX_MANIFEST_BYTES, Manifest};
-use sl_proto::v2::signed::{Kind, payload_unverified};
+use sl_proto::manifest::{MAX_MANIFEST_BYTES, Manifest};
+use sl_proto::signed::{Kind, payload_unverified};
 use sl_proto::wire::{
     Ack, Body, Challenge, Chunk, Credit, DeviceState, Envelope, Fetch, Frame, Hello, Mark, Offer,
     PROTOCOL_VERSION, Report, UpdateRequired, Welcome,

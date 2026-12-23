@@ -41,8 +41,8 @@ every_server!(the_welcome_anchors_the_boat);
 // The impostor scenarios: a boat that checks the server's proof refuses these.
 use sl_core::session::SessionError;
 use sl_core::trust::OfferError;
-use sl_proto::v2::refusal::Refusal;
-use sl_proto::v2::trust::TrustStore;
+use sl_proto::refusal::Refusal;
+use sl_proto::trust::TrustStore;
 use sl_proto::wire::{Body, DeviceState, Envelope};
 use sl_server_core::test_identity::{self, RELEASE_SEED, ROGUE_SEED};
 use sl_sim::boat::{Boat, HOSTNAME};

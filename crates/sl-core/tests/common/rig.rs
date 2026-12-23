@@ -7,9 +7,9 @@ use sl_core::mem_storage::MemStorage;
 use sl_core::record::{HEADER_LEN, Header, OVERHEAD};
 use sl_core::recorder::{Recorder, RecorderConfig, Restart, Sealed};
 use sl_core::storage::Storage;
+use sl_proto::block::{Block, Define, Entry, EntryKind};
 use sl_proto::ids::Class;
 use sl_proto::record::{Gap, GapReason, Kind};
-use sl_proto::v2::block::{Block, Define, Entry, EntryKind};
 use sl_proto::value::{Value, ValueType};
 
 pub type MemLog = DurableLog<MemStorage>;

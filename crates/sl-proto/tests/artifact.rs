@@ -1,7 +1,7 @@
 use prost::Message;
 use sl_proto::artifact::{ArtifactKind, Outcome, Reason};
-use sl_proto::v2::manifest::max_body;
-use sl_proto::v2::trust::MAX_TRUST_STORE_BYTES;
+use sl_proto::manifest::max_body;
+use sl_proto::trust::MAX_TRUST_STORE_BYTES;
 use sl_proto::wire::{Body, Chunk, Envelope, Fetch, Offer, Report};
 
 #[test]

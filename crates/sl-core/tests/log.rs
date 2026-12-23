@@ -9,8 +9,8 @@ use sl_core::record::{
     HEADER_LEN, MAX_RECORD_BLOCK, OVERHEAD, TRAILER_LEN, Trailer, VERSION, build,
 };
 use sl_core::storage::{Storage, StorageError};
+use sl_proto::frame::{ChainHash, MAX_FRAME_BLOCKS_BYTES, block_hash, chain_hash};
 use sl_proto::ids::Class;
-use sl_proto::v2::frame::{ChainHash, MAX_FRAME_BLOCKS_BYTES, block_hash, chain_hash};
 
 fn open(storage: MemStorage) -> DurableLog<MemStorage> {
     DurableLog::open(storage).unwrap().0

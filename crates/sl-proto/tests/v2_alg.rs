@@ -1,7 +1,7 @@
 use ed25519_dalek::{Signer as _, SigningKey};
-use sl_proto::v2::alg::{Alg, kid, verify_ed25519};
-use sl_proto::v2::coset::{Algorithm, iana};
-use sl_proto::v2::refusal::Refusal;
+use sl_proto::alg::{Alg, kid, verify_ed25519};
+use sl_proto::coset::{Algorithm, iana};
+use sl_proto::refusal::Refusal;
 
 #[test]
 fn algorithms_round_trip_through_their_cose_ids() {

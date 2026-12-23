@@ -4,11 +4,11 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use sl_proto::artifact::ArtifactKind;
+use sl_proto::block::Block;
+use sl_proto::frame::{ChainHash, block_hash, open};
 use sl_proto::ids::Class;
-use sl_proto::v2::block::Block;
-use sl_proto::v2::frame::{ChainHash, block_hash, open};
-use sl_proto::v2::manifest::{MAX_MANIFEST_BYTES, Manifest};
-use sl_proto::v2::signed;
+use sl_proto::manifest::{MAX_MANIFEST_BYTES, Manifest};
+use sl_proto::signed;
 use sl_proto::wire::DeviceState;
 
 use crate::store::{

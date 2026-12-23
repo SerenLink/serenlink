@@ -1,5 +1,5 @@
-use sl_proto::v2::cbor::{self, bytes, decode, map, text, uint};
-use sl_proto::v2::refusal::Refusal;
+use sl_proto::cbor::{self, bytes, decode, map, text, uint};
+use sl_proto::refusal::Refusal;
 
 #[test]
 fn a_map_round_trips() {

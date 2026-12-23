@@ -2,9 +2,9 @@
 use std::collections::VecDeque;
 
 use prost::Message;
+use sl_proto::block::Block;
+use sl_proto::frame::block_hash;
 use sl_proto::ids::Class;
-use sl_proto::v2::block::Block;
-use sl_proto::v2::frame::block_hash;
 use sl_proto::value::Value;
 use sl_proto::wire::{Body, DeviceState, Envelope, Frame};
 use sl_server_core::store::FrameStatus;

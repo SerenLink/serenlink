@@ -7,10 +7,8 @@ use alloc::vec::Vec;
 
 use sl_proto::auth::Signer;
 use sl_proto::compress::Compression;
+use sl_proto::frame::{ChainHash, FrameHeader, MAX_FRAME_BLOCKS_BYTES, MAX_FRAME_RECORDS, seal};
 use sl_proto::ids::Class;
-use sl_proto::v2::frame::{
-    ChainHash, FrameHeader, MAX_FRAME_BLOCKS_BYTES, MAX_FRAME_RECORDS, seal,
-};
 
 use crate::log::DurableLog;
 use crate::record::Header;

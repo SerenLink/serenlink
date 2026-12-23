@@ -1,6 +1,6 @@
 //! The kinds of artifact a server offers a device, and how a device reports what became of one.
-//! What signs an artifact is its release manifest: `v2::manifest`.
-use crate::v2::trust::MAX_TRUST_STORE_BYTES;
+//! What signs an artifact is its release manifest: `crate::manifest`.
+use crate::trust::MAX_TRUST_STORE_BYTES;
 
 /// The most bytes one `Chunk` carries.
 pub const MAX_CHUNK: usize = 16 * 1024;
@@ -70,7 +70,7 @@ impl Outcome {
 }
 
 /// Why an artifact `Failed`. A `Refused` one is reported under its refusal's code instead
-/// (`v2::refusal::Refusal::code`), so 1 to 4 are what format 1 devices reported refusals under.
+/// (`crate::refusal::Refusal::code`), so 1 to 4 are what format 1 devices reported refusals under.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u32)]
 pub enum Reason {

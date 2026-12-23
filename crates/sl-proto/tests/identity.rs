@@ -4,10 +4,10 @@ mod common;
 
 use common::{World, secret, world};
 use sl_proto::auth::{KeySigner, Signer as _, verify};
-use sl_proto::v2::identity::{
+use sl_proto::identity::{
     Challenged, IdentityCert, ServerIdentity, server_message, verify_identity,
 };
-use sl_proto::v2::refusal::Refusal;
+use sl_proto::refusal::Refusal;
 
 /// The seed of `World::identity`.
 const IDENTITY: [u8; 32] = [11; 32];

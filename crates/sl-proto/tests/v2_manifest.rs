@@ -3,13 +3,13 @@ mod common;
 use common::secret;
 use sha2::{Digest, Sha256};
 use sl_proto::artifact::ArtifactKind;
-use sl_proto::v2::cbor::{self, bytes, map, text, uint};
-use sl_proto::v2::coset::cbor::value::Value;
-use sl_proto::v2::manifest::Manifest;
-use sl_proto::v2::refusal::Refusal;
-use sl_proto::v2::release::{ReleaseSecret, Roles};
-use sl_proto::v2::signed::{self, Kind};
-use sl_proto::v2::trust::{Thresholds, TrustStore};
+use sl_proto::cbor::{self, bytes, map, text, uint};
+use sl_proto::coset::cbor::value::Value;
+use sl_proto::manifest::Manifest;
+use sl_proto::refusal::Refusal;
+use sl_proto::release::{ReleaseSecret, Roles};
+use sl_proto::signed::{self, Kind};
+use sl_proto::trust::{Thresholds, TrustStore};
 
 fn store_with(key: &ReleaseSecret, roles: Roles) -> TrustStore {
     TrustStore {
@@ -434,7 +434,7 @@ fn a_threshold_of_two_is_met_by_two_release_keys() {
 
 #[test]
 fn a_manifest_one_byte_over_32_kib_is_too_large() {
-    use sl_proto::v2::manifest::MAX_MANIFEST_BYTES;
+    use sl_proto::manifest::MAX_MANIFEST_BYTES;
     assert_eq!(MAX_MANIFEST_BYTES, 32 * 1024);
     let k = secret(1);
     let s = store_with(&k, Roles::ALL);

@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 
 use sl_proto::artifact::{ArtifactKind, Outcome, Reason};
 use sl_proto::ids::Class;
-use sl_proto::v2::manifest::Manifest;
-use sl_proto::v2::refusal::Refusal;
+use sl_proto::manifest::Manifest;
+use sl_proto::refusal::Refusal;
 use sl_proto::wire::{Body, Chunk, DeviceState, Envelope, Fetch, Hello, Report, Resync};
 use sl_server_core::store::{Published, Registration};
 use sl_server_core::test_identity::{self, HARDWARE_ID, RELEASE_SEED, ROGUE_SEED};

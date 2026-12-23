@@ -12,9 +12,9 @@ use sl_core::record::{HEADER_LEN, OVERHEAD, build};
 use sl_core::recorder::{DECLARATION_MAX, Recorder, Restart};
 use sl_core::storage::{Storage, StorageError};
 use sl_core::summary::Summary;
+use sl_proto::block::Block;
 use sl_proto::ids::Class;
 use sl_proto::record::{Gap, GapReason};
-use sl_proto::v2::block::Block;
 use sl_proto::value::{Value, ValueType};
 
 /// `MemStorage` that writes down every append and trim, in order.

@@ -9,10 +9,10 @@ use sl_core::record::{HEADER_LEN, Header, TRAILER_LEN, Trailer};
 use sl_core::session::{Session, SessionConfig};
 use sl_core::storage::Storage;
 use sl_proto::auth::{KeySigner, Signer, auth_message};
+use sl_proto::block::Block;
 use sl_proto::compress::{Compression, compress, decompress};
+use sl_proto::frame::{ChainHash, MAX_FRAME_RECORDS, open};
 use sl_proto::ids::Class;
-use sl_proto::v2::block::Block;
-use sl_proto::v2::frame::{ChainHash, MAX_FRAME_RECORDS, open};
 use sl_proto::value::Value;
 use sl_proto::wire::{
     Ack, Auth, Body, Challenge, Credit, DeviceState, Envelope, Frame, Hello, Mark,

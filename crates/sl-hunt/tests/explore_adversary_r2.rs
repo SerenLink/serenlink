@@ -9,9 +9,9 @@ use proptest::prelude::*;
 use sl_core::record::{HEADER_LEN, OVERHEAD};
 use sl_core::storage::Storage;
 use sl_hunt::device::HuntDevice;
+use sl_proto::block::Block;
+use sl_proto::frame::{ChainHash, block_hash, chain_hash, open};
 use sl_proto::ids::Class;
-use sl_proto::v2::block::Block;
-use sl_proto::v2::frame::{ChainHash, block_hash, chain_hash, open};
 use sl_proto::wire::{
     Ack, Body, Credit, DeviceState, Envelope, Mark, PROTOCOL_VERSION, Rewind, Welcome,
 };

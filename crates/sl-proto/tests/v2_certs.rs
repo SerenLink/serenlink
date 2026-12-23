@@ -2,12 +2,12 @@ mod common;
 
 use common::secret;
 use sl_proto::auth::{KeySigner, Signer as _};
-use sl_proto::v2::device_cert::{DeviceCert, MAX_DEVICE_CERT_BYTES};
-use sl_proto::v2::identity::IdentityCert;
-use sl_proto::v2::refusal::Refusal;
-use sl_proto::v2::release::{ReleaseSecret, Roles};
-use sl_proto::v2::signed::{Kind, seal_one};
-use sl_proto::v2::trust::{FloorStep, IdentityRevocation, Thresholds, TrustStore};
+use sl_proto::device_cert::{DeviceCert, MAX_DEVICE_CERT_BYTES};
+use sl_proto::identity::IdentityCert;
+use sl_proto::refusal::Refusal;
+use sl_proto::release::{ReleaseSecret, Roles};
+use sl_proto::signed::{Kind, seal_one};
+use sl_proto::trust::{FloorStep, IdentityRevocation, Thresholds, TrustStore};
 
 fn store_with(key: &ReleaseSecret) -> TrustStore {
     TrustStore {
@@ -261,7 +261,7 @@ fn an_identity_threshold_of_two_is_met_by_two_release_keys() {
 
 #[test]
 fn an_identity_certificate_one_byte_over_32_kib_is_too_large() {
-    use sl_proto::v2::identity::MAX_IDENTITY_CERT_BYTES;
+    use sl_proto::identity::MAX_IDENTITY_CERT_BYTES;
     assert_eq!(MAX_IDENTITY_CERT_BYTES, 32 * 1024);
     let store = store_with(&secret(1));
     let over = vec![0u8; MAX_IDENTITY_CERT_BYTES + 1];

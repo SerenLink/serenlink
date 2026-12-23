@@ -1,7 +1,7 @@
 //! What the log must know when it holds no record to read it from (spec 4.1, "Metadata").
 use alloc::vec::Vec;
 
-use sl_proto::v2::frame::ChainHash;
+use sl_proto::frame::ChainHash;
 
 use crate::log::OpenError;
 use crate::storage::{Storage, StorageError};
