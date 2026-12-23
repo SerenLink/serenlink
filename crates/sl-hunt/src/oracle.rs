@@ -14,6 +14,32 @@ use crate::device::{BlockKey, SealRec, verify_manifest};
 
 pub type DevKey = [u8; 16];
 
+/// A frame the server holds as `Stored`: the blocks its bytes hold when opened under its
+/// device's key, or why they do not open there.
+pub type OpenedFrame = Result<Vec<BlockKey>, String>;
+
+/// From one moment to a later one, each as `(boot, ms)`. A device numbers its boots upwards, so
+/// the pairs compare in the order of time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Span {
+    pub from: (u32, u64),
+    pub to: (u32, u64),
+}
+
+impl Span {
+    pub fn covers(&self, other: &Span) -> bool {
+        self.from <= other.from && other.to <= self.to
+    }
+}
+
+/// Time a gap on the server says is missing: an outage, or a loss of P0 records.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Missing {
+    /// The P0 block that holds the gap.
+    pub block: BlockKey,
+    pub span: Span,
+}
+
 /// What the world looked like after one op.
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
@@ -29,12 +55,24 @@ pub struct Snapshot {
     /// session waiting for it was cut or evicted while the commit was on its way). See the
     /// mark check in `Oracle::observe` for what that relies on.
     pub epochs: BTreeMap<DevKey, Option<[u8; 16]>>,
-    /// Blocks in the frames the server keeps in quarantine, for those that open under their
-    /// device's key and are not of its current epoch: the server has the bytes, though none of
-    /// them is `stored`. A whole frame of an earlier epoch, played again into a new one, ends
-    /// here.
+    /// Blocks the server has that are not `stored`: those of the frames in its quarantine that
+    /// open under their device's key and are not of its current epoch (a whole frame of an
+    /// earlier epoch, played again into a new one, ends here), those of the frames the driver
+    /// itself damaged (`DamageFrame`), and those of either kind since released.
     /// Looked at only after the heal: until then they are not `stored`.
     pub quarantined: BTreeMap<DevKey, [Vec<BlockKey>; 3]>,
+    /// Of `quarantined`, the blocks of frames the driver itself damaged in an epoch that has
+    /// since been retired. They arrived in their turn, and the mark moved past them (spec 5.3).
+    /// The device uploads what it still holds again in the new epoch, so the copy in `stored`
+    /// may come after blocks sealed later, whose own records have since rotted.
+    pub damaged_before: BTreeMap<DevKey, [HashSet<BlockKey>; 3]>,
+    /// Every frame the server holds as `Stored`, per device id and class, in arrival order.
+    pub frames: BTreeMap<DevKey, [Vec<OpenedFrame>; 3]>,
+    /// The time the gaps on the server say is missing, per device id.
+    pub missing: BTreeMap<DevKey, Vec<Missing>>,
+    /// Per device (as `devices`), each restart it made after it had sealed something: from its
+    /// newest durable record to the moment it started again.
+    pub restarts: Vec<Vec<Span>>,
     pub alerts: usize,
     /// The server's alerts, in order: what the differential compares.
     pub alert_log: Vec<Alert>,
@@ -134,6 +172,11 @@ pub enum Invariant {
     PrematureTrim,
     /// L2: a block is gone from the server and every device, and was never declared lost.
     SilentLoss,
+    /// E1: a frame the server holds as `Stored` does not open under its device's key, or holds a
+    /// block that device never sealed.
+    UnopenedFrame,
+    /// L5: after the heal no gap on the server spans the time a device was off in.
+    HiddenOutage,
     /// L1: after the heal a block is still on a device and not on the server.
     Undelivered,
     /// L3: alerts in a scenario with nothing that should cause one.
@@ -367,6 +410,7 @@ impl Oracle {
                 .iter()
                 .filter(|d| &d.device_id == key)
                 .collect();
+            let again = snap.damaged_before.get(key);
             for (c, stored) in classes.iter().enumerate() {
                 let mut seen = HashSet::new();
                 for h in stored {
@@ -387,10 +431,12 @@ impl Oracle {
                     }
                 }
                 // Order is only meaningful for an identity with one device: with clones,
-                // one copy may deliver a block the other could not.
+                // one copy may deliver a block the other could not. Nor does the place of a
+                // block say when it first arrived, if that was in a frame the driver damaged.
                 for d in owners.iter().filter(|_| owners.len() == 1) {
                     let order: Vec<usize> = stored
                         .iter()
+                        .filter(|h| !again.is_some_and(|a| a[c].contains(*h)))
                         .filter_map(|h| d.ledger.iter().position(|r| r.class == c && r.key() == *h))
                         .collect();
                     if let Some(w) = order.windows(2).find(|w| w[0] > w[1]) {
@@ -403,6 +449,36 @@ impl Oracle {
                             ),
                         ));
                     }
+                }
+            }
+        }
+
+        // E1.
+        for (key, classes) in &snap.frames {
+            for (c, frames) in classes.iter().enumerate() {
+                if frames.is_empty() {
+                    continue;
+                }
+                let sealed: HashSet<BlockKey> = snap
+                    .devices
+                    .iter()
+                    .filter(|d| &d.device_id == key)
+                    .flat_map(|d| &d.ledger)
+                    .filter(|r| r.class == c)
+                    .map(SealRec::key)
+                    .collect();
+                for (n, frame) in frames.iter().enumerate() {
+                    let wrong = match frame {
+                        Err(why) => format!("does not open: {why}"),
+                        Ok(blocks) => match blocks.iter().find(|b| !sealed.contains(*b)) {
+                            Some(b) => format!("holds block {} its device never sealed", hex(&b.1)),
+                            None => continue,
+                        },
+                    };
+                    return Err(fail(
+                        Invariant::UnopenedFrame,
+                        format!("class {c}: stored frame {n} {wrong}"),
+                    ));
                 }
             }
         }
@@ -641,6 +717,35 @@ impl Oracle {
                         ));
                     }
                 }
+            }
+        }
+        for (i, (d, restarts)) in snap.devices.iter().zip(&snap.restarts).enumerate() {
+            // Only what this device sealed: a clone's gaps say nothing of when it was off.
+            let own: HashSet<BlockKey> = d
+                .ledger
+                .iter()
+                .filter(|r| r.class == 0)
+                .map(SealRec::key)
+                .collect();
+            let missing: Vec<Span> = snap
+                .missing
+                .get(&d.device_id)
+                .into_iter()
+                .flatten()
+                .filter(|m| own.contains(&m.block))
+                .map(|m| m.span)
+                .collect();
+            if let Some(off) = restarts
+                .iter()
+                .find(|off| !missing.iter().any(|m| m.covers(off)))
+            {
+                return Err(heal(
+                    Invariant::HiddenOutage,
+                    format!(
+                        "device {i} was off from {:?} to {:?} (boot, ms), and no gap on the server says so",
+                        off.from, off.to
+                    ),
+                ));
             }
         }
         if let Some(detail) = self.refused_unrevoked(snap) {

@@ -1,0 +1,14 @@
+diff --git a/crates/sl-core/src/recorder.rs b/crates/sl-core/src/recorder.rs
+index bb8439a..2fb3281 100644
+--- a/crates/sl-core/src/recorder.rs
++++ b/crates/sl-core/src/recorder.rs
+@@ -210,7 +210,8 @@ impl Recorder {
+         sealed: &mut Vec<Sealed>,
+     ) -> Result<(), StorageError> {
+         self.recall(log);
+-        self.measure_outage(restart, now_ms, log);
++        let _ = restart;
++        self.outage = Outage::Declared;
+         self.save_owed(log)?;
+         self.settle(&recovery.corrupt, now_ms, log, sealed)
+     }

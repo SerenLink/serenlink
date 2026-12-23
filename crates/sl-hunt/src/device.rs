@@ -1,6 +1,7 @@
 //! A device built from the real device engine, wired like `sl_sim::boat::Boat`, with the
 //! introspection and fault entry points the hunt needs.
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 use std::sync::OnceLock;
 
 use sha2::{Digest, Sha256};
@@ -9,11 +10,13 @@ use sl_core::framer::Limits;
 use sl_core::log::DurableLog;
 use sl_core::mem_sink::MemSink;
 use sl_core::mem_storage::MemStorage;
+use sl_core::record::{HEADER_LEN, TRAILER_LEN};
 use sl_core::recorder::{RecorderConfig, Restart, Sealed};
 use sl_core::session::Phase;
 use sl_core::sink::{ApplyResult, ArtifactSink, SinkError};
 use sl_core::storage::Storage;
 use sl_proto::artifact::{ArtifactKind, Outcome, Reason};
+use sl_proto::auth::KeySigner;
 use sl_proto::compress::Compression;
 use sl_proto::ids::Class;
 use sl_proto::record::{AnchorSource, Kind};
@@ -21,11 +24,14 @@ use sl_proto::v2::block::{Define, Leap, TimeAnchor};
 use sl_proto::v2::frame::ChainHash;
 use sl_proto::v2::manifest::{MAX_MANIFEST_BYTES, Manifest};
 use sl_proto::v2::refusal::Refusal;
-use sl_proto::v2::signed::{Kind as ObjectKind, payload_unverified};
+use sl_proto::v2::signed::{Kind as ObjectKind, payload_unverified, seal_one};
 use sl_proto::v2::trust::TrustStore;
 use sl_proto::value::{Value, ValueType};
 use sl_proto::wire::{Body, Envelope, Fetch, Offer, Report};
 use sl_server_core::test_identity::{self, HARDWARE_ID};
+
+use crate::op::Edge;
+use crate::oracle::Span;
 
 pub const HOSTNAME: &str = "ingest.sim";
 
@@ -147,6 +153,11 @@ pub struct HuntDevice {
     /// Every block this device made durable, in the order it learned of them. The truth the
     /// oracle checks the server against.
     pub ledger: Vec<SealRec>,
+    /// Boot and time of the newest record it ever made durable.
+    newest: Option<(u32, u64)>,
+    /// Each restart after something was sealed: from `newest` as it was to the new boot's start.
+    /// A clone's first start is one too.
+    pub restarts: Vec<Span>,
     /// How many Server time anchors it took from Welcomes.
     pub server_anchors: u64,
     seed: [u8; 32],
@@ -162,6 +173,10 @@ pub struct HuntDevice {
     /// `MemStorage::corrupt` toggles, so no byte is hit twice. Offsets are absolute: they
     /// keep naming the same byte while the log trims from the front.
     rotted: [BTreeSet<u64>; 3],
+    /// Per class, the other edge of each record `rot_edge` has hit, which `corrupt` leaves alone.
+    /// A record whose header and trailer both rot is lost in silence, as spec 4.1 accepts, so
+    /// no invariant could be held after it.
+    spared: [Vec<Range<u64>>; 3],
     /// Whether it records time anchors and keeps `truth`, for a harness that checks what a
     /// decoder makes of the records. Off in every profile here.
     pub anchoring: bool,
@@ -317,6 +332,8 @@ impl HuntDevice {
             mono_ms: 0,
             boot_id: 1,
             ledger: Vec::new(),
+            newest: None,
+            restarts: Vec::new(),
             server_anchors: 0,
             seed,
             compression,
@@ -325,6 +342,7 @@ impl HuntDevice {
             defs: defs(),
             step: 0,
             rotted: Default::default(),
+            spared: Default::default(),
             anchoring: false,
             truth: BTreeMap::new(),
             anchored_boot: None,
@@ -426,6 +444,9 @@ impl HuntDevice {
     }
 
     fn note(&mut self, sealed: Vec<Sealed>) {
+        if !sealed.is_empty() {
+            self.newest = self.newest.max(Some((self.boot_id, self.mono_ms)));
+        }
         for s in sealed {
             self.learn(SealRec {
                 class: s.class.index(),
@@ -450,6 +471,8 @@ impl HuntDevice {
         for class in Class::ALL {
             let records = self.log().read_all(class).ok()?;
             for r in records {
+                let sealed = (r.header.boot_id, r.header.sealed_at_ms);
+                self.newest = self.newest.max(Some(sealed));
                 held[class.index()].push(SealRec {
                     class: class.index(),
                     first_seq: r.header.first_seq,
@@ -471,7 +494,8 @@ impl HuntDevice {
 
     /// Flip a bit in the stored byte at `at`, taken modulo the bytes the class holds. A byte
     /// that has rotted already stays rotted: the hit moves to the next byte that has not,
-    /// wrapping round the class, and does nothing once every byte held has.
+    /// wrapping round the class, and does nothing once every byte held has. So it does from a
+    /// byte `rot_edge` spares.
     pub fn corrupt(&mut self, class: Class, at: u64) {
         self.forget_gone();
         let (start, end) = (
@@ -483,13 +507,60 @@ impl HuntDevice {
             return;
         }
         let rotted = &self.rotted[class.index()];
+        let spared = &self.spared[class.index()];
         let fresh = (0..len)
             .map(|step| start + (at % len + step) % len)
-            .find(|offset| !rotted.contains(offset));
+            .find(|offset| !rotted.contains(offset) && !spared.iter().any(|r| r.contains(offset)));
         if let Some(offset) = fresh {
-            self.log_mut().storage_mut().corrupt(class, offset);
-            self.rotted[class.index()].insert(offset);
+            self.rot(class, offset);
         }
+    }
+
+    fn rot(&mut self, class: Class, offset: u64) {
+        self.log_mut().storage_mut().corrupt(class, offset);
+        self.rotted[class.index()].insert(offset);
+    }
+
+    /// Flip a bit in each of `bits` bytes (2 to 8) of one edge of the newest record of a class.
+    /// Nothing happens where the class does not end in a record that reads, or the record's
+    /// other edge has rotted already.
+    pub fn rot_edge(&mut self, class: Class, part: Edge, bits: u8) {
+        self.forget_gone();
+        let Ok(records) = self.log().front_records(class, u64::MAX) else {
+            return;
+        };
+        let end = self.log().storage().end(class);
+        let Some(newest) = records.last().filter(|r| r.next_offset == end) else {
+            return;
+        };
+        let header = newest.offset..newest.offset + HEADER_LEN as u64;
+        let trailer = end - TRAILER_LEN as u64..end;
+        let (hit, other) = match part {
+            Edge::Header => (header, trailer),
+            Edge::Trailer => (trailer, header),
+        };
+        let rotted = &self.rotted[class.index()];
+        if rotted.range(other.clone()).next().is_some() {
+            return;
+        }
+        // Neither edge's length is a multiple of 11, so the steps reach every byte.
+        let len = hit.end - hit.start;
+        let bytes: Vec<u64> = (0..len)
+            .map(|step| hit.start + (newest.header.first_seq + 11 * step) % len)
+            .filter(|offset| !rotted.contains(offset))
+            .take(usize::from(bits.clamp(2, 8)))
+            .collect();
+        for offset in bytes {
+            self.rot(class, offset);
+        }
+        if !self.spared[class.index()].contains(&other) {
+            self.spared[class.index()].push(other);
+        }
+    }
+
+    /// `payload` as a frame signed by this device, whatever it holds: a faulty device.
+    pub fn sign_frame(&self, payload: Vec<u8>) -> Vec<u8> {
+        seal_one(ObjectKind::Frame, payload, &KeySigner::from_seed(self.seed))
     }
 
     /// Stop tracking rotted bytes the storage no longer holds: trimmed from the front, or
@@ -503,6 +574,7 @@ impl HuntDevice {
                 self.log().storage().end(class),
             );
             self.rotted[class.index()].retain(|offset| (start..end).contains(offset));
+            self.spared[class.index()].retain(|r| start <= r.start && r.end <= end);
         }
     }
 
@@ -514,8 +586,27 @@ impl HuntDevice {
     /// Power comes back, or the device restarts: reopen the log, start a new boot, drop the
     /// connection. Open blocks are lost, as in any restart.
     pub fn reboot(&mut self) {
+        self.restart(None);
+    }
+
+    /// The device restarts, and the power is cut once `bytes` more bytes have reached storage,
+    /// while it declares the time it was off. Then it restarts again.
+    pub fn cut_at_boot(&mut self, bytes: u64) {
+        self.restart(Some(bytes));
+        self.restart(None);
+    }
+
+    fn restart(&mut self, cut_after: Option<u64>) {
+        // The last write may have landed without a report.
+        let _ = self.observe();
+        let newest = self.newest;
         let (mut storage, mut sink) = self.device.take().expect("device is present").into_parts();
         storage.power_on();
+        // Opening the log only reads and truncates, which an armed cut does not stop: it falls in
+        // what the recorder writes.
+        if let Some(bytes) = cut_after {
+            storage.cut_power_after(bytes);
+        }
         sink.mem.power_cut();
         // `SinkLoss` arms one power cut.
         sink.mem.set_lose_on_power_cut(false);
@@ -535,11 +626,22 @@ impl HuntDevice {
         let (device, sealed) = open(cfg, storage, sink, &self.baseline, self.mono_ms);
         self.device = Some(device);
         self.forget_gone();
+        self.note_restart(newest);
         self.note(sealed);
         // The new device starts disconnected: only the hunt's view of the link is left to drop.
         self.forget_link();
         // The queued reports were RAM: nothing from before the reboot is sent.
         self.refusable_before.clear();
+    }
+
+    /// The device has just started again, its newest record being `newest`.
+    fn note_restart(&mut self, newest: Option<(u32, u64)>) {
+        if let Some(from) = newest {
+            self.restarts.push(Span {
+                from,
+                to: (self.boot_id, self.mono_ms),
+            });
+        }
     }
 
     /// What the device runs of each kind, by `ArtifactKind::index`, as its shell knows it after
@@ -883,6 +985,8 @@ impl HuntDevice {
             ledger: held
                 .map(|h| h.into_iter().flatten().collect())
                 .unwrap_or_default(),
+            newest: self.newest,
+            restarts: Vec::new(),
             server_anchors: 0,
             seed: self.seed,
             compression: self.compression,
@@ -891,6 +995,7 @@ impl HuntDevice {
             defs: defs(),
             step: self.step + 1_000_000 * (index as u64 + 1),
             rotted: self.rotted.clone(),
+            spared: self.spared.clone(),
             anchoring: self.anchoring,
             truth: self.truth.clone(),
             anchored_boot: None,
@@ -907,6 +1012,7 @@ impl HuntDevice {
             explained: Vec::new(),
         };
         twin.forget_gone();
+        twin.note_restart(self.newest);
         twin.note(sealed);
         twin
     }

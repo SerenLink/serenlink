@@ -21,6 +21,7 @@ plants=(
     "no-dedup|identity|Duplicate|"
     "silent-evict|baseline|PrematureTrim SilentLoss|--capacity 65536 --without PowerCut"
     "resume-from-sent|link|PrematureTrim Undelivered|"
+    "hidden-outage|baseline|HiddenOutage|"
 )
 
 # Copied with new times (-m), and the control and the plants each get a target directory: cargo
