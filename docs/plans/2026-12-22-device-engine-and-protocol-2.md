@@ -1770,6 +1770,21 @@ Start from the live `recorder.rs`. Eviction order, `make_room`'s loop, declare-b
 
 Run: `nix develop -c bash -c 'cargo nextest run -p sl-core && cargo check --no-default-features -p sl-core'`; expected: PASS.
 
+> **Amended 2026-12-23 (#165).** The interface is as above. Where the code or text of the steps fell short of spec 4.1 and 4.2, it differs:
+>
+> 1. *What is owed is kept in the summary's metadata.* A dropped block's sequence numbers are skipped and its gap is owed. The gap is stored as `Summary.owed` first, only then are the numbers used up, and nothing is appended before both writes are durable. Otherwise a power cut left numbers that no record holds and no gap names, or handed out again numbers already declared lost. The live recorder declares even when the skip could not be written; the ported test of that expects the declaration at the next try.
+> 2. *A used-up reserve recovers.* A declaration that is written, but whose eviction then fails or is cut short, used to be written again at each try until the reserve was gone. The recorder now evicts what held declarations already name, and says nothing again that a readable record says.
+> 3. *A declaration that frees nothing stops short of the reserve's last `DECLARATION_MAX` bytes.* Past that it goes out with an eviction, of the classes it names and those below. An outage is of every class.
+> 4. *Rot at the end of a class is evicted too*, declared up to the class's next number, when evicting all its readable records does not free enough. A store full of such rot could otherwise never record again. The recorder declares from `front_seq`, as `evict_through` leaves rot at the very front out of what it returns.
+> 5. *`Summary::carried_in` takes a sequence range*, as it also serves evicted records, not only a `LostRange`. `Carried` gains `since_seq`, the first carrier when two entries became one. The recorder trims the summary up to the front of P0 too: what lies below was declared again when it was evicted.
+> 6. *`Changes::sealed` and `dropped` take the signals of the block.* More than one block can be waiting, so "every entry without a sequence" is too many. A lost define forgets the signal's value as well.
+> 7. *The estimates are higher.* A block's fixed fields take 48 bytes, a signal's first sample in a block 36 more, an entry 26 and not 20, a define 48 plus its strings.
+> 8. *A blob over the format's 16 KiB* is the one block `encode` can refuse. It goes in a block of its own, so that nothing else is lost with it, and is dropped and declared. The `debug_assert!` lets only that pass.
+> 9. *A define's value type and scale follow the value*, since a block whose column and define disagree is refused whole.
+> 10. *A loss that names no record is not declared.* It would read as an outage.
+> 11. *The store must hold at least twice the declaration reserve.* In a smaller one, evicting everything may not make room for a declaration.
+> 12. *Tests.* `rot_in_one_declaration_restates_only_what_it_carried` slices from `before`: the rotted record can no longer be read, so `before - 1` took in an older declaration. The helpers are in `tests/common/rig.rs`. Three v1 tests on compression and on v1's estimate of a gap have nothing to test here and are not ported. New: `v2_summary.rs`, and `v2_accounts.rs`, which runs random sampling, uploads, full stores, failed writes, power cuts and rot, and holds what the server got against everything that was numbered.
+
 - [ ] **Step 7: Commit**
 
 ```bash
