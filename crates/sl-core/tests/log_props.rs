@@ -207,7 +207,7 @@ proptest! {
                     for h in &headers[..sent] {
                         at_server.push(h.first_seq);
                         mark = h.end_seq();
-                        log.mark_sent(Class::P1, mark);
+                        log.mark_sent(Class::P1, mark).unwrap();
                     }
                 }
                 Life::Ack => log.ack(Class::P1, mark, mark).unwrap(),

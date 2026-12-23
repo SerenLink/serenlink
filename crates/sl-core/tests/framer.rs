@@ -314,7 +314,7 @@ fn asking_for_a_frame_does_not_move_the_cursor() {
     let first = next_as(&mut log, Class::P0, &limits, Compression::None).unwrap();
     let again = next_as(&mut log, Class::P0, &limits, Compression::None);
     assert_eq!(again.as_ref(), Some(&first));
-    log.mark_sent(Class::P0, first.end_seq);
+    log.mark_sent(Class::P0, first.end_seq).unwrap();
     assert_eq!(
         next_as(&mut log, Class::P0, &limits, Compression::None),
         None
@@ -456,7 +456,7 @@ proptest! {
                 prop_assert_eq!(h.chain_after, of(frame.blocks.last().unwrap().first_seq).header.chain_after());
                 prop_assert!(h.first_seq >= cursor);
                 cursor = built.end_seq;
-                log.mark_sent(class, built.end_seq);
+                log.mark_sent(class, built.end_seq).unwrap();
                 sent.extend(frame.blocks);
             }
             let intact: Vec<SealedBlock> = written
