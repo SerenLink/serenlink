@@ -101,7 +101,7 @@ fn power_cut_at_every_offset_of_the_metadata_write_after_many_trims() {
         ];
         let mut ops = vec![Connect { dev: 0 }];
         for _ in 0..n {
-            ops.extend(round.clone());
+            ops.extend(round);
             ops.extend([Backup, Pump { dev: 0 }]);
         }
         ops.extend(round);
