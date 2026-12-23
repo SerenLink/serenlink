@@ -2454,6 +2454,18 @@ git commit -m "sl-core: the format 2 log, recorder and framer replace the v1 one
 git commit -m "protocol: signed frames replace batches, in the device and both servers"
 ```
 
+> **Amended 2026-12-23 (#168).** The switch is as above. What was added, moved or could not stand as written:
+> 1. **A minimum charge per frame (added, owner's decision).** A frame costs its class's credit the larger of its signed length and 4,096 bytes: each frame has a fixed cost to handle, so credit counts it (spec 4.4, 5.1, 5.3). The device and the core use `wire::frame_charge`; the reference server has its own constant and line. So `cost` in Step 1 is the charge, and `poll` in Step 3 spends it. Why 4,096: a live minute of one class is some hundreds of bytes to 2 KB, so it is at the minimum and costs one round trip a minute; the reference grant of 64 KiB a class still lets 16 small frames go before the first Ack, and a full frame, up to 264 KiB, is charged its length as before.
+> 2. **`scripts/ci-checks.sh` (Step 7) is not touched here.** Task 11 removes the note and the `12..300` range. Both `everything` and `storage` were run over `0..2000` by hand, and no seed fails.
+> 3. **Known: missing sequences at the very end of the log.** `Plan.full` comes from headers only, so a hole behind the last record does not count as cutting the frame short. The frame waits for the next record or its 60 s. It is late, not stuck.
+> 4. **`Device::open`** returns `(Device, Recovery, Vec<Sealed>)` and takes `restart` in its config. It refuses a log of another version and a `boot_id` not above the newest in the log (P1), each with its own error. `Device::anchor` keeps only GNSS anchors marked valid, as Task 8's amendment asks.
+> 5. **`send_now`** holds until the next Welcome. What is sealed by then goes anyway, since the class is catching up.
+> 6. **A block is its first sequence and its hash.** Two declarations of the same losses can be the same bytes. `stored()` and the hunt's oracle told blocks apart by hash alone, and took the second one for a duplicate or out of order.
+> 7. **The hunt's oracle counts what quarantine holds as delivered (Task 11, Step 2, taken early).** `byzantine` seed 169 replays a whole frame of an earlier epoch. The server quarantines it as `WrongEpoch`, as the spec says, the mark moves, and the device trims what the server's quarantine now holds. Only blocks that a kept frame really opens to count, and only in the check after the heal. No such replay can happen inside one TLS connection.
+> 8. **Other changes to the hunt.** A clone's image starts with its power on: one taken from a storage that a cut had killed panicked. The credit profile's grant is 6 KiB, one and a half times the minimum. `SlowRead` has the device seal and send a block per class in its first rounds: with one frame a minute there was never enough in flight for a fault in the accounting to show. Capacities are 2,048 larger, as Step 6 says.
+> 9. **Findings whose scenario depended on v1's sizes** (Task 11, Step 3, in part): they are set up again for the format 2 layout, over every length or offset where one number stood for many. `stor_007` still happens, in a store under twice the reserve. Residual 1's scenarios stay with Task 11.
+> 10. **Names.** `batch_no` is `frame_no`, `core_batches.rs` is `core_frames.rs`, and `wire_v2.rs` is merged into `wire.rs`. What `accept.rs` and `refserver.rs` share is in `crates/sl-sim/tests/common/mod.rs`.
+
 ---
 
 ### Task 10: The switch, 3 of 3: opening a session, and `Hold`
