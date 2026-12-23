@@ -116,6 +116,11 @@ fn check_call(target: Target) -> &'static str {
     }
 }
 
+// The hunt reports a panic as the seed's failure and goes on. Built to abort, it would stop at the
+// first one and, with the hook in `main`, not say which seed or why.
+#[cfg(panic = "abort")]
+compile_error!("sl-hunt needs panic = \"unwind\": build it in a profile that does not abort");
+
 fn main() -> ExitCode {
     // Panics are caught and reported as failures; the default hook would print each one.
     std::panic::set_hook(Box::new(|_| {}));
