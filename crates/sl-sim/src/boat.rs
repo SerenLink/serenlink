@@ -6,7 +6,7 @@ use sl_core::log::DurableLog;
 use sl_core::mem_sink::MemSink;
 use sl_core::mem_storage::MemStorage;
 use sl_core::recorder::{RecorderConfig, Restart, Sealed};
-use sl_core::session::{Phase, SessionError};
+use sl_core::session::SessionError;
 use sl_core::trust::{OfferError, OpenError};
 use sl_proto::artifact::{ArtifactKind, Outcome, Reason};
 use sl_proto::compress::Compression;
@@ -368,10 +368,10 @@ impl Boat {
         self.dev_mut().disconnect();
     }
 
-    /// The shell's routing, which the device does: an Offer or a Chunk in an active session goes
+    /// The shell's routing, which the device does: an Offer or a Chunk in an open session goes
     /// to the control lane, everything else to the session. A storage death reboots.
     pub fn receive(&mut self, msg: Envelope) -> Vec<Envelope> {
-        let chunk = matches!(msg.body, Some(Body::Chunk(_))) && self.dev().phase() == Phase::Active;
+        let chunk = matches!(msg.body, Some(Body::Chunk(_))) && self.dev().phase().is_open();
         let now = self.mono_ms;
         let before = self.dev().server_anchors();
         let result = self.dev_mut().receive(msg, now);

@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 
 use sha2::{Digest, Sha256};
 
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct Envelope {
@@ -190,7 +190,8 @@ pub enum DeviceState {
     /// May connect; nothing it sends is stored.
     Unclaimed = 0,
     Active = 1,
-    /// Over quota: only P0 is accepted.
+    /// Every upload pauses, whatever its class: the device records on and keeps what it seals,
+    /// and only the control lane works (spec 5.4).
     Hold = 2,
     Revoked = 3,
     /// Keeps reporting to its owner; cannot be reclaimed.

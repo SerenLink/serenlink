@@ -20,7 +20,7 @@ use sl_proto::v2::identity::ServerIdentity;
 use sl_proto::value::Value;
 use sl_proto::wire::{
     Ack, Body, Challenge, Chunk, Credit, DeviceState, Envelope, Frame, MIN_FRAME_CHARGE, Mark,
-    Offer, Resync, Rewind, UpdateRequired, Welcome,
+    Offer, PROTOCOL_VERSION, Resync, Rewind, UpdateRequired, Welcome,
 };
 
 const DEVICE: [u8; 16] = [0xd1; 16];
@@ -133,7 +133,7 @@ fn welcome(
         .to_vec();
     Envelope::of(Body::Welcome(
         Welcome {
-            protocol_version: 1,
+            protocol_version: PROTOCOL_VERSION,
             state,
             server_time_ms: 0,
             epoch: epoch.to_vec(),
@@ -215,7 +215,16 @@ fn hello_describes_the_device_and_what_it_holds() {
     };
     assert_eq!(hello.device_id, DEVICE);
     assert!(hello.epoch.is_empty());
-    assert_eq!(hello.protocol_versions, [1]);
+    assert_eq!(hello.protocol_versions, [PROTOCOL_VERSION]);
+    assert_eq!(hello.hardware_id, keys::HARDWARE_ID);
+    let compressions: &[u32] = if cfg!(feature = "zstd") {
+        &[0, 1]
+    } else {
+        &[0]
+    };
+    let capabilities = hello.capabilities.unwrap();
+    assert_eq!(capabilities.compressions, compressions);
+    assert_eq!(capabilities.block_versions, [2]);
     assert_eq!((hello.firmware_version, hello.table_version), (1, 3));
     let p0 = &hello.cursors[0];
     assert_eq!((p0.class, p0.first_retained_seq, p0.next_seq), (0, 1, 3));
@@ -857,7 +866,7 @@ fn credit_decides_what_is_sent_and_the_reported_state_does_not() {
 }
 
 #[test]
-fn messages_this_build_does_not_know_are_ignored_once_active() {
+fn messages_this_build_does_not_know_are_skipped_once_active() {
     let mut s = session();
     let mut log = log_with(1, 0);
     fresh(&mut s, &mut log);
@@ -882,13 +891,15 @@ fn messages_this_build_does_not_know_are_ignored_once_active() {
         )),
         // What a message kind added later decodes to.
         Envelope::default(),
-        // One only a device sends, and one this session does not act on yet.
+        // One only a device sends, and one that comes instead of a Welcome.
         Envelope::of(Body::Frame(Frame::default())),
         Envelope::of(Body::UpdateRequired(UpdateRequired::default())),
     ];
+    let n = unknown_class.len() as u64;
     for msg in unknown_class {
         assert_eq!(s.on_message(msg, &mut log), Ok(Vec::new()));
     }
+    assert_eq!(s.skipped(), n);
     assert_eq!(s.phase(), Phase::Active);
     assert_eq!(log.read_all(Class::P0).unwrap().len(), 1);
 }
@@ -920,7 +931,7 @@ fn messages_out_of_place_are_errors() {
 
     let short_epoch = Envelope::of(Body::Welcome(
         Welcome {
-            protocol_version: 1,
+            protocol_version: PROTOCOL_VERSION,
             epoch: vec![1; 4],
             ..Welcome::default()
         }
@@ -932,7 +943,7 @@ fn messages_out_of_place_are_errors() {
     );
     let version_not_offered = Envelope::of(Body::Welcome(
         Welcome {
-            protocol_version: 2,
+            protocol_version: PROTOCOL_VERSION + 1,
             epoch: EPOCH.to_vec(),
             ..Welcome::default()
         }
@@ -958,7 +969,7 @@ fn welcome_with_chain(committed_next: u64, backed_up_next: u64, chain: &[u8]) ->
     };
     Envelope::of(Body::Welcome(
         Welcome {
-            protocol_version: 1,
+            protocol_version: PROTOCOL_VERSION,
             state: ACTIVE,
             server_time_ms: 0,
             epoch: EPOCH.to_vec(),
@@ -1393,7 +1404,7 @@ fn a_trust_store_set_later_is_the_one_checked() {
 fn welcome_at(server_time_ms: u64) -> Envelope {
     Envelope::of(Body::Welcome(
         Welcome {
-            protocol_version: 1,
+            protocol_version: PROTOCOL_VERSION,
             state: ACTIVE,
             server_time_ms,
             epoch: EPOCH.to_vec(),
@@ -1554,6 +1565,117 @@ fn the_session_lets_control_messages_pass() {
     fresh(&mut s, &mut log);
     assert_eq!(s.on_message(offer(), &mut log), Ok(vec![]));
     assert_eq!(s.on_message(chunk(), &mut log), Ok(vec![]));
+}
+
+/// A session whose server has proved who it is and has not answered the Auth yet.
+fn awaiting_welcome(log: &mut DurableLog<MemStorage>) -> Session<KeySigner> {
+    let mut s = session();
+    s.on_connected(log, [0xB1; 32], 0).unwrap();
+    s.on_message(challenge(), log).unwrap();
+    assert_eq!(s.phase(), Phase::AwaitWelcome);
+    s
+}
+
+fn update_required(protocol_versions: &[u32]) -> Envelope {
+    Envelope::of(Body::UpdateRequired(UpdateRequired {
+        protocol_versions: protocol_versions.to_vec(),
+    }))
+}
+
+#[test]
+fn a_state_from_a_later_server_is_treated_as_hold() {
+    let mut log = log_with(0, 0);
+    let mut s = awaiting_welcome(&mut log);
+    let later = welcome(&log, EPOCH, 9, [0; 3], [0; 3]);
+    s.on_message(later, &mut log).unwrap();
+    assert_eq!(s.state(), DeviceState::Hold);
+}
+
+#[test]
+fn an_update_only_session_uploads_nothing() {
+    let mut log = log_with(2, 1);
+    let mut s = awaiting_welcome(&mut log);
+    let out = s.on_message(update_required(&[7, 8]), &mut log);
+    assert_eq!(out, Ok(vec![]));
+    assert_eq!(s.phase(), Phase::UpdateOnly);
+    assert_eq!(s.server_versions(), [7, 8]);
+    assert_eq!(s.take_anchor(1), None);
+    // Not even with credit, which a server never gives here, nor when asked to.
+    s.on_message(credit(Class::P0, 1 << 20), &mut log).unwrap();
+    s.send_now();
+    assert_eq!(s.poll(&mut log, LATER), Ok(vec![]));
+    assert_eq!(log.epoch(), None);
+
+    // The next server may be able to: what was held goes to it.
+    s.on_disconnected();
+    assert!(s.server_versions().is_empty());
+    fresh(&mut s, &mut log);
+    s.on_message(credit(Class::P0, 1 << 20), &mut log).unwrap();
+    s.on_message(credit(Class::P1, 1 << 20), &mut log).unwrap();
+    assert_eq!(sent(&mut s, &mut log), [(0, 0), (0, 1), (1, 0)]);
+}
+
+#[test]
+fn what_does_not_belong_in_an_update_only_session_is_skipped() {
+    let mut log = log_with(2, 0);
+    let mut s = awaiting_welcome(&mut log);
+    s.on_message(update_required(&[7]), &mut log).unwrap();
+    let strange = [
+        Envelope::default(),
+        challenge(),
+        welcome(&log, EPOCH, ACTIVE, [0; 3], [0; 3]),
+        credit(Class::P0, 9),
+        // Neither bounded nor intact: not looked at.
+        ack(50, 60),
+        Envelope::of(Body::Rewind(Rewind::default())),
+        Envelope::of(Body::Frame(Frame::default())),
+        Envelope::of(Body::Resync(Resync {})),
+        update_required(&[9]),
+    ];
+    let n = strange.len() as u64;
+    for msg in strange {
+        assert_eq!(s.on_message(msg, &mut log), Ok(vec![]));
+        assert_eq!(s.phase(), Phase::UpdateOnly);
+    }
+    assert_eq!(s.skipped(), n);
+    assert_eq!(s.server_versions(), [7]);
+    assert_eq!(log.epoch(), None);
+    assert_eq!(log.read_all(Class::P0).unwrap().len(), 2);
+    // These two do belong, and are the control lane's.
+    s.on_message(Envelope::of(Body::Offer(Offer::default())), &mut log)
+        .unwrap();
+    s.on_message(Envelope::of(Body::Chunk(Chunk::default())), &mut log)
+        .unwrap();
+    assert_eq!(s.skipped(), n);
+}
+
+#[test]
+fn an_update_is_only_required_of_a_device_that_has_proved_itself() {
+    let mut log = log_with(1, 0);
+    let mut s = session();
+    let unexpected = Err(SessionError::Unexpected);
+    assert_eq!(s.on_message(update_required(&[7]), &mut log), unexpected);
+    s.on_connected(&log, [0xB1; 32], 0).unwrap();
+    assert_eq!(s.on_message(update_required(&[7]), &mut log), unexpected);
+    assert_eq!(s.phase(), Phase::AwaitChallenge);
+    assert!(s.server_versions().is_empty());
+    assert_eq!(s.on_message(Envelope::default(), &mut log), unexpected);
+    assert_eq!(s.skipped(), 0);
+}
+
+#[test]
+fn an_active_session_knows_what_its_server_speaks() {
+    let mut log = log_with(0, 0);
+    let mut s = awaiting_welcome(&mut log);
+    let welcome = Welcome {
+        protocol_version: PROTOCOL_VERSION,
+        epoch: EPOCH.to_vec(),
+        protocol_versions: vec![PROTOCOL_VERSION, 5],
+        ..Default::default()
+    };
+    s.on_message(Envelope::of(Body::Welcome(welcome.with_check())), &mut log)
+        .unwrap();
+    assert_eq!(s.server_versions(), [PROTOCOL_VERSION, 5]);
 }
 
 /// Storage in which one read fails: of those made while `armed`, the one `left` counts down to.

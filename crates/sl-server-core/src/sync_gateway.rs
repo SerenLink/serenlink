@@ -93,6 +93,11 @@ impl<S: Store> SyncGateway<S> {
         &self.alerts
     }
 
+    /// Messages and reports from a later protocol that were skipped.
+    pub fn skipped(&self) -> u64 {
+        self.core.skipped()
+    }
+
     /// Every frame committed past its class's mark, in commit order.
     pub fn arrivals(&self) -> &[(DeviceKey, Class)] {
         &self.arrivals

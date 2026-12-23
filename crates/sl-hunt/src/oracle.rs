@@ -83,6 +83,8 @@ pub enum Event {
     /// Something happened that may make this device id report a refusal or failure, which
     /// the server alerts.
     Expect { device_id: DevKey, why: Expected },
+    /// The registry revoked this device id: its next proof of itself is refused with an alert.
+    Revoked { device_id: DevKey },
 }
 
 /// What may explain an `Alert::Artifact` (control profile).
@@ -226,6 +228,8 @@ pub struct Oracle {
     pub artifact_alerts: bool,
     /// What may explain an artifact alert, per device id.
     expected: BTreeSet<(DevKey, Expected)>,
+    /// The device ids the scenario revoked, each of which may be refused with an alert.
+    revoked: BTreeSet<DevKey>,
     /// Per device, how many of its applies have been checked, and the trust store it held at
     /// the last snapshot.
     control: Vec<(usize, Option<TrustStore>)>,
@@ -293,6 +297,9 @@ impl Oracle {
                     if let Some(store) = store {
                         self.trust_stores.insert(store.clone());
                     }
+                }
+                Event::Revoked { device_id } => {
+                    self.revoked.insert(*device_id);
                 }
                 Event::Expect { device_id, why } => {
                     self.expected.insert((*device_id, *why));
@@ -607,6 +614,21 @@ impl Oracle {
             }
         }
         let mut alerts = snap.alerts;
+        for alert in &snap.alert_log {
+            let Alert::RevokedDevice(device) = alert else {
+                continue;
+            };
+            alerts -= 1;
+            if !self.revoked.contains(device) {
+                return Err(heal(
+                    Invariant::UnexpectedAlert,
+                    format!(
+                        "device {:02x?} was refused as revoked, and no op revoked it",
+                        &device[..4]
+                    ),
+                ));
+            }
+        }
         if self.artifact_alerts {
             for alert in &snap.alert_log {
                 let Alert::Artifact {

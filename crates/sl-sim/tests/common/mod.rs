@@ -5,9 +5,11 @@ use sl_proto::ids::Class;
 use sl_proto::v2::block::Block;
 use sl_proto::v2::frame::ChainHash;
 use sl_proto::value::Value;
-use sl_proto::wire::{Auth, Body, Cursor, DeviceState, Envelope, Frame, Hello, Welcome};
+use sl_proto::wire::{
+    Auth, Body, Cursor, DeviceState, Envelope, Frame, Hello, PROTOCOL_VERSION, Welcome,
+};
 use sl_server_core::entropy::{CounterEntropy, Entropy as _};
-use sl_server_core::test_identity::{SealAs, frame_of, registration};
+use sl_server_core::test_identity::{self, SealAs, frame_of, registration};
 use sl_sim::refserver::{Reply, SessionId};
 use sl_sim::server::{NewServer, ProtocolServer};
 
@@ -36,7 +38,8 @@ pub fn hello(epoch: &[u8], next_seq: [u64; 3]) -> Envelope {
         })
         .to_vec();
     Envelope::of(Body::Hello(Hello {
-        protocol_versions: vec![1],
+        protocol_versions: vec![PROTOCOL_VERSION],
+        hardware_id: test_identity::HARDWARE_ID.into(),
         device_id: DEVICE.to_vec(),
         epoch: epoch.to_vec(),
         cursors,

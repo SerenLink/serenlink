@@ -18,10 +18,19 @@ use crate::server::{Fault, NewServer, ProtocolServer};
 pub type SimGateway = SyncGateway<MemStore>;
 
 impl NewServer for SimGateway {
-    fn with_grant(hostname: &str, grant: [u64; 3]) -> Self {
+    fn with_versions(
+        hostname: &str,
+        grant: [u64; 3],
+        protocol_versions: Vec<u32>,
+        min_full_version: u32,
+    ) -> Self {
         SyncGateway::new(
             MemStore::new(),
-            Config::reference(hostname, grant),
+            Config {
+                protocol_versions,
+                min_full_version,
+                ..Config::reference(hostname, grant)
+            },
             Box::new(CounterEntropy::default()),
             Witness::Snapshot,
         )
@@ -91,6 +100,10 @@ impl<S: TestStore> ProtocolServer for SyncGateway<S> {
 
     fn alerts(&self) -> &[Alert] {
         SyncGateway::alerts(self)
+    }
+
+    fn skipped(&self) -> u64 {
+        SyncGateway::skipped(self)
     }
 
     fn arrivals(&self) -> &[(DeviceKey, Class)] {

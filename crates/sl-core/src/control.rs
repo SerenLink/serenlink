@@ -2,7 +2,7 @@
 //! them one chunk at a time, checking what arrived, and the reports the server is owed.
 //!
 //! `Control` sits beside `Session`, not inside it: the shell routes `Offer` and `Chunk` here
-//! while the session is `Active` and sends what `poll` returns after `Session::poll`, so data
+//! while the session is open (`Active` or `UpdateOnly`) and sends what `poll` returns after `Session::poll`, so data
 //! frames go first in each round and one `Fetch` in flight bounds what the lane costs them.
 //!
 //! Of the four kinds, only the trust store is applied here (through `TrustAnchor::offer`); the

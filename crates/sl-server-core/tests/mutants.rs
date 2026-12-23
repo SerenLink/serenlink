@@ -16,7 +16,7 @@ use sl_proto::v2::block::Block;
 use sl_proto::v2::frame::block_hash;
 use sl_proto::v2::identity::{Challenged, verify_identity};
 use sl_proto::value::Value;
-use sl_proto::wire::{Auth, Body, DeviceState, Envelope, Frame};
+use sl_proto::wire::{Auth, Body, DeviceState, Envelope, Frame, PROTOCOL_VERSION};
 use sl_server_core::check::{QuarantineReason, check_frame};
 use sl_server_core::contract::check_store;
 use sl_server_core::entropy::CounterEntropy;
@@ -672,7 +672,7 @@ fn hello_taken(msg: Envelope) -> bool {
 }
 
 #[test]
-fn a_hello_is_bounded_and_names_this_protocol() {
+fn a_hello_is_bounded_whatever_protocol_it_names() {
     assert!(hello_taken(hello_with(3, vec![1])));
     assert!(!hello_taken(hello_with(4, vec![1])), "four cursors");
     assert!(
@@ -683,7 +683,10 @@ fn a_hello_is_bounded_and_names_this_protocol() {
         !hello_taken(hello_with(3, (1..=9).collect())),
         "nine versions"
     );
-    assert!(!hello_taken(hello_with(3, vec![2])), "not this protocol");
+    assert!(
+        hello_taken(hello_with(3, vec![PROTOCOL_VERSION + 1])),
+        "another protocol: answered once the device has proved itself"
+    );
 }
 
 #[test]

@@ -250,9 +250,9 @@ fn damage_in_transit_closes_without_an_ack<S: NewServer>() {
 }
 
 fn a_frame_without_credit_closes<S: NewServer>() {
-    // A device on hold is granted nothing for P1.
+    // A device on hold is granted nothing.
     let mut r = Rig::<S>::in_state(DeviceState::Hold);
-    assert_eq!(r.credited_classes(), [Class::P0]);
+    assert_eq!(r.credited_classes(), []);
     let reply = r.send(r.frame(0, 1));
     assert!(reply.close && reply.out.is_empty());
     assert_eq!((r.committed(), r.frames().len()), (0, 0));

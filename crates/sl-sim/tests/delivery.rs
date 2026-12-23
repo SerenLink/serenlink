@@ -134,16 +134,20 @@ fn a_server_restore_loses_nothing<S: NewServer>() {
     assert_server_matches_boats(&w);
 }
 
-fn on_hold_only_the_first_class_is_accepted_and_the_rest_waits_on_the_boat<S: NewServer>() {
+fn on_hold_everything_waits_on_the_boat<S: NewServer>() {
     let mut w = World::<S>::new(1, ROOMY);
     let id = w.boats[0].device_id;
     w.server.set_state(&id, DeviceState::Hold);
     w.boats[0].run(90);
     w.settle();
 
-    assert_eq!(w.server.stored_hashes(&id, Class::P0), w.boats[0].truth[0]);
-    assert!(w.server.stored_hashes(&id, Class::P1).is_empty());
-    assert!(w.boats[0].log().read_all(Class::P1).unwrap().len() > 10);
+    for class in Class::ALL {
+        assert!(w.server.stored_hashes(&id, class).is_empty());
+        // It goes on recording, and drops none of it.
+        let held = w.boats[0].log().read_all(class).unwrap().len();
+        assert_eq!(held, w.boats[0].truth[class.index()].len());
+    }
+    assert!(w.boats[0].truth[1].len() > 10);
 
     w.server.set_state(&id, DeviceState::Active);
     w.settle();
@@ -476,7 +480,7 @@ sl_sim::every_server! {
     power_cuts_lose_only_what_was_not_yet_sealed,
     a_device_keeps_data_until_it_is_backed_up,
     a_server_restore_loses_nothing,
-    on_hold_only_the_first_class_is_accepted_and_the_rest_waits_on_the_boat,
+    on_hold_everything_waits_on_the_boat,
     a_frame_the_server_cannot_open_does_not_wedge_the_cursor,
     a_frame_damaged_on_its_way_is_not_acknowledged_and_comes_again,
     a_cloned_device_raises_an_alert_and_neither_copy_loses_data,
