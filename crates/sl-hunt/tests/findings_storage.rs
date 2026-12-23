@@ -1,8 +1,10 @@
 //! Findings of the storage hunter. STOR-001 to STOR-004 are fixed by declare-before-destroy
 //! (`findings/README.md` says what that is, and what the residuals are), STOR-005 by holding the
 //! backup mark at the first undeclared loss, residual 2 by keeping the declared gaps in metadata,
-//! and HARNESS-001 in the harness. Their tests guard against them coming back. The `#[ignore]`d
-//! tests are the two findings accepted as they are; see `findings/STOR-*.md`.
+//! residual 1 by the record's trailer, which says what a rotted header no longer can, and
+//! HARNESS-001 in the harness. Their tests guard against them coming back. STOR-006 and STOR-007
+//! are accepted, and their tests say what that comes to. STOR-008 is open, and its test ignored.
+//! See `findings/STOR-*.md`.
 use sl_core::storage::Storage;
 use sl_hunt::op::{Op, Profile, Scenario};
 
@@ -196,14 +198,14 @@ fn stor_005_power_cut() {
 
 /// The header of the record that ends at the server's P0 mark rots. At the next Welcome,
 /// `lineage` steps over it, takes the hole for a different history, and the device sends a
-/// `Resync`: the server raises `Diverged` and starts a new epoch. The oracle allows alerts
-/// with `Corrupt`, so this test drives the scenario itself and asks for no `Diverged`.
+/// `Resync`: the server raises `Diverged` and starts a new epoch. That is accepted: one alert, and
+/// everything the device holds uploaded once more. What must hold is that nothing is lost by it,
+/// and that it does not happen again at every session.
 #[test]
-#[ignore = "STOR-006"]
-fn stor_006_no_divergence() {
+fn stor_006_rot_at_the_mark_costs_one_alert_and_no_data() {
     use sl_hunt::op::Op::*;
-    use sl_sim::refserver::Alert;
-    let ops = [
+    use sl_server_core::types::Alert;
+    let ops = vec![
         Record {
             dev: 0,
             seconds: 29,
@@ -219,22 +221,16 @@ fn stor_006_no_divergence() {
         },
         Connect { dev: 0 },
         Pump { dev: 0 },
+        Connect { dev: 0 },
+        Pump { dev: 0 },
     ];
     let mut d = sl_hunt::driver::Driver::new(1, 65536, false);
     for op in &ops {
         d.apply(op);
     }
-    let diverged = d
-        .server
-        .alerts
-        .iter()
-        .filter(|a| matches!(a, Alert::Diverged(_)))
-        .count();
-    assert_eq!(
-        diverged, 0,
-        "rot at the mark was taken for divergence: {:?}",
-        d.server.alerts
-    );
+    let alerts = &d.server.alerts;
+    assert!(matches!(alerts[..], [Alert::Diverged(_)]), "{alerts:?}");
+    sl_hunt::check(&one_device(65536, false, ops));
 }
 
 /// Flash does not heal: a bit that rots stays rotted. `MemStorage::corrupt` toggles, so two
@@ -288,30 +284,96 @@ fn harness_001_rot_survives_reboot_and_clone() {
     );
 }
 
-/// A store that holds the reserve and one P0 record, well under the twice the reserve a store
-/// must have, ends up with only a declaration carrying the losses of this boot. Its magic byte
-/// rots. Eviction cannot see the rotted bytes, and could not free a declaration's worth anyway,
-/// so every later declaration is owed in RAM for good.
+/// A store well under twice the reserve could end up with only a declaration carrying the losses
+/// of this boot. When that rotted, eviction could not free a declaration's worth, so every later
+/// one was owed in RAM for good. Accepted: a store must hold twice the reserve
+/// (`Recorder::new`), and in the smallest that does, whichever record rots, the losses are told.
 #[test]
-#[ignore = "STOR-007"]
-fn stor_007_silentloss() {
+fn stor_007_the_smallest_store_declares_what_rots() {
     use sl_hunt::op::Op::*;
-    let s = one_device(
-        1800,
-        false,
-        vec![
-            Record {
-                dev: 0,
-                seconds: 20,
-            },
-            Corrupt {
+    const SMALLEST: u64 = 2 * sl_core::log::DECLARATION_RESERVE;
+    let class = sl_proto::ids::Class::P0;
+    for seconds in (1..60).step_by(3) {
+        let record = Record { dev: 0, seconds };
+        let mut d = sl_hunt::driver::Driver::new(1, SMALLEST, false);
+        d.apply(&record);
+        let log = d.devices[0].log();
+        let start = log.storage().start(class);
+        for held in log.read_all(class).unwrap() {
+            let rot = Corrupt {
                 dev: 0,
                 class: 0,
-                at: 0,
-            },
-        ],
-    );
-    sl_hunt::check(&s);
+                at: held.offset - start,
+            };
+            let more = Record {
+                dev: 0,
+                seconds: 20,
+            };
+            sl_hunt::check(&one_device(SMALLEST, false, vec![record, rot]));
+            sl_hunt::check(&one_device(SMALLEST, false, vec![record, rot, more]));
+        }
+    }
+}
+
+/// Residual 1 of declare-before-destroy: more than one bit rots in the header of the newest
+/// record, and nothing said which sequences it held, so it was cut off as a torn write and never
+/// declared. The four scenarios are `storage` seeds 872, 917 and 1139 and `everything` seed 11,
+/// shrunk on the last code that failed them. The record's trailer now names its range.
+#[test]
+fn residual_1_a_rotted_newest_header_is_declared() {
+    use sl_hunt::op::Op::*;
+    let record = |seconds| Record { dev: 0, seconds };
+    let cut = PowerCut {
+        dev: 0,
+        after_bytes: 0,
+    };
+    let connect = Connect { dev: 0 };
+    let pump = Pump { dev: 0 };
+    let flush = Flush { dev: 0 };
+    let shapes = [
+        ("storage 872", 64 << 20, true, vec![record(19)], 2, vec![]),
+        ("storage 917", 65536, true, vec![record(6)], 1, vec![]),
+        (
+            "storage 1139",
+            64 << 20,
+            true,
+            // One second, for the device no longer seals a block when it connects.
+            vec![connect, pump, record(1), flush],
+            0,
+            vec![cut, record(3)],
+        ),
+        (
+            "everything 11",
+            64 << 20,
+            false,
+            vec![record(7), record(19)],
+            2,
+            vec![],
+        ),
+    ];
+    for (name, capacity, zstd, before, class, after) in shapes {
+        let mut d = sl_hunt::driver::Driver::new(1, capacity, zstd);
+        for op in &before {
+            d.apply(op);
+        }
+        let log = d.devices[0].log();
+        let held = sl_proto::ids::Class::ALL[usize::from(class)];
+        let records = log.read_all(held).unwrap();
+        let newest = records
+            .last()
+            .unwrap_or_else(|| panic!("{name}: no record"));
+        let header = newest.offset - log.storage().start(held);
+        // The magic, and a second bit in each of the other bytes in turn.
+        for second in 1..sl_core::record::HEADER_LEN as u64 {
+            let rot = |at| Corrupt { dev: 0, class, at };
+            let mut ops = before.clone();
+            ops.extend([rot(header), rot(header + second)]);
+            ops.extend(after.iter().cloned());
+            if let Err(f) = sl_hunt::driver::run(&one_device(capacity, zstd, ops)) {
+                panic!("{name}, bytes 0 and {second}: {f}");
+            }
+        }
+    }
 }
 
 /// Residual 2 of declare-before-destroy, `everything` seed 203: a block is evicted and declared
@@ -352,4 +414,31 @@ fn residual_2_declaration_rots_after_a_restart() {
         ]);
         sl_hunt::check(&one_device(6144, true, ops));
     }
+}
+
+/// The only record a log ever held rots in two bits of its header, before its metadata has named
+/// a newest record. The trailer still tells which sequences are lost, but nothing tells the boot
+/// and the time, so `last_boot` is `None`, the recorder takes the log for a new one, and the
+/// outage is never declared. The lost record is.
+#[test]
+#[ignore = "STOR-008"]
+fn stor_008_hiddenoutage() {
+    use sl_hunt::op::{Edge::*, Op::*};
+    let s = one_device(
+        65536,
+        false,
+        vec![
+            Connect { dev: 0 },
+            Pump { dev: 0 },
+            Flush { dev: 0 },
+            RotEdge {
+                device: 0,
+                class: 0,
+                part: Header,
+                bits: 2,
+            },
+            Reboot { dev: 0 },
+        ],
+    );
+    sl_hunt::check(&s);
 }
