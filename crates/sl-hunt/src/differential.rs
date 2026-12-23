@@ -7,10 +7,9 @@ use std::fmt;
 
 use sl_sim::gateway::SimGateway;
 use sl_sim::refserver::{Alert, RefServer};
-use sl_sim::server::{NewServer, ProtocolServer};
+use sl_sim::server::ProtocolServer;
 
-use crate::device::HOSTNAME;
-use crate::driver::{Driver, Sent, quiet};
+use crate::driver::{Driver, Sent, quiet, server_for};
 use crate::op::{Op, Scenario};
 use crate::oracle::{Failure, Snapshot};
 
@@ -47,7 +46,7 @@ pub enum Comparison {
 }
 
 pub fn differential(s: &Scenario) -> Comparison {
-    let gateway = SimGateway::with_grant(HOSTNAME, s.profile.grant());
+    let gateway: SimGateway = server_for(s.profile);
     differential_against(
         s,
         Driver::with_server(gateway, s.devices, s.capacity, s.zstd),
@@ -61,7 +60,7 @@ pub fn differential_against<S: ProtocolServer>(s: &Scenario, mut gateway: Driver
         return Comparison::Skipped;
     }
     let mut reference = Driver::with_server(
-        RefServer::new(HOSTNAME, s.profile.grant()),
+        server_for::<RefServer>(s.profile),
         s.devices,
         s.capacity,
         s.zstd,
