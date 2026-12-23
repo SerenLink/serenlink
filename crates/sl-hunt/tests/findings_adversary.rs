@@ -233,8 +233,8 @@ fn adv_001_rewind_forward_then_ack_trims_frames_never_sent() {
     let lost: Vec<_> = all
         .iter()
         .filter(|r| {
-            let within = |s: &&(u64, u64)| s.0 <= r.0 && r.1 <= s.1;
-            !still_held.contains(r) && was_sent.iter().find(within).is_none()
+            let within = |s: &(u64, u64)| s.0 <= r.0 && r.1 <= s.1;
+            !still_held.contains(r) && !was_sent.iter().any(within)
         })
         .collect();
     assert!(
