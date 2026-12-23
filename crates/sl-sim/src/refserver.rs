@@ -650,7 +650,8 @@ impl RefServer {
         if bytes == 0 {
             return Vec::new();
         }
-        active.credit[class.index()] += bytes as i64;
+        let balance = &mut active.credit[class.index()];
+        *balance = balance.saturating_add_unsigned(bytes);
         let mut out = self.take_deferred_for(sid);
         out.push(credit(class, bytes));
         out.into_iter().map(|msg| (sid, msg)).collect()
@@ -731,7 +732,7 @@ impl RefServer {
                 continue;
             }
             if dev.classes[class.index()].has_room() {
-                allowed[class.index()] = grant as i64;
+                allowed[class.index()] = 0i64.saturating_add_unsigned(grant);
                 out.push(credit(class, grant));
             } else {
                 withheld[class.index()] = grant;
@@ -943,7 +944,7 @@ impl RefServer {
         if state.has_room() {
             out.push(credit(class, cost));
         } else {
-            active.credit[i] -= cost as i64;
+            active.credit[i] = active.credit[i].saturating_sub_unsigned(cost);
             active.withheld[i] += cost;
         }
         Reply::send(out)
