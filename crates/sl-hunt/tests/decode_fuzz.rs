@@ -1,33 +1,62 @@
 //! Decoders and message handlers fed hostile bytes: nothing may panic, a decode that
-//! succeeds must re-encode consistently, and corruption must never invent a frame.
+//! succeeds must re-encode consistently, and corruption must never invent a record.
 use proptest::prelude::*;
-use sl_core::frame::{FrameHeader, HEADER_LEN};
+use sl_core::framer::Limits;
 use sl_core::log::DurableLog;
 use sl_core::mem_storage::MemStorage;
 use sl_core::meta::Meta;
+use sl_core::record::{HEADER_LEN, Header, TRAILER_LEN, Trailer};
 use sl_core::session::{Session, SessionConfig};
 use sl_core::storage::Storage;
 use sl_proto::auth::{KeySigner, Signer, auth_message};
-use sl_proto::block::{Block, block_hash};
 use sl_proto::compress::{Compression, compress, decompress};
 use sl_proto::ids::Class;
+use sl_proto::v2::block::Block;
+use sl_proto::v2::frame::{ChainHash, MAX_FRAME_RECORDS, open};
 use sl_proto::value::Value;
 use sl_proto::wire::{
-    Ack, Auth, Batch, Body, Challenge, Credit, DeviceState, Envelope, Hello, Mark, Resync, Rewind,
+    Ack, Auth, Body, Challenge, Credit, DeviceState, Envelope, Frame, Hello, Mark, Resync, Rewind,
     Welcome,
 };
-use sl_server_core::test_identity;
+use sl_server_core::test_identity::{self, SealAs, frame_of};
 use sl_sim::refserver::{RefServer, SessionId};
 
-fn sample_block(n: u64) -> Vec<u8> {
-    let mut b = Block::new(3, 1);
+fn built(n: u64) -> Block {
+    let mut b = Block::new(3, 1, 0);
     for i in 0..n {
-        b.push_sample(1, i * 1000, Value::F64(i as f64 * 0.5));
-        b.push_sample(2, i * 1000, Value::Blob(vec![i as u8; (i % 5) as usize]));
+        b.push_sample(1, None, i * 1000, Value::F64(i as f64 * 0.5));
+        b.push_sample(
+            2,
+            None,
+            i * 1000,
+            Value::Blob(vec![i as u8; (i % 5) as usize]),
+        );
     }
+    b
+}
+
+fn encoded(b: &Block) -> Vec<u8> {
     let mut out = Vec::new();
-    b.encode(&mut out);
+    b.encode(&mut out).unwrap();
     out
+}
+
+fn sample_block(n: u64) -> Vec<u8> {
+    encoded(&built(n))
+}
+
+/// A sound frame of the test device: `blocks` blocks from `first_seq` on, in the epoch
+/// `active_server` gives it.
+fn sample_frame(class: Class, first_seq: u64, blocks: u64) -> Frame {
+    let seal_as = SealAs {
+        device: ID,
+        epoch: active_server().2,
+        class,
+        first_seq,
+        chain_before: [0; 32],
+    };
+    let blocks: Vec<Block> = (1..=blocks).map(built).collect();
+    frame_of(&KeySigner::from_seed(SEED), &seal_as, &blocks)
 }
 
 /// Bytes that are a valid encoding with damage: truncated, flipped or spliced.
@@ -139,50 +168,7 @@ fn body() -> impl Strategy<Value = Body> {
                     welcome
                 })
             }),
-        (
-            0u32..5,
-            small_or_extreme(),
-            prop_oneof![0u32..100, Just(u32::MAX)],
-            0u32..3,
-            0u32..4,
-            bytes(20),
-            prop_oneof![bytes(300), mutated(sample_block(20))],
-            bytes(20),
-            proptest::option::of(small_or_extreme()),
-            (bytes(10), any::<bool>())
-        )
-            .prop_map(
-                |(
-                    class,
-                    first_seq,
-                    count,
-                    format_version,
-                    compression,
-                    hash,
-                    block,
-                    chain,
-                    cursor_seq,
-                    check,
-                )| {
-                    let mut batch = Batch {
-                        class,
-                        first_seq,
-                        count,
-                        format_version,
-                        compression,
-                        hash,
-                        block,
-                        chain,
-                        cursor_seq,
-                        check: check.0,
-                    };
-                    // Half the time the check is the true one, so the rest is looked at.
-                    if check.1 {
-                        batch.check = batch.header_check().to_vec();
-                    }
-                    Body::Batch(batch)
-                }
-            ),
+        frame(),
         (bytes(20), bytes(20)).prop_map(|(device_id, epoch)| Body::Hello(Hello {
             protocol_versions: vec![1],
             device_id,
@@ -196,6 +182,48 @@ fn body() -> impl Strategy<Value = Body> {
         })),
         bytes(80).prop_map(|signature| Body::Auth(Auth { signature })),
     ]
+}
+
+/// Frames of every kind: outer fields at random, the signed bytes junk, or a sound frame's as
+/// they are or damaged. Half the time the check is the true one, so the rest is looked at.
+fn frame() -> impl Strategy<Value = Body> {
+    let sound = sample_frame(Class::P0, 0, 3);
+    let of_sound = {
+        let sound = sound.clone();
+        mutated(sound.frame.clone()).prop_map(move |frame| Frame {
+            frame,
+            ..sound.clone()
+        })
+    };
+    let at_random = (
+        0u32..5,
+        small_or_extreme(),
+        small_or_extreme(),
+        proptest::option::of(small_or_extreme()),
+        prop_oneof![bytes(40), any::<[u8; 32]>().prop_map(|c| c.to_vec())],
+        prop_oneof![bytes(300), mutated(sound.frame.clone())],
+    )
+        .prop_map(
+            |(class, first_seq, end_seq, cursor_seq, chain_after, frame)| Frame {
+                class,
+                first_seq,
+                end_seq,
+                cursor_seq,
+                chain_after,
+                frame,
+                check: Vec::new(),
+            },
+        );
+    (prop_oneof![Just(sound), of_sound, at_random], check()).prop_map(|(frame, (junk, honest))| {
+        Body::Frame(if honest {
+            frame.with_check()
+        } else {
+            Frame {
+                check: junk,
+                ..frame
+            }
+        })
+    })
 }
 
 fn message() -> impl Strategy<Value = Envelope> {
@@ -221,21 +249,23 @@ fn session() -> Session<KeySigner> {
             firmware_version: 1,
             config_version: 1,
             table_version: 1,
-            max_batches_per_poll: 8,
+            boot_id: 3,
+            limits: Limits::default(),
+            compression: Compression::None,
+            max_frames_per_poll: 8,
         },
         KeySigner::from_seed(SEED),
         test_identity::trust(),
     )
 }
 
-/// A log holding a few real frames in every class.
+/// A log holding a few real records in every class.
 fn filled_log() -> DurableLog<MemStorage> {
     let (mut log, _) = DurableLog::open(MemStorage::new(1 << 20)).unwrap();
     for class in Class::ALL {
         for n in 1..5 {
             let raw = sample_block(n);
-            log.append(class, 0, block_hash(&raw), (2 * n) as u32, &raw)
-                .unwrap();
+            log.append(class, 3, 0, (2 * n) as u32, &raw).unwrap();
         }
     }
     log
@@ -274,8 +304,8 @@ fn active_session(log: &mut DurableLog<MemStorage>) -> Session<KeySigner> {
     s
 }
 
-/// A server with one registered device whose session is Active.
-fn active_server() -> (RefServer, SessionId) {
+/// A server with one registered device whose session is Active, and the epoch it gave it.
+fn active_server() -> (RefServer, SessionId, [u8; 16]) {
     let mut server = RefServer::new("h", [64 << 10; 3]);
     server.register(
         ID,
@@ -306,7 +336,11 @@ fn active_server() -> (RefServer, SessionId) {
         .to_vec();
     let reply = server.on_message(sid, Envelope::of(Body::Auth(Auth { signature })));
     assert!(!reply.close, "handshake completes");
-    (server, sid)
+    let Some(Body::Welcome(w)) = &reply.out[0].body else {
+        panic!("no welcome")
+    };
+    let epoch = w.epoch.as_slice().try_into().unwrap();
+    (server, sid, epoch)
 }
 
 proptest! {
@@ -314,13 +348,9 @@ proptest! {
 
     #[test]
     fn block_decode_never_panics_and_round_trips(b in prop_oneof![bytes(400), mutated(sample_block(12))]) {
-        if let Ok(block) = Block::decode(&b) {
-            let mut once = Vec::new();
-            block.encode(&mut once);
-            let again = Block::decode(&once).expect("an encoded block decodes");
-            let mut twice = Vec::new();
-            again.encode(&mut twice);
-            prop_assert_eq!(once, twice);
+        // There is one encoding of a block, so what decodes is it.
+        if let Ok(block) = Block::decode_bounded(&b, MAX_FRAME_RECORDS) {
+            prop_assert_eq!(encoded(&block), b);
         }
     }
 
@@ -337,10 +367,24 @@ proptest! {
     }
 
     #[test]
-    fn frame_headers_and_metadata_parse_safely(raw in proptest::collection::vec(any::<u8>(), HEADER_LEN), meta in bytes(300)) {
+    fn a_damaged_frame_never_opens(damaged in mutated(sample_frame(Class::P0, 0, 3).frame)) {
+        let sound = sample_frame(Class::P0, 0, 3).frame;
+        let opened = open(&damaged, &KeySigner::from_seed(SEED).public_key());
+        prop_assert_eq!(opened.is_ok(), damaged == sound);
+    }
+
+    #[test]
+    fn record_headers_trailers_and_metadata_parse_safely(
+        raw in proptest::collection::vec(any::<u8>(), HEADER_LEN),
+        tail in proptest::collection::vec(any::<u8>(), TRAILER_LEN),
+        meta in bytes(300),
+    ) {
         let raw: [u8; HEADER_LEN] = raw.try_into().unwrap();
-        if let Some(h) = FrameHeader::parse(&raw) {
-            prop_assert_eq!(FrameHeader::parse(&h.encode()), Some(h));
+        if let Some(h) = Header::parse(&raw) {
+            prop_assert_eq!(Header::parse(&h.encode()), Some(h));
+        }
+        if let Some(t) = Trailer::parse(&tail) {
+            prop_assert_eq!(Trailer::parse(&t.encode()), Some(t));
         }
         if let Some(m) = Meta::decode(&meta) {
             prop_assert_eq!(Meta::decode(&m.encode()), Some(m));
@@ -363,16 +407,16 @@ proptest! {
         }
         if let Ok((log, _)) = DurableLog::open(storage) {
             for class in Class::ALL {
-                let frames = log.read_all(class).unwrap_or_default();
-                prop_assert!(frames.windows(2).all(|w| w[0].end_seq() <= w[1].header.first_seq));
+                let records = log.read_all(class).unwrap_or_default();
+                prop_assert!(records.windows(2).all(|w| w[0].end_seq() <= w[1].header.first_seq));
             }
         }
     }
 
     #[test]
-    fn corruption_never_invents_a_frame(hits in proptest::collection::vec((0usize..3, any::<u64>()), 1..6)) {
+    fn corruption_never_invents_a_record(hits in proptest::collection::vec((0usize..3, any::<u64>()), 1..6)) {
         let log = filled_log();
-        let before: Vec<Vec<[u8; 16]>> =
+        let before: Vec<Vec<ChainHash>> =
             Class::ALL.iter().map(|c| log.read_all(*c).unwrap().iter().map(|f| f.header.hash).collect()).collect();
         let mut storage = log.into_storage();
         for (class, at) in hits {
@@ -383,7 +427,7 @@ proptest! {
         let (log, _) = DurableLog::open(storage).expect("a corrupted log still opens");
         for class in Class::ALL {
             for f in log.read_all(class).unwrap() {
-                prop_assert!(before[class.index()].contains(&f.header.hash), "a frame appeared from nowhere");
+                prop_assert!(before[class.index()].contains(&f.header.hash), "a record appeared from nowhere");
             }
         }
     }
@@ -399,14 +443,16 @@ proptest! {
             if s.on_message(m, &mut log).is_err() {
                 break;
             }
-            let _ = s.poll(&mut log);
+            // Late enough that nothing waits for company.
+            let _ = s.poll(&mut log, 60_000);
         }
     }
 
     #[test]
     fn the_server_survives_any_message_in_any_phase(msgs in proptest::collection::vec(message(), 1..12), active in any::<bool>()) {
         let (mut server, sid) = if active {
-            active_server()
+            let (server, sid, _) = active_server();
+            (server, sid)
         } else {
             let mut server = RefServer::new("h", [64 << 10; 3]);
             server.register(ID, test_identity::registration(&ID, KeySigner::from_seed(SEED).public_key(), DeviceState::Active));
