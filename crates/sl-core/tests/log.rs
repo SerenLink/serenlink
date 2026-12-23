@@ -2,13 +2,13 @@
 //! The first part is ported from the v1 log's tests; what format 2 adds follows.
 use core::cell::Cell;
 
-use sl_core::mem_storage::MemStorage;
-use sl_core::storage::{Storage, StorageError};
 use sl_core::log::{DECLARATION_RESERVE, DurableLog, Lineage, LostRange, OpenError, Recovery};
+use sl_core::mem_storage::MemStorage;
 use sl_core::meta::Meta;
 use sl_core::record::{
     HEADER_LEN, MAX_RECORD_BLOCK, OVERHEAD, TRAILER_LEN, Trailer, VERSION, build,
 };
+use sl_core::storage::{Storage, StorageError};
 use sl_proto::ids::Class;
 use sl_proto::v2::frame::{ChainHash, MAX_FRAME_BLOCKS_BYTES, block_hash, chain_hash};
 
@@ -759,20 +759,28 @@ fn the_last_boot_is_known_from_records_and_from_metadata_when_none_are_left() {
     assert_eq!(log.last_boot(), Some((4, 10_000)));
 }
 
+/// A frame and a metadata copy as a device wrote them on format 1, which no code here can.
+const V1_FRAME: &str = "a5010100070000000807060504030201030000001111111111111111111111111111111122222222222222222222222222222222156a2c4283cc0d027061796c6f6164";
+const V1_META: &str = "534c4d31090000000000000001030303030303030303030303030303030a0000000000000014000000000000001e00000000000000090000000000000013000000000000001d00000000000000080000000000000012000000000000001c000000000000000404040404040404040404040404040405050505050505050505050505050505060606060606060606060606060606066d37ffae";
+
+fn unhex(hex: &str) -> Vec<u8> {
+    (0..hex.len())
+        .step_by(2)
+        .map(|at| u8::from_str_radix(&hex[at..at + 2], 16).unwrap())
+        .collect()
+}
+
 #[test]
 fn a_log_of_another_version_is_an_error_and_never_an_empty_log() {
     let mut storage = MemStorage::new(1 << 20);
-    let v1 = sl_core::frame::build_frame(1, 0, 0, 1, [1; 16], [2; 16], b"old");
-    storage.append(Class::P0, &v1).unwrap();
+    storage.append(Class::P0, &unhex(V1_FRAME)).unwrap();
     assert!(matches!(
         DurableLog::open(storage),
         Err(OpenError::Version(1))
     ));
 
     let mut storage = MemStorage::new(1 << 20);
-    storage
-        .write_meta(0, &sl_core::meta::Meta::default().encode())
-        .unwrap();
+    storage.write_meta(0, &unhex(V1_META)).unwrap();
     assert!(matches!(
         DurableLog::open(storage),
         Err(OpenError::Version(1))

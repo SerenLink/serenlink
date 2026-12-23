@@ -10,7 +10,7 @@ fuzz_target!(|data: &[u8]| {
             let _ = (f.is_intact(), sl_proto::v2::frame::open(&f.frame, &[1; 32]));
         }
         Some(Body::Welcome(w)) => {
-            let _ = w.check_v2();
+            let _ = w.fields_check();
         }
         _ => {}
     }

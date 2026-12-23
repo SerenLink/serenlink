@@ -1,22 +1,34 @@
 mod common;
 
 use common::keys;
+use sl_core::framer::Limits;
 use sl_core::log::DurableLog;
 use sl_core::mem_storage::MemStorage;
+use sl_core::record::HEADER_LEN;
 use sl_core::session::{Phase, Session, SessionConfig, SessionError};
 use sl_proto::artifact::ArtifactKind;
 use sl_proto::auth::{KeySigner, Signer, auth_message, verify};
+use sl_proto::compress::Compression;
 use sl_proto::ids::Class;
+use sl_proto::v2::block::{Block, Leap};
+use sl_proto::v2::frame::{self, SealedBlock};
 use sl_proto::v2::identity::ServerIdentity;
+use sl_proto::value::Value;
 use sl_proto::wire::{
-    Ack, Batch, Body, Challenge, Chunk, Credit, DeviceState, Envelope, Frame, Mark, Offer, Resync,
-    Rewind, UpdateRequired, Welcome,
+    Ack, Body, Challenge, Chunk, Credit, DeviceState, Envelope, Frame, MIN_FRAME_CHARGE, Mark,
+    Offer, Resync, Rewind, UpdateRequired, Welcome,
 };
 
 const DEVICE: [u8; 16] = [0xd1; 16];
 const HOST: &str = "ingest.example";
 const EPOCH: [u8; 16] = [0xe1; 16];
+const BOOT: u32 = 6;
+/// What each of the frames here costs, as they are all small.
+const CHARGE: u64 = MIN_FRAME_CHARGE;
+/// A time by which every record sealed at 0 has waited long enough.
+const LATER: u64 = 60_000;
 
+/// One record to a frame, unless a test says otherwise.
 fn cfg() -> SessionConfig {
     SessionConfig {
         device_id: DEVICE,
@@ -25,8 +37,23 @@ fn cfg() -> SessionConfig {
         firmware_version: 1,
         config_version: 2,
         table_version: 3,
-        max_batches_per_poll: 8,
+        boot_id: BOOT,
+        limits: Limits {
+            max_records: 1,
+            ..Limits::default()
+        },
+        compression: Compression::None,
+        max_frames_per_poll: 8,
     }
+}
+
+/// A session that puts as many records in a frame as fit.
+fn grouping() -> Session<KeySigner> {
+    let cfg = SessionConfig {
+        limits: Limits::default(),
+        ..cfg()
+    };
+    Session::new(cfg, KeySigner::from_seed([5; 32]), keys::store(1, &[]))
 }
 
 fn session() -> Session<KeySigner> {
@@ -48,19 +75,37 @@ fn challenge() -> Envelope {
     challenge_from(&keys::identity(1, HOST, &keys::RELEASE), [0xB1; 32], HOST)
 }
 
+fn block(k: u8) -> Vec<u8> {
+    block_of(BOOT, k)
+}
+
+fn block_of(boot: u32, k: u8) -> Vec<u8> {
+    let mut b = Block::new(boot, 0, 0);
+    b.push_sample(1, None, 0, Value::Blob(vec![k; 60]));
+    let mut encoded = Vec::new();
+    b.encode(&mut encoded).unwrap();
+    encoded
+}
+
+/// Append a record of one sample, sealed at `at` in `boot`.
+fn put(log: &mut DurableLog<MemStorage>, class: Class, boot: u32, at: u64) {
+    log.append(class, boot, at, 1, &block_of(boot, at as u8))
+        .unwrap();
+}
+
 fn log_with(p0: u8, p1: u8) -> DurableLog<MemStorage> {
     let (mut log, _) = DurableLog::open(MemStorage::new(1 << 20)).unwrap();
     for k in 0..p0 {
-        log.append(Class::P0, 0, [k; 16], 1, &[k; 100]).unwrap();
+        log.append(Class::P0, BOOT, 0, 1, &block(k)).unwrap();
     }
     for k in 0..p1 {
-        log.append(Class::P1, 0, [k; 16], 1, &[k; 100]).unwrap();
+        log.append(Class::P1, BOOT, 0, 1, &block(k)).unwrap();
     }
     log
 }
 
 /// A Welcome as an honest server sends it: each mark above zero carries the chain of the
-/// frame that ends there.
+/// record that ends there.
 fn welcome(
     log: &DurableLog<MemStorage>,
     epoch: [u8; 16],
@@ -77,8 +122,8 @@ fn welcome(
                 .read_all(c)
                 .unwrap()
                 .iter()
-                .find(|f| f.end_seq() == committed[c.index()])
-                .map(|f| f.header.chain.to_vec())
+                .find(|f| f.header.end_seq() == committed[c.index()])
+                .map(|f| f.header.chain_after().to_vec())
                 .unwrap_or_default(),
         })
         .to_vec();
@@ -130,17 +175,26 @@ fn ack(committed_next: u64, backed_up_next: u64) -> Envelope {
     ))
 }
 
-fn batches(out: Vec<Envelope>) -> Vec<Batch> {
+fn frames(out: Vec<Envelope>) -> Vec<Frame> {
     out.into_iter()
         .map(|e| match e.body {
-            Some(Body::Batch(b)) => b,
-            other => panic!("expected a batch, got {other:?}"),
+            Some(Body::Frame(f)) => f,
+            other => panic!("expected a frame, got {other:?}"),
         })
         .collect()
 }
 
 fn sent(s: &mut Session<KeySigner>, log: &mut DurableLog<MemStorage>) -> Vec<(u32, u64)> {
-    batches(s.poll(log).unwrap())
+    sent_by(s, log, LATER)
+}
+
+/// `(class, first_seq)` of each frame a poll at `now_ms` sends.
+fn sent_by(
+    s: &mut Session<KeySigner>,
+    log: &mut DurableLog<MemStorage>,
+    now_ms: u64,
+) -> Vec<(u32, u64)> {
+    frames(s.poll(log, now_ms).unwrap())
         .iter()
         .map(|b| (b.class, b.first_seq))
         .collect()
@@ -194,18 +248,19 @@ fn nothing_is_sent_without_credit() {
     let mut s = session();
     let mut log = log_with(2, 0);
     fresh(&mut s, &mut log);
-    assert!(s.poll(&mut log).unwrap().is_empty());
+    assert!(s.poll(&mut log, LATER).unwrap().is_empty());
 }
 
 #[test]
-fn credit_limits_the_bytes_sent() {
+fn credit_limits_what_is_sent() {
     let mut s = session();
     let mut log = log_with(5, 0);
     fresh(&mut s, &mut log);
-    s.on_message(credit(Class::P0, 200), &mut log).unwrap();
+    s.on_message(credit(Class::P0, 2 * CHARGE), &mut log)
+        .unwrap();
     assert_eq!(sent(&mut s, &mut log), [(0, 0), (0, 1)]);
-    assert!(s.poll(&mut log).unwrap().is_empty());
-    s.on_message(credit(Class::P0, 100), &mut log).unwrap();
+    assert!(s.poll(&mut log, LATER).unwrap().is_empty());
+    s.on_message(credit(Class::P0, CHARGE), &mut log).unwrap();
     assert_eq!(sent(&mut s, &mut log), [(0, 2)]);
 }
 
@@ -222,74 +277,269 @@ fn a_frame_larger_than_the_credit_still_goes() {
         [(0, 0)],
         "one frame, and the credit is used up"
     );
-    assert!(s.poll(&mut log).unwrap().is_empty());
+    assert!(s.poll(&mut log, LATER).unwrap().is_empty());
 
-    // The frame cost its whole length, 100: the balance is -70, and the server hands back
-    // the whole length when it commits.
-    s.on_message(credit(Class::P0, 100), &mut log).unwrap();
+    // The frame cost its whole charge, so the balance is below zero, and the server hands back
+    // the whole charge when it commits.
+    s.on_message(credit(Class::P0, CHARGE), &mut log).unwrap();
     assert_eq!(sent(&mut s, &mut log), [(0, 1), (1, 0)]);
 }
 
 #[test]
-fn the_balance_is_the_credit_received_less_the_bytes_sent_and_can_go_below_zero() {
+fn the_balance_is_the_credit_received_less_the_charges_and_can_go_below_zero() {
     // The server counts the same way, so a device that sends only on a positive balance is
     // never closed for want of credit, whatever is still on its way to it.
     let mut s = session();
     let mut log = log_with(3, 0);
     fresh(&mut s, &mut log);
-    s.on_message(credit(Class::P0, 150), &mut log).unwrap();
+    s.on_message(credit(Class::P0, CHARGE + CHARGE / 2), &mut log)
+        .unwrap();
     assert_eq!(
         sent(&mut s, &mut log),
         [(0, 0), (0, 1)],
-        "150, then 50, then -50"
+        "one and a half charges, then a half, then half a charge below zero"
     );
-    s.on_message(credit(Class::P0, 49), &mut log).unwrap();
-    assert!(s.poll(&mut log).unwrap().is_empty(), "-1");
+    s.on_message(credit(Class::P0, CHARGE / 2 - 1), &mut log)
+        .unwrap();
+    assert!(s.poll(&mut log, LATER).unwrap().is_empty(), "-1");
     s.on_message(credit(Class::P0, 1), &mut log).unwrap();
-    assert!(s.poll(&mut log).unwrap().is_empty(), "0 is no credit");
+    assert!(
+        s.poll(&mut log, LATER).unwrap().is_empty(),
+        "0 is no credit"
+    );
     s.on_message(credit(Class::P0, 1), &mut log).unwrap();
     assert_eq!(sent(&mut s, &mut log), [(0, 2)], "1 lets one frame go");
 }
 
 #[test]
-fn a_batch_carries_the_frame_as_stored() {
-    let mut s = session();
-    let mut log = log_with(1, 0);
+fn a_frame_carries_the_blocks_as_stored_and_opens_under_the_device_key() {
+    let mut s = grouping();
+    let mut log = log_with(2, 0);
     fresh(&mut s, &mut log);
-    s.on_message(credit(Class::P0, 1_000), &mut log).unwrap();
-    let batch = batches(s.poll(&mut log).unwrap()).remove(0);
-    assert_eq!(
-        (batch.count, batch.format_version, batch.compression),
-        (1, 1, 0)
-    );
-    assert_eq!(batch.hash, [0; 16]);
-    assert_eq!(batch.block, [0; 100]);
+    s.on_message(credit(Class::P0, 10 * CHARGE), &mut log)
+        .unwrap();
+    let sent = frames(s.poll(&mut log, LATER).unwrap()).remove(0);
+    let opened = frame::open(&sent.frame, &KeySigner::from_seed([5; 32]).public_key()).unwrap();
+    let stored: Vec<SealedBlock> = (0..2)
+        .map(|k| SealedBlock {
+            first_seq: k.into(),
+            count: 1,
+            encoded: block(k),
+        })
+        .collect();
+    assert_eq!(opened.blocks, stored);
+    let h = opened.header;
+    assert_eq!((h.device_id, h.epoch), (DEVICE, EPOCH));
+    assert_eq!((h.class as u32, h.first_seq, h.end_seq), (0, 0, 2));
+    assert_eq!(h.boot_ids, [BOOT]);
+    // What the message says of it.
+    assert_eq!((sent.class, sent.first_seq, sent.end_seq), (0, 0, 2));
+    assert_eq!(sent.chain_after, h.chain_after);
 }
 
 #[test]
-fn a_higher_class_goes_first_and_holds_back_the_lower_ones() {
+fn a_frame_costs_its_signed_length_and_no_less_than_the_minimum() {
+    let mut s = grouping();
+    let mut log = log_with(1, 0);
+    let mut big = Block::new(BOOT, 0, 0);
+    big.push_sample(1, None, 0, Value::Blob(vec![1; 9_000]));
+    let mut encoded = Vec::new();
+    big.encode(&mut encoded).unwrap();
+    log.append(Class::P1, BOOT, 0, 1, &encoded).unwrap();
+    fresh(&mut s, &mut log);
+    for class in [Class::P0, Class::P1] {
+        s.on_message(credit(class, 1), &mut log).unwrap();
+    }
+    let sent = frames(s.poll(&mut log, LATER).unwrap());
+    let cost = [CHARGE, sent[1].frame.len() as u64];
+    assert!((sent[0].frame.len() as u64) < CHARGE && cost[1] > 9_000);
+
+    for (class, cost) in [Class::P0, Class::P1].into_iter().zip(cost) {
+        put(&mut log, class, BOOT, 0);
+        // Each balance is 1 less the cost: this takes it to 0.
+        s.on_message(credit(class, cost - 1), &mut log).unwrap();
+        assert!(s.poll(&mut log, LATER).unwrap().is_empty());
+        s.on_message(credit(class, 1), &mut log).unwrap();
+        assert_eq!(sent_by(&mut s, &mut log, LATER), [(class as u32, 1)]);
+        let done = if class == Class::P0 { 2 } else { continue };
+        s.on_message(ack(done, 0), &mut log).unwrap();
+    }
+}
+
+#[test]
+fn a_lower_class_waits_for_the_acks_of_a_higher_one() {
     let mut s = session();
     let mut log = log_with(2, 2);
     fresh(&mut s, &mut log);
-    s.on_message(credit(Class::P1, 1_000), &mut log).unwrap();
+    s.on_message(credit(Class::P1, 10 * CHARGE), &mut log)
+        .unwrap();
+    s.on_message(credit(Class::P0, 1), &mut log).unwrap();
+    assert_eq!(sent(&mut s, &mut log), [(0, 0)]);
     assert!(
-        s.poll(&mut log).unwrap().is_empty(),
-        "P1 must wait while P0 has data"
+        s.poll(&mut log, LATER).unwrap().is_empty(),
+        "the Ack brings P0 more credit, so P1 waits"
     );
+    s.on_message(ack(1, 0), &mut log).unwrap();
+    s.on_message(credit(Class::P0, CHARGE), &mut log).unwrap();
+    assert_eq!(sent(&mut s, &mut log), [(0, 1), (1, 0), (1, 1)]);
+}
 
-    s.on_message(credit(Class::P0, 1_000), &mut log).unwrap();
+#[test]
+fn a_class_that_is_given_no_credit_does_not_hold_back_the_others() {
+    let mut s = session();
+    let mut log = log_with(2, 2);
+    fresh(&mut s, &mut log);
+    s.on_message(credit(Class::P1, 10 * CHARGE), &mut log)
+        .unwrap();
+    assert_eq!(sent(&mut s, &mut log), [(1, 0), (1, 1)]);
+
+    // The same once what it had sent is acknowledged and no more credit came.
+    let mut s = session();
+    let mut log = log_with(2, 2);
+    fresh(&mut s, &mut log);
+    s.on_message(credit(Class::P0, 1), &mut log).unwrap();
+    s.on_message(credit(Class::P1, 10 * CHARGE), &mut log)
+        .unwrap();
+    assert_eq!(sent(&mut s, &mut log), [(0, 0)]);
+    s.on_message(ack(1, 0), &mut log).unwrap();
+    assert_eq!(sent(&mut s, &mut log), [(1, 0), (1, 1)]);
+}
+
+#[test]
+fn both_classes_with_credit_go_highest_first() {
+    let mut s = session();
+    let mut log = log_with(2, 2);
+    fresh(&mut s, &mut log);
+    s.on_message(credit(Class::P1, 10 * CHARGE), &mut log)
+        .unwrap();
+    s.on_message(credit(Class::P0, 10 * CHARGE), &mut log)
+        .unwrap();
     assert_eq!(sent(&mut s, &mut log), [(0, 0), (0, 1), (1, 0), (1, 1)]);
 }
 
 #[test]
-fn a_poll_sends_a_bounded_number_of_batches() {
+fn a_live_class_sends_once_a_minute() {
+    let mut s = grouping();
+    let mut log = log_with(0, 0);
+    fresh(&mut s, &mut log);
+    s.on_message(credit(Class::P0, 1 << 30), &mut log).unwrap();
+    let mut went = Vec::new();
+    // A record every five seconds for ten minutes, polled every second.
+    for t in 1..=600u64 {
+        if t % 5 == 0 {
+            put(&mut log, Class::P0, BOOT, t * 1_000);
+        }
+        for f in frames(s.poll(&mut log, t * 1_000).unwrap()) {
+            went.push((t, f.end_seq - f.first_seq));
+        }
+    }
+    // The first at once, as nothing had gone yet. Then each when its oldest record is a minute
+    // old, with the twelve or thirteen sealed by then.
+    assert_eq!(went[0], (5, 1));
+    assert_eq!(went[1], (70, 13));
+    assert!(
+        went[1..].windows(2).all(|w| w[1].0 - w[0].0 == 65),
+        "{went:?}"
+    );
+    assert!(went[1..].iter().all(|(_, n)| *n == 13));
+}
+
+#[test]
+fn a_backlog_and_its_tail_go_in_the_first_polls() {
+    let three = SessionConfig {
+        limits: Limits {
+            max_records: 3,
+            ..Limits::default()
+        },
+        ..cfg()
+    };
+    let mut s = Session::new(three, KeySigner::from_seed([5; 32]), keys::store(1, &[]));
+    let mut log = log_with(10, 0);
+    fresh(&mut s, &mut log);
+    s.on_message(credit(Class::P0, 1 << 30), &mut log).unwrap();
+    assert_eq!(
+        sent_by(&mut s, &mut log, 0),
+        [(0, 0), (0, 3), (0, 6), (0, 9)]
+    );
+    // What is sealed after that waits for company.
+    put(&mut log, Class::P0, BOOT, 1_000);
+    assert!(sent_by(&mut s, &mut log, 60_999).is_empty());
+    assert_eq!(sent_by(&mut s, &mut log, 61_000), [(0, 10)]);
+}
+
+#[test]
+fn a_backlog_short_of_credit_is_still_a_backlog_when_the_credit_comes() {
+    let mut s = session();
+    let mut log = log_with(3, 0);
+    fresh(&mut s, &mut log);
+    s.on_message(credit(Class::P0, 1), &mut log).unwrap();
+    assert_eq!(sent_by(&mut s, &mut log, 0), [(0, 0)]);
+    put(&mut log, Class::P0, BOOT, 0);
+    s.on_message(credit(Class::P0, 1 << 30), &mut log).unwrap();
+    // One record to a frame: each is full as soon as another follows it, and the last waits.
+    assert_eq!(sent_by(&mut s, &mut log, 0), [(0, 1), (0, 2)]);
+}
+
+#[test]
+fn a_record_of_an_earlier_boot_goes_at_once() {
+    let mut s = session();
+    let mut log = log_with(1, 0);
+    fresh(&mut s, &mut log);
+    s.on_message(credit(Class::P0, 1 << 30), &mut log).unwrap();
+    assert_eq!(sent_by(&mut s, &mut log, 0), [(0, 0)]);
+    put(&mut log, Class::P0, BOOT, 0);
+    assert!(sent_by(&mut s, &mut log, 0).is_empty());
+    // An outage declared again is written under the boot it ended in. Alone it goes too.
+    let mut log = log_with(1, 0);
+    fresh(&mut s, &mut log);
+    s.on_message(credit(Class::P0, 1 << 30), &mut log).unwrap();
+    assert_eq!(sent_by(&mut s, &mut log, 0), [(0, 0)]);
+    put(&mut log, Class::P0, BOOT - 1, 0);
+    assert_eq!(sent_by(&mut s, &mut log, 0), [(0, 1)]);
+}
+
+#[test]
+fn after_send_now_what_is_unsent_goes_and_what_comes_later_waits() {
+    let mut s = grouping();
+    let mut log = log_with(1, 1);
+    fresh(&mut s, &mut log);
+    for class in [Class::P0, Class::P1] {
+        s.on_message(credit(class, 1 << 30), &mut log).unwrap();
+    }
+    assert_eq!(sent_by(&mut s, &mut log, 0), [(0, 0), (1, 0)]);
+    put(&mut log, Class::P0, BOOT, 0);
+    put(&mut log, Class::P1, BOOT, 0);
+    assert!(sent_by(&mut s, &mut log, 0).is_empty());
+    s.send_now();
+    assert_eq!(sent_by(&mut s, &mut log, 0), [(0, 1), (1, 1)]);
+    put(&mut log, Class::P0, BOOT, 0);
+    assert!(sent_by(&mut s, &mut log, 0).is_empty());
+}
+
+#[test]
+fn send_now_lasts_until_a_class_short_of_credit_has_sent() {
+    let mut s = grouping();
+    let mut log = log_with(1, 0);
+    fresh(&mut s, &mut log);
+    s.on_message(credit(Class::P0, 1), &mut log).unwrap();
+    assert_eq!(sent_by(&mut s, &mut log, 0), [(0, 0)]);
+    s.on_message(ack(1, 0), &mut log).unwrap();
+    put(&mut log, Class::P0, BOOT, 0);
+    s.send_now();
+    assert!(sent_by(&mut s, &mut log, 0).is_empty(), "no credit");
+    s.on_message(credit(Class::P0, CHARGE), &mut log).unwrap();
+    assert_eq!(sent_by(&mut s, &mut log, 0), [(0, 1)]);
+}
+
+#[test]
+fn a_poll_sends_a_bounded_number_of_frames() {
     let mut s = session();
     let mut log = log_with(20, 0);
     fresh(&mut s, &mut log);
-    s.on_message(credit(Class::P0, 1 << 20), &mut log).unwrap();
-    assert_eq!(s.poll(&mut log).unwrap().len(), 8);
-    assert_eq!(s.poll(&mut log).unwrap().len(), 8);
-    assert_eq!(s.poll(&mut log).unwrap().len(), 4);
+    s.on_message(credit(Class::P0, 1 << 30), &mut log).unwrap();
+    assert_eq!(s.poll(&mut log, LATER).unwrap().len(), 8);
+    assert_eq!(s.poll(&mut log, LATER).unwrap().len(), 8);
+    assert_eq!(s.poll(&mut log, LATER).unwrap().len(), 4);
 }
 
 #[test]
@@ -297,7 +547,8 @@ fn an_ack_trims_only_what_is_backed_up() {
     let mut s = session();
     let mut log = log_with(4, 0);
     fresh(&mut s, &mut log);
-    s.on_message(credit(Class::P0, 1_000), &mut log).unwrap();
+    s.on_message(credit(Class::P0, 10 * CHARGE), &mut log)
+        .unwrap();
     assert_eq!(sent(&mut s, &mut log).len(), 4);
     s.on_message(ack(4, 0), &mut log).unwrap();
     assert_eq!(log.read_all(Class::P0).unwrap().len(), 4);
@@ -312,7 +563,8 @@ fn an_ack_for_more_than_was_sent_is_refused() {
     let mut s = session();
     let mut log = log_with(5, 0);
     fresh(&mut s, &mut log);
-    s.on_message(credit(Class::P0, 150), &mut log).unwrap();
+    s.on_message(credit(Class::P0, CHARGE + CHARGE / 2), &mut log)
+        .unwrap();
     assert_eq!(sent(&mut s, &mut log).len(), 2);
 
     for lie in [ack(u64::MAX, u64::MAX), ack(3, 3), ack(1, 2)] {
@@ -330,7 +582,8 @@ fn reconnecting_resends_what_was_sent_but_not_committed() {
     let mut s = session();
     let mut log = log_with(3, 0);
     fresh(&mut s, &mut log);
-    s.on_message(credit(Class::P0, 1_000), &mut log).unwrap();
+    s.on_message(credit(Class::P0, 10 * CHARGE), &mut log)
+        .unwrap();
     assert_eq!(sent(&mut s, &mut log).len(), 3);
 
     s.on_disconnected();
@@ -338,10 +591,11 @@ fn reconnecting_resends_what_was_sent_but_not_committed() {
     let again = welcome(&log, EPOCH, ACTIVE, [1, 0, 0], [0; 3]);
     connect(&mut s, &mut log, again);
     assert!(
-        s.poll(&mut log).unwrap().is_empty(),
+        s.poll(&mut log, LATER).unwrap().is_empty(),
         "credit does not carry across connections"
     );
-    s.on_message(credit(Class::P0, 1_000), &mut log).unwrap();
+    s.on_message(credit(Class::P0, 10 * CHARGE), &mut log)
+        .unwrap();
     assert_eq!(sent(&mut s, &mut log), [(0, 1), (0, 2)]);
 }
 
@@ -350,7 +604,8 @@ fn a_new_epoch_resends_everything_still_held() {
     let mut s = session();
     let mut log = log_with(3, 0);
     fresh(&mut s, &mut log);
-    s.on_message(credit(Class::P0, 1_000), &mut log).unwrap();
+    s.on_message(credit(Class::P0, 10 * CHARGE), &mut log)
+        .unwrap();
     sent(&mut s, &mut log);
     s.on_message(ack(3, 1), &mut log).unwrap();
 
@@ -358,7 +613,8 @@ fn a_new_epoch_resends_everything_still_held() {
     let new_epoch = welcome(&log, [0xe2; 16], ACTIVE, [0; 3], [0; 3]);
     connect(&mut s, &mut log, new_epoch);
     assert_eq!(log.epoch(), Some([0xe2; 16]));
-    s.on_message(credit(Class::P0, 1_000), &mut log).unwrap();
+    s.on_message(credit(Class::P0, 10 * CHARGE), &mut log)
+        .unwrap();
     assert_eq!(sent(&mut s, &mut log), [(0, 1), (0, 2)]);
 }
 
@@ -367,7 +623,8 @@ fn a_rewind_sends_from_the_requested_sequence_again() {
     let mut s = session();
     let mut log = log_with(3, 0);
     fresh(&mut s, &mut log);
-    s.on_message(credit(Class::P0, 10_000), &mut log).unwrap();
+    s.on_message(credit(Class::P0, 100 * CHARGE), &mut log)
+        .unwrap();
     sent(&mut s, &mut log);
     s.on_message(rewind(1), &mut log).unwrap();
     assert_eq!(sent(&mut s, &mut log), [(0, 1), (0, 2)]);
@@ -386,7 +643,7 @@ fn rewind(from_seq: u64) -> Envelope {
 
 #[test]
 fn a_rewind_above_the_cursor_is_refused() {
-    // It would move the cursor past frames that were never sent. The next batch would then
+    // It would move the cursor past records that were never sent. The next frame would then
     // raise what an Ack may claim above them, and the Ack would trim them unsent.
     let mut s = session();
     let mut log = log_with(5, 0);
@@ -399,7 +656,8 @@ fn a_rewind_above_the_cursor_is_refused() {
         );
     }
 
-    s.on_message(credit(Class::P0, 200), &mut log).unwrap();
+    s.on_message(credit(Class::P0, 2 * CHARGE), &mut log)
+        .unwrap();
     assert_eq!(sent(&mut s, &mut log), [(0, 0), (0, 1)]);
     for from_seq in [3, 5, u64::MAX] {
         assert_eq!(
@@ -408,7 +666,8 @@ fn a_rewind_above_the_cursor_is_refused() {
         );
     }
     // The cursor has not moved, and nothing was lost.
-    s.on_message(credit(Class::P0, 1_000), &mut log).unwrap();
+    s.on_message(credit(Class::P0, 10 * CHARGE), &mut log)
+        .unwrap();
     assert_eq!(sent(&mut s, &mut log), [(0, 2), (0, 3), (0, 4)]);
     assert_eq!(log.read_all(Class::P0).unwrap().len(), 5);
 }
@@ -418,12 +677,13 @@ fn a_rewind_to_the_cursor_or_below_is_honoured() {
     let mut s = session();
     let mut log = log_with(4, 0);
     fresh(&mut s, &mut log);
-    s.on_message(credit(Class::P0, 200), &mut log).unwrap();
+    s.on_message(credit(Class::P0, 2 * CHARGE), &mut log)
+        .unwrap();
     assert_eq!(sent(&mut s, &mut log), [(0, 0), (0, 1)]);
 
     // To where the cursor stands: nothing changes.
     s.on_message(rewind(2), &mut log).unwrap();
-    s.on_message(credit(Class::P0, 100), &mut log).unwrap();
+    s.on_message(credit(Class::P0, CHARGE), &mut log).unwrap();
     assert_eq!(sent(&mut s, &mut log), [(0, 2)]);
 
     // Back, and then the way forward is closed again above where it was put.
@@ -432,7 +692,8 @@ fn a_rewind_to_the_cursor_or_below_is_honoured() {
         s.on_message(rewind(2), &mut log),
         Err(SessionError::BadRewind)
     );
-    s.on_message(credit(Class::P0, 1_000), &mut log).unwrap();
+    s.on_message(credit(Class::P0, 10 * CHARGE), &mut log)
+        .unwrap();
     assert_eq!(sent(&mut s, &mut log), [(0, 1), (0, 2), (0, 3)]);
 }
 
@@ -441,7 +702,8 @@ fn a_rewind_after_a_reconnect_is_bounded_by_the_servers_mark() {
     let mut s = session();
     let mut log = log_with(4, 0);
     fresh(&mut s, &mut log);
-    s.on_message(credit(Class::P0, 1_000), &mut log).unwrap();
+    s.on_message(credit(Class::P0, 10 * CHARGE), &mut log)
+        .unwrap();
     assert_eq!(sent(&mut s, &mut log).len(), 4);
 
     // The cursor of the new session starts at the mark, whatever an earlier one sent.
@@ -454,28 +716,30 @@ fn a_rewind_after_a_reconnect_is_bounded_by_the_servers_mark() {
     );
     s.on_message(rewind(2), &mut log).unwrap();
     s.on_message(rewind(0), &mut log).unwrap();
-    s.on_message(credit(Class::P0, 1_000), &mut log).unwrap();
+    s.on_message(credit(Class::P0, 10 * CHARGE), &mut log)
+        .unwrap();
     assert_eq!(sent(&mut s, &mut log), [(0, 0), (0, 1), (0, 2), (0, 3)]);
 }
 
-/// `(first_seq, cursor_seq)` of each batch a poll sends.
+/// `(first_seq, cursor_seq)` of each frame a poll sends.
 fn cursors(
     s: &mut Session<KeySigner>,
     log: &mut DurableLog<MemStorage>,
 ) -> Vec<(u64, Option<u64>)> {
-    batches(s.poll(log).unwrap())
+    frames(s.poll(log, LATER).unwrap())
         .iter()
         .map(|b| (b.first_seq, b.cursor_seq))
         .collect()
 }
 
 #[test]
-fn a_batch_states_where_the_cursor_stood_before_it() {
+fn a_frame_states_where_the_cursor_stood_before_it() {
     let mut s = session();
     let mut log = log_with(3, 0);
     fresh(&mut s, &mut log);
-    s.on_message(credit(Class::P0, 1_000), &mut log).unwrap();
-    // Several batches before any Ack: each follows the one before it.
+    s.on_message(credit(Class::P0, 10 * CHARGE), &mut log)
+        .unwrap();
+    // Several frames before any Ack: each follows the one before it.
     assert_eq!(
         cursors(&mut s, &mut log),
         [(0, Some(0)), (1, Some(1)), (2, Some(2))]
@@ -485,19 +749,22 @@ fn a_batch_states_where_the_cursor_stood_before_it() {
     s.on_disconnected();
     let again = welcome(&log, EPOCH, ACTIVE, [1, 0, 0], [0; 3]);
     connect(&mut s, &mut log, again);
-    s.on_message(credit(Class::P0, 1_000), &mut log).unwrap();
+    s.on_message(credit(Class::P0, 10 * CHARGE), &mut log)
+        .unwrap();
     assert_eq!(cursors(&mut s, &mut log), [(1, Some(1)), (2, Some(2))]);
 
     // A Rewind puts it back to where the server asked from.
     s.on_message(rewind(1), &mut log).unwrap();
-    s.on_message(credit(Class::P0, 1_000), &mut log).unwrap();
+    s.on_message(credit(Class::P0, 10 * CHARGE), &mut log)
+        .unwrap();
     assert_eq!(cursors(&mut s, &mut log), [(1, Some(1)), (2, Some(2))]);
 
     // A new epoch starts from nothing.
     s.on_disconnected();
     let new_epoch = welcome(&log, [0xe2; 16], ACTIVE, [0; 3], [0; 3]);
     connect(&mut s, &mut log, new_epoch);
-    s.on_message(credit(Class::P0, 1_000), &mut log).unwrap();
+    s.on_message(credit(Class::P0, 10 * CHARGE), &mut log)
+        .unwrap();
     assert_eq!(
         cursors(&mut s, &mut log),
         [(0, Some(0)), (1, Some(1)), (2, Some(2))]
@@ -505,59 +772,64 @@ fn a_batch_states_where_the_cursor_stood_before_it() {
 }
 
 #[test]
-fn a_batch_carries_a_check_over_its_header() {
+fn a_frame_carries_a_check_over_its_fields() {
     let mut s = session();
     let mut log = log_with(2, 0);
     fresh(&mut s, &mut log);
-    s.on_message(credit(Class::P0, 1_000), &mut log).unwrap();
-    for batch in batches(s.poll(&mut log).unwrap()) {
-        assert_eq!(batch.check, batch.header_check());
+    s.on_message(credit(Class::P0, 10 * CHARGE), &mut log)
+        .unwrap();
+    for frame in frames(s.poll(&mut log, LATER).unwrap()) {
+        assert!(frame.is_intact());
     }
 }
 
 #[test]
-fn a_batch_after_dropped_sequences_states_the_cursor_below_its_first_sequence() {
+fn a_frame_after_dropped_sequences_states_the_cursor_below_its_first_sequence() {
     // The device says it stepped over the sequences itself. The server would otherwise have
     // to guess whether they were skipped or are still on their way.
     let mut s = session();
     let mut log = log_with(2, 0);
     fresh(&mut s, &mut log);
-    s.on_message(credit(Class::P0, 150), &mut log).unwrap();
+    s.on_message(credit(Class::P0, CHARGE + CHARGE / 2), &mut log)
+        .unwrap();
     assert_eq!(cursors(&mut s, &mut log), [(0, Some(0)), (1, Some(1))]);
 
     log.skip(Class::P0, 5).unwrap();
-    log.append(Class::P0, 0, [9; 16], 1, &[9; 100]).unwrap();
-    log.append(Class::P0, 0, [10; 16], 1, &[10; 100]).unwrap();
-    s.on_message(credit(Class::P0, 1_000), &mut log).unwrap();
+    log.append(Class::P0, BOOT, 0, 1, &block(9)).unwrap();
+    log.append(Class::P0, BOOT, 0, 1, &block(10)).unwrap();
+    s.on_message(credit(Class::P0, 10 * CHARGE), &mut log)
+        .unwrap();
     assert_eq!(cursors(&mut s, &mut log), [(7, Some(2)), (8, Some(8))]);
 }
 
 #[test]
-fn a_batch_after_evicted_frames_states_the_cursor_below_its_first_sequence() {
+fn a_frame_after_evicted_records_states_the_cursor_below_its_first_sequence() {
     let mut s = session();
     let mut log = log_with(5, 0);
     fresh(&mut s, &mut log);
-    s.on_message(credit(Class::P0, 100), &mut log).unwrap();
+    s.on_message(credit(Class::P0, CHARGE), &mut log).unwrap();
     assert_eq!(cursors(&mut s, &mut log), [(0, Some(0))]);
 
-    // Frames 1 and 2 are evicted before they were sent.
-    let front = log.front_frames(Class::P0, 480).unwrap();
-    assert_eq!(front.last().unwrap().end_seq(), 3);
-    log.evict_through(Class::P0, front.last().unwrap().next_offset)
+    // Records 1 and 2 are evicted before they were sent.
+    let third = log.front_records(Class::P0, u64::MAX).unwrap()[2];
+    assert_eq!(third.header.end_seq(), 3);
+    log.evict_through(Class::P0, third.next_offset).unwrap();
+    s.on_message(credit(Class::P0, 10 * CHARGE), &mut log)
         .unwrap();
-    s.on_message(credit(Class::P0, 1_000), &mut log).unwrap();
     assert_eq!(cursors(&mut s, &mut log), [(3, Some(1)), (4, Some(4))]);
 }
 
 #[test]
-fn a_batch_after_a_rotted_frame_states_the_cursor_below_its_first_sequence() {
+fn a_frame_after_a_rotted_record_states_the_cursor_below_its_first_sequence() {
     let mut s = session();
     let mut log = log_with(3, 0);
     fresh(&mut s, &mut log);
-    // The payload of the second frame rots.
-    let second = log.front_frames(Class::P0, u64::MAX).unwrap()[1];
-    log.storage_mut().corrupt(Class::P0, second.next_offset - 1);
-    s.on_message(credit(Class::P0, 1_000), &mut log).unwrap();
+    // The block of the second record rots.
+    let second = log.front_records(Class::P0, u64::MAX).unwrap()[1];
+    log.storage_mut()
+        .corrupt(Class::P0, second.offset + HEADER_LEN as u64);
+    s.on_message(credit(Class::P0, 10 * CHARGE), &mut log)
+        .unwrap();
     assert_eq!(cursors(&mut s, &mut log), [(0, Some(0)), (2, Some(1))]);
 }
 
@@ -570,12 +842,13 @@ fn credit_decides_what_is_sent_and_the_reported_state_does_not() {
     let unclaimed = welcome(&log, EPOCH, DeviceState::Unclaimed as i32, [0; 3], [0; 3]);
     connect(&mut s, &mut log, unclaimed);
     assert_eq!(s.state(), DeviceState::Unclaimed);
-    assert!(s.poll(&mut log).unwrap().is_empty());
+    assert!(s.poll(&mut log, LATER).unwrap().is_empty());
 
     s.on_disconnected();
     let from_the_future = welcome(&log, EPOCH, 9, [0; 3], [0; 3]);
     connect(&mut s, &mut log, from_the_future);
-    s.on_message(credit(Class::P0, 1_000), &mut log).unwrap();
+    s.on_message(credit(Class::P0, 10 * CHARGE), &mut log)
+        .unwrap();
     assert_eq!(sent(&mut s, &mut log).len(), 2);
 }
 
@@ -605,7 +878,7 @@ fn messages_this_build_does_not_know_are_ignored_once_active() {
         )),
         // What a message kind added later decodes to.
         Envelope::default(),
-        // Protocol 2's, which this session does not speak yet.
+        // One only a device sends, and one this session does not act on yet.
         Envelope::of(Body::Frame(Frame::default())),
         Envelope::of(Body::UpdateRequired(UpdateRequired::default())),
     ];
@@ -694,14 +967,15 @@ fn welcome_with_chain(committed_next: u64, backed_up_next: u64, chain: &[u8]) ->
 }
 
 #[test]
-fn a_batch_carries_the_chain_of_its_frame() {
+fn a_frame_carries_the_chain_after_its_last_block() {
     let mut s = session();
     let mut log = log_with(2, 0);
     fresh(&mut s, &mut log);
-    s.on_message(credit(Class::P0, 1_000), &mut log).unwrap();
-    let sent = batches(s.poll(&mut log).unwrap());
-    let frames = log.read_all(Class::P0).unwrap();
-    assert_eq!(sent[1].chain, frames[1].header.chain);
+    s.on_message(credit(Class::P0, 10 * CHARGE), &mut log)
+        .unwrap();
+    let sent = frames(s.poll(&mut log, LATER).unwrap());
+    let records = log.read_all(Class::P0).unwrap();
+    assert_eq!(sent[1].chain_after, records[1].header.chain_after());
 }
 
 #[test]
@@ -710,9 +984,10 @@ fn a_welcome_that_agrees_with_the_log_is_accepted() {
     let mut log = log_with(3, 0);
     fresh(&mut s, &mut log);
     s.on_disconnected();
-    let chain = log.read_all(Class::P0).unwrap()[1].header.chain;
+    let chain = log.read_all(Class::P0).unwrap()[1].header.chain_after();
     connect(&mut s, &mut log, welcome_with_chain(2, 0, &chain));
-    s.on_message(credit(Class::P0, 1_000), &mut log).unwrap();
+    s.on_message(credit(Class::P0, 10 * CHARGE), &mut log)
+        .unwrap();
     assert_eq!(sent(&mut s, &mut log), [(0, 2)]);
 }
 
@@ -728,12 +1003,12 @@ fn a_welcome_that_contradicts_the_log_is_answered_with_a_resync() {
     s.on_connected(&log, [0xB1; 32], 0).unwrap();
     s.on_message(challenge(), &mut log).unwrap();
     let out = s
-        .on_message(welcome_with_chain(3, 0, &[0xaa; 16]), &mut log)
+        .on_message(welcome_with_chain(3, 0, &[0xaa; 32]), &mut log)
         .unwrap();
     assert_eq!(out, [Envelope::of(Body::Resync(Resync {}))]);
     assert_eq!(s.phase(), Phase::AwaitWelcome);
     assert!(
-        s.on_message(credit(Class::P0, 1_000), &mut log)
+        s.on_message(credit(Class::P0, 10 * CHARGE), &mut log)
             .unwrap()
             .is_empty()
     );
@@ -745,10 +1020,11 @@ fn a_welcome_that_contradicts_the_log_is_answered_with_a_resync() {
     assert!(s.on_message(fresh_epoch, &mut log).unwrap().is_empty());
     assert_eq!((s.phase(), log.epoch()), (Phase::Active, Some([0xe9; 16])));
     assert!(
-        s.poll(&mut log).unwrap().is_empty(),
+        s.poll(&mut log, LATER).unwrap().is_empty(),
         "credit from before the resync must not count"
     );
-    s.on_message(credit(Class::P0, 1_000), &mut log).unwrap();
+    s.on_message(credit(Class::P0, 10 * CHARGE), &mut log)
+        .unwrap();
     assert_eq!(sent(&mut s, &mut log), [(0, 0), (0, 1), (0, 2)]);
 }
 
@@ -771,14 +1047,14 @@ fn a_mark_that_cannot_be_checked_is_refused() {
     fresh(&mut s, &mut log);
 
     // Without a chain there is nothing to compare, and the marks would be trimmed against.
-    for chain in [&[][..], &[0xaa; 4][..]] {
+    for chain in [&[][..], &[0xaa; 4][..], &[0xaa; 16][..]] {
         let unchecked = welcome_with_chain(3, 3, chain);
         assert_eq!(
             reconnect(&mut s, &mut log, unchecked),
             Err(SessionError::BadWelcome)
         );
     }
-    let chain = log.read_all(Class::P0).unwrap()[2].header.chain;
+    let chain = log.read_all(Class::P0).unwrap()[2].header.chain_after();
     let more_backed_up_than_committed = welcome_with_chain(3, 4, &chain);
     assert_eq!(
         reconnect(&mut s, &mut log, more_backed_up_than_committed),
@@ -789,15 +1065,15 @@ fn a_mark_that_cannot_be_checked_is_refused() {
 
 #[test]
 fn a_mark_in_a_hole_of_the_log_is_answered_with_a_resync() {
-    // This device holds three frames it never sent, then dropped a block. Another device
-    // with the same identity uploaded as far as sequence 8. No frame of ours ends there, so
-    // the mark cannot be compared; accepting it would discard the three frames.
+    // This device holds three records it never sent, then dropped a block. Another device
+    // with the same identity uploaded as far as sequence 8. No record of ours ends there, so
+    // the mark cannot be compared; accepting it would discard the three records.
     let mut s = session();
     let mut log = log_with(3, 0);
     fresh(&mut s, &mut log);
     log.skip(Class::P0, 5).unwrap();
 
-    let out = reconnect(&mut s, &mut log, welcome_with_chain(8, 8, &[0x99; 16])).unwrap();
+    let out = reconnect(&mut s, &mut log, welcome_with_chain(8, 8, &[0x99; 32])).unwrap();
     assert_eq!(out, [Envelope::of(Body::Resync(Resync {}))]);
     assert_eq!(log.read_all(Class::P0).unwrap().len(), 3);
 }
@@ -821,12 +1097,13 @@ fn damaged<F: FnOnce(&mut Body)>(mut msg: Envelope, change: F) -> Envelope {
 
 #[test]
 fn an_ack_is_acted_on_only_with_its_check() {
-    // ADV-005: one bit flipped on the way raised the backup mark inside the bounds the
-    // device checks, and the device trimmed a frame no backup held.
+    // One bit flipped on the way raised the backup mark inside the bounds the
+    // device checks, and the device trimmed a record no backup held.
     let mut s = session();
     let mut log = log_with(4, 0);
     fresh(&mut s, &mut log);
-    s.on_message(credit(Class::P0, 1_000), &mut log).unwrap();
+    s.on_message(credit(Class::P0, 10 * CHARGE), &mut log)
+        .unwrap();
     assert_eq!(sent(&mut s, &mut log).len(), 4);
     s.on_message(ack(4, 1), &mut log).unwrap();
     assert_eq!(log.read_all(Class::P0).unwrap().len(), 3);
@@ -870,7 +1147,8 @@ fn a_rewind_is_acted_on_only_with_its_check() {
     let mut s = session();
     let mut log = log_with(4, 0);
     fresh(&mut s, &mut log);
-    s.on_message(credit(Class::P0, 200), &mut log).unwrap();
+    s.on_message(credit(Class::P0, 2 * CHARGE), &mut log)
+        .unwrap();
     assert_eq!(sent(&mut s, &mut log), [(0, 0), (0, 1)]);
 
     let flipped = damaged(rewind(1), |b| {
@@ -887,11 +1165,12 @@ fn a_rewind_is_acted_on_only_with_its_check() {
         assert_eq!(s.on_message(bad, &mut log), Err(SessionError::BadCheck));
     }
     // The cursor has not moved.
-    s.on_message(credit(Class::P0, 100), &mut log).unwrap();
+    s.on_message(credit(Class::P0, CHARGE), &mut log).unwrap();
     assert_eq!(sent(&mut s, &mut log), [(0, 2)]);
 
     s.on_message(rewind(0), &mut log).unwrap();
-    s.on_message(credit(Class::P0, 1_000), &mut log).unwrap();
+    s.on_message(credit(Class::P0, 10 * CHARGE), &mut log)
+        .unwrap();
     assert_eq!(sent(&mut s, &mut log), [(0, 0), (0, 1), (0, 2), (0, 3)]);
 }
 
@@ -900,9 +1179,10 @@ fn a_welcome_is_believed_only_with_its_check() {
     let mut s = session();
     let mut log = log_with(3, 0);
     fresh(&mut s, &mut log);
-    s.on_message(credit(Class::P0, 1_000), &mut log).unwrap();
+    s.on_message(credit(Class::P0, 10 * CHARGE), &mut log)
+        .unwrap();
     assert_eq!(sent(&mut s, &mut log).len(), 3);
-    let chain = log.read_all(Class::P0).unwrap()[2].header.chain;
+    let chain = log.read_all(Class::P0).unwrap()[2].header.chain_after();
 
     // A mark's backup raised by a flip, the epoch changed, the check missing or wrong.
     let backed_up = damaged(welcome_with_chain(3, 1, &chain), |b| {
@@ -1147,6 +1427,7 @@ fn an_authenticated_welcome_gives_a_server_anchor() {
     assert_eq!(a.utc_ms, 1_767_225_600_000);
     assert_eq!(a.source, AnchorSource::Server);
     assert_eq!(a.quality, anchor_quality(300));
+    assert_eq!((a.valid, a.leap), (true, Leap::None));
     assert_eq!(s.take_anchor(10_400), None, "taken once");
 }
 
@@ -1197,7 +1478,7 @@ fn a_welcome_answered_with_a_resync_gives_no_anchor() {
     s.on_disconnected();
     s.on_connected(&log, [0xB1; 32], 10_000).unwrap();
     s.on_message(challenge(), &mut log).unwrap();
-    let diverged = stamped(welcome_with_chain(3, 0, &[0xaa; 16]), 1_767_225_600_000);
+    let diverged = stamped(welcome_with_chain(3, 0, &[0xaa; 32]), 1_767_225_600_000);
     let out = s.on_message(diverged, &mut log).unwrap();
     assert_eq!(out, [Envelope::of(Body::Resync(Resync {}))]);
     assert_eq!(s.take_anchor(10_300), None);

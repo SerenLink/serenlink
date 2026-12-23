@@ -9,7 +9,7 @@ use sl_proto::wire::{DeviceState, Envelope};
 use sl_server_core::entropy::CounterEntropy;
 use sl_server_core::machine::Config;
 use sl_server_core::mem_store::MemStore;
-use sl_server_core::store::{Archived, ArtifactReport, Registration, TestStore};
+use sl_server_core::store::{Archived, ArtifactReport, FrameRow, Registration, TestStore};
 use sl_server_core::sync_gateway::{CommitFault, SyncGateway, Witness};
 use sl_server_core::types::{Alert, Deferred, DeviceKey, Reply, SessionId, StoredBlock};
 
@@ -67,6 +67,18 @@ impl<S: TestStore> ProtocolServer for SyncGateway<S> {
 
     fn quarantined(&self, device: &DeviceKey, class: Class) -> usize {
         self.store().quarantined(device, class)
+    }
+
+    fn frames(&self, device: &DeviceKey, class: Class) -> Vec<FrameRow> {
+        self.store().frames(device, class)
+    }
+
+    fn release_quarantined(
+        &mut self,
+        device: &DeviceKey,
+        class: Class,
+    ) -> Vec<(SessionId, Envelope)> {
+        SyncGateway::release_quarantined(self, device, class)
     }
 
     fn committed_next(&self, device: &DeviceKey, class: Class) -> u64 {

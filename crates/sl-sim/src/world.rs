@@ -117,6 +117,12 @@ impl<S: ProtocolServer> World<S> {
         self.exchange(i, Vec::new());
     }
 
+    /// As `pump`, with the boat told not to wait for a fuller frame: everything it has sealed goes.
+    pub fn send_now(&mut self, i: usize) {
+        self.boats[i].send_now();
+        self.pump(i);
+    }
+
     pub fn pump_all(&mut self) {
         for i in 0..self.boats.len() {
             self.pump(i);
@@ -151,7 +157,7 @@ impl<S: ProtocolServer> World<S> {
         for _ in 0..4 {
             for i in 0..self.boats.len() {
                 self.connect(i);
-                self.pump(i);
+                self.send_now(i);
             }
             self.backup();
         }

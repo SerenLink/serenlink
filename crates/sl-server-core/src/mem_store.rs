@@ -1,18 +1,19 @@
 //! A `Store` in memory, for tests and the hunt. It keeps what a database would, in the shape
-//! the store contract describes, and decodes a stored block once, when it commits.
+//! the store contract describes, and opens a stored frame once, when it commits.
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use sl_proto::artifact::ArtifactKind;
 use sl_proto::ids::Class;
+use sl_proto::v2::block::Block;
+use sl_proto::v2::frame::{ChainHash, block_hash, open};
 use sl_proto::v2::manifest::{MAX_MANIFEST_BYTES, Manifest};
 use sl_proto::v2::signed;
 use sl_proto::wire::DeviceState;
 
-use crate::check::{Body, read_body};
 use crate::store::{
-    Archived, ArtifactReport, BatchStatus, ClassRecord, CommitKind, CommitRequest, CommitResult,
-    DeviceRecord, Fleet, Outcome, Published, Registration, Store, StoreError, TestStore,
+    Archived, ArtifactReport, ClassRecord, CommitKind, CommitRequest, CommitResult, DeviceRecord,
+    Fleet, FrameRow, FrameStatus, Outcome, Published, Registration, Store, StoreError, TestStore,
 };
 use crate::types::{DeviceKey, Epoch, Lsn, StoredBlock};
 
@@ -20,13 +21,22 @@ use crate::types::{DeviceKey, Epoch, Lsn, StoredBlock};
 struct ClassRows {
     /// Marks under the device's newest epoch, retired or not.
     cursor: ClassRecord,
-    /// Batch rows: one per batch per epoch.
-    rows: usize,
+    /// Frame rows, one per frame per epoch: the stored ones, and the quarantined ones that
+    /// have not been released.
+    rows: Vec<FrameRow>,
     /// Distinct stored blocks, in the order they first committed.
     stored: Vec<StoredBlock>,
-    seen: HashSet<[u8; 16]>,
-    quarantined: usize,
-    quarantined_bytes: u64,
+    seen: HashSet<(u64, ChainHash)>,
+}
+
+fn is_quarantined(row: &FrameRow) -> bool {
+    matches!(row.status, FrameStatus::Quarantined(_))
+}
+
+impl ClassRows {
+    fn quarantined(&self) -> impl Iterator<Item = &FrameRow> {
+        self.rows.iter().filter(|row| is_quarantined(row))
+    }
 }
 
 #[derive(Clone)]
@@ -61,42 +71,33 @@ impl DeviceRow {
     /// Apply a request already admitted.
     fn apply(&mut self, kind: &CommitKind, lsn: Lsn) {
         match kind {
-            CommitKind::Batch { epoch, row, .. } => {
+            CommitKind::Frame { epoch, row, .. } => {
                 let class = &mut self.classes[row.class.index()];
                 class.cursor = ClassRecord {
                     committed_next: row.end_seq,
                     backed_up_next: class.cursor.backed_up_next,
-                    last: Some((row.first_seq, row.hash)),
-                    chain: Some(row.chain),
+                    chain: Some(row.chain_after),
                     commit_lsn: lsn,
                 };
-                class.rows += 1;
-                match (row.status, &row.block) {
-                    (BatchStatus::Stored, Some(bytes)) => {
-                        let count = (row.end_seq - row.first_seq) as u32;
-                        if !class.seen.contains(&row.hash)
-                            && let Body::Block(block) = read_body(
-                                row.format_version,
-                                row.compression,
-                                bytes,
-                                &row.hash,
-                                count,
-                            )
+                class.rows.push(row.clone());
+                if row.status == FrameStatus::Stored
+                    && let Ok(frame) = open(&row.frame, &self.public_key)
+                {
+                    for sealed in frame.blocks {
+                        let hash = block_hash(&sealed.encoded);
+                        let key = (sealed.first_seq, hash);
+                        if !class.seen.contains(&key)
+                            && let Ok(block) = Block::decode_bounded(&sealed.encoded, sealed.count)
                         {
-                            class.seen.insert(row.hash);
+                            class.seen.insert(key);
                             class.stored.push(StoredBlock {
                                 epoch: *epoch,
-                                first_seq: row.first_seq,
-                                hash: row.hash,
-                                block: *block,
+                                first_seq: sealed.first_seq,
+                                hash,
+                                block,
                             });
                         }
                     }
-                    (BatchStatus::Quarantined, Some(bytes)) => {
-                        class.quarantined += 1;
-                        class.quarantined_bytes += bytes.len() as u64;
-                    }
-                    _ => {}
                 }
             }
             CommitKind::NewEpoch {
@@ -141,7 +142,7 @@ impl View {
 
     fn admits(&mut self, kind: &CommitKind) -> bool {
         match kind {
-            CommitKind::Batch {
+            CommitKind::Frame {
                 epoch,
                 from_next,
                 row,
@@ -187,11 +188,11 @@ pub struct MemStore {
     live: BTreeMap<DeviceKey, DeviceRow>,
     backup: BTreeMap<DeviceKey, DeviceRow>,
     lsn: u64,
-    /// Every committed batch, in commit order, as a decoder reads it. Kept when a
+    /// Every committed frame, in commit order, as a decoder reads it. Kept when a
     /// device registers again.
     archive: Vec<Archived>,
     /// The last number handed out. Snapshot and restore never touch it: numbers only grow.
-    last_batch_no: u64,
+    last_frame_no: u64,
     backup_archive: Vec<Archived>,
     /// Published bodies with their manifests, by artifact id (the index here).
     /// One body may be published more than once. Like the registry, these and the fleet, pins
@@ -259,7 +260,10 @@ impl Store for MemStore {
             epoch: row.epoch,
             retired: row.retired,
             classes: row.classes.each_ref().map(|c| c.cursor),
-            quarantined_bytes: row.classes.each_ref().map(|c| c.quarantined_bytes),
+            quarantined_bytes: row
+                .classes
+                .each_ref()
+                .map(|c| c.quarantined().map(|r| r.frame.len() as u64).sum()),
             epochs_issued_ms: row
                 .issued_ms
                 .iter()
@@ -298,17 +302,17 @@ impl Store for MemStore {
             if let Some(row) = self.live.get_mut(&request.device) {
                 row.apply(&request.kind, lsn);
                 applied = true;
-                if let CommitKind::Batch {
-                    epoch, row: batch, ..
+                if let CommitKind::Frame {
+                    epoch, row: frame, ..
                 } = &request.kind
                 {
-                    self.last_batch_no += 1;
-                    let batch_no = self.last_batch_no;
+                    self.last_frame_no += 1;
+                    let frame_no = self.last_frame_no;
                     self.archive.push(Archived {
-                        batch_no,
+                        frame_no,
                         device: request.device,
                         epoch: *epoch,
-                        row: batch.clone(),
+                        row: frame.clone(),
                     });
                 }
             }
@@ -416,7 +420,7 @@ impl TestStore for MemStore {
     fn quarantined(&self, device: &DeviceKey, class: Class) -> usize {
         self.live
             .get(device)
-            .map_or(0, |row| row.classes[class.index()].quarantined)
+            .map_or(0, |row| row.classes[class.index()].quarantined().count())
     }
 
     fn committed_next(&self, device: &DeviceKey, class: Class) -> u64 {
@@ -429,16 +433,24 @@ impl TestStore for MemStore {
         self.live.get(device).and_then(|row| row.epoch)
     }
 
-    fn batch_rows(&self, device: &DeviceKey, class: Class) -> usize {
+    fn frames(&self, device: &DeviceKey, class: Class) -> Vec<FrameRow> {
         self.live
             .get(device)
-            .map_or(0, |row| row.classes[class.index()].rows)
+            .map_or_else(Vec::new, |row| row.classes[class.index()].rows.clone())
+    }
+
+    fn release_quarantined(&mut self, device: &DeviceKey, class: Class) {
+        if let Some(row) = self.live.get_mut(device) {
+            row.classes[class.index()]
+                .rows
+                .retain(|row| !is_quarantined(row));
+        }
     }
 
     fn archive_since(&self, after: u64) -> Vec<Archived> {
         self.archive
             .iter()
-            .filter(|a| a.batch_no > after)
+            .filter(|a| a.frame_no > after)
             .cloned()
             .collect()
     }

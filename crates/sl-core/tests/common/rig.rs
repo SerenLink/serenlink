@@ -2,11 +2,11 @@
 //! some of these.
 #![allow(dead_code)]
 
+use sl_core::log::{DurableLog, Recovery};
 use sl_core::mem_storage::MemStorage;
+use sl_core::record::{HEADER_LEN, Header, OVERHEAD};
+use sl_core::recorder::{Recorder, RecorderConfig, Restart, Sealed};
 use sl_core::storage::Storage;
-use sl_core::v2::log::{DurableLog, Recovery};
-use sl_core::v2::record::{HEADER_LEN, Header, OVERHEAD};
-use sl_core::v2::recorder::{Recorder, RecorderConfig, Restart, Sealed};
 use sl_proto::ids::Class;
 use sl_proto::record::{Gap, GapReason, Kind};
 use sl_proto::v2::block::{Block, Define, Entry, EntryKind};

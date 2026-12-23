@@ -1,221 +1,205 @@
-use sl_proto::block::{Block, MAX_BLOCK_BYTES, block_hash, chain_hash};
-use sl_proto::compress::{Compression, compress};
+use sl_proto::auth::{KeySigner, Signer as _};
 use sl_proto::ids::Class;
+use sl_proto::v2::block::Block;
+use sl_proto::v2::frame::{MAX_FRAME_BYTES, MAX_FRAME_RECORDS};
+use sl_proto::v2::refusal::Refusal;
 use sl_proto::value::Value;
-use sl_proto::wire::Batch;
-use sl_server_core::check::{Body, FRAME_FORMAT, MAX_RECORDS, Verdict, check_batch, read_body};
+use sl_proto::wire::Frame;
+use sl_server_core::check::{Outer, Place, QuarantineReason, Verdict, check_frame, place};
+use sl_server_core::test_identity::{SealAs, frame_of};
 
-const START: [u8; 16] = [0; 16];
+const DEVICE: [u8; 16] = [0xd1; 16];
+const START: [u8; 32] = [0; 32];
 
-/// A block of `records` one-sample columns, encoded.
-fn encoded(records: u32) -> Vec<u8> {
-    let mut block = Block::new(1, 1);
+fn signer() -> KeySigner {
+    KeySigner::from_seed([5; 32])
+}
+
+/// A P1 frame of `DEVICE` at sequence 4 holding one block of `records` records.
+fn sealed_by(signer: &KeySigner, device: [u8; 16], records: u32) -> Frame {
+    let mut block = Block::new(1, 1, 0);
     for i in 0..records {
-        block.push_sample(i, 0, Value::Bool(true));
+        block.push_sample(i, None, 0, Value::Bool(true));
     }
-    let mut out = Vec::new();
-    block.encode(&mut out);
-    out
-}
-
-/// A P1 batch at sequence 4 carrying `block`, hashed over `raw`, claiming `count`, sealed.
-fn batch_of(raw: &[u8], block: Vec<u8>, compression: u32, count: u32) -> Batch {
-    let hash = block_hash(raw);
-    let mut b = Batch {
-        class: 1,
+    let seal_as = SealAs {
+        device,
+        epoch: [1; 16],
+        class: Class::P1,
         first_seq: 4,
-        count,
-        format_version: FRAME_FORMAT,
-        compression,
-        hash: hash.to_vec(),
-        block,
-        chain: chain_hash(&START, 4, count, &hash).to_vec(),
-        cursor_seq: Some(4),
-        check: Vec::new(),
+        chain_before: START,
     };
-    b.check = b.header_check().to_vec();
-    b
+    frame_of(signer, &seal_as, &[block])
 }
 
-fn plain(records: u32) -> Batch {
-    let raw = encoded(records);
-    batch_of(&raw, raw.clone(), 0, records)
+fn frame(records: u32) -> Frame {
+    sealed_by(&signer(), DEVICE, records)
 }
 
-/// The batch with its check taken again over the header as it now stands.
-fn resealed(mut b: Batch) -> Batch {
-    b.check = b.header_check().to_vec();
-    b
+fn check(f: Frame) -> Verdict {
+    check_frame(f, &DEVICE, &signer().public_key())
+}
+
+fn quarantined(f: Frame) -> QuarantineReason {
+    let sent = f.frame.clone();
+    match check(f) {
+        Verdict::Intact {
+            opened: Err(reason),
+            frame,
+            ..
+        } => {
+            assert_eq!(frame, sent, "kept as it came");
+            reason
+        }
+        other => panic!("{other:?}"),
+    }
 }
 
 #[test]
-fn an_intact_batch_carries_its_header_its_block_and_its_bytes() {
-    let b = plain(3);
-    let bytes = b.block.clone();
+fn an_intact_frame_carries_its_place_its_header_and_its_bytes() {
+    let f = frame(3);
     let Verdict::Intact {
-        header,
-        body,
-        block,
-    } = check_batch(b)
+        outer,
+        opened,
+        frame,
+    } = check(f.clone())
     else {
         panic!("intact")
     };
+    let expected = Outer {
+        class: Class::P1,
+        first_seq: 4,
+        end_seq: 7,
+        cursor_seq: 4,
+        chain_after: f.chain_after.as_slice().try_into().unwrap(),
+    };
+    assert_eq!(outer, expected);
+    let header = opened.expect("it opens");
+    assert_eq!((header.device_id, header.epoch), (DEVICE, [1; 16]));
+    assert_eq!((header.first_seq, header.end_seq), (4, 7));
     assert_eq!(
-        (
-            header.class,
-            header.first_seq,
-            header.count,
-            header.end_seq,
-            header.cursor_seq
-        ),
-        (Class::P1, 4, 3, 7, 4)
+        frame, f.frame,
+        "the bytes as they arrived are what is stored"
     );
-    assert!(matches!(&body, Body::Block(decoded) if decoded.record_count() == 3));
-    assert_eq!(block, bytes, "the bytes as they arrived are what is stored");
-}
-
-#[test]
-fn a_zstd_block_is_checked_after_decompression() {
-    let raw = encoded(3);
-    let packed = compress(Compression::Zstd, &raw).unwrap();
-    assert!(matches!(
-        check_batch(batch_of(&raw, packed, 1, 3)),
-        Verdict::Intact {
-            body: Body::Block(_),
-            ..
-        }
-    ));
-}
-
-#[test]
-fn a_batch_without_a_check_is_malformed() {
-    let mut b = plain(1);
-    b.check.clear();
-    assert_eq!(check_batch(b), Verdict::Malformed);
 }
 
 #[test]
 fn what_cannot_be_believed_or_placed_is_malformed() {
-    let cases: [fn(&mut Batch); 7] = [
-        |b| b.class = 9,
-        |b| b.hash = vec![1; 4],
-        |b| b.chain = Vec::new(),
-        |b| b.first_seq = u64::MAX,
-        |b| b.cursor_seq = None,
-        |b| b.count = 0,
-        |b| b.block = vec![0; MAX_BLOCK_BYTES + 1],
+    let cases: [fn(&mut Frame); 7] = [
+        |f| f.class = 9,
+        |f| f.chain_after = vec![1; 31],
+        |f| f.cursor_seq = None,
+        |f| f.end_seq = f.first_seq,
+        |f| f.end_seq = f.first_seq - 1,
+        |f| f.end_seq = f.first_seq + u64::from(MAX_FRAME_RECORDS) + 1,
+        |f| f.frame = vec![0; MAX_FRAME_BYTES + 1],
     ];
     for (i, change) in cases.into_iter().enumerate() {
-        let mut b = plain(1);
-        change(&mut b);
-        assert_eq!(check_batch(resealed(b)), Verdict::Malformed, "case {i}");
+        let mut f = frame(1);
+        change(&mut f);
+        assert_eq!(check(f.with_check()), Verdict::Malformed, "case {i}");
     }
+    let mut f = frame(1);
+    f.check.pop();
+    assert_eq!(check(f.clone()), Verdict::Malformed, "a short check");
+    f.check.clear();
+    assert_eq!(check(f), Verdict::Malformed, "no check");
 }
 
 #[test]
-fn a_header_that_fails_its_check_is_damage_and_names_what_it_claims() {
-    let damage: [fn(&mut Batch); 8] = [
-        |b| b.first_seq = 10,
-        |b| b.count = 5,
-        |b| b.format_version = 5,
-        |b| b.compression = 1,
-        |b| b.class = 2,
-        |b| b.cursor_seq = Some(0),
-        |b| b.hash[3] ^= 4,
-        |b| b.chain[3] ^= 4,
+fn the_largest_frame_and_the_widest_range_are_looked_at() {
+    let mut f = frame(1);
+    f.end_seq = f.first_seq + u64::from(MAX_FRAME_RECORDS);
+    assert_eq!(
+        quarantined(f.with_check()),
+        QuarantineReason::OuterMismatch,
+        "taken for a frame, and not the range that was signed"
+    );
+    let mut f = frame(1);
+    f.frame = vec![0; MAX_FRAME_BYTES];
+    assert!(matches!(
+        quarantined(f.with_check()),
+        QuarantineReason::Refused(_)
+    ));
+}
+
+#[test]
+fn a_frame_that_fails_its_check_is_damage_and_names_what_it_claims() {
+    let damage: [fn(&mut Frame); 6] = [
+        |f| f.first_seq = 3,
+        |f| f.end_seq += 1,
+        |f| f.class = 2,
+        |f| f.cursor_seq = Some(0),
+        |f| f.chain_after[3] ^= 4,
+        |f| f.frame[3] ^= 4,
     ];
     for change in damage {
-        let mut b = plain(1);
-        change(&mut b);
+        let mut f = frame(1);
+        change(&mut f);
         let expected = Verdict::Damaged {
-            class: Class::from_u32(b.class).unwrap(),
-            first_seq: b.first_seq,
+            class: Class::from_u32(f.class).unwrap(),
+            first_seq: f.first_seq,
         };
-        assert_eq!(check_batch(b), expected);
+        assert_eq!(check(f), expected);
     }
 }
 
 #[test]
-fn a_body_is_read_in_the_order_the_reference_server_reads_it() {
-    // An unknown format is set aside before anything is decompressed or hashed.
-    let mut b = plain(1);
-    b.format_version = 2;
-    b.block[0] ^= 0xff;
-    assert!(matches!(
-        check_batch(resealed(b)),
-        Verdict::Intact {
-            body: Body::UnknownFormat,
-            ..
-        }
-    ));
-    // A count over the limit is refused before anything is decompressed.
-    let mut b = plain(1);
-    b.count = MAX_RECORDS + 1;
-    assert!(matches!(
-        check_batch(resealed(b)),
-        Verdict::Intact {
-            body: Body::Unreadable,
-            ..
-        }
-    ));
+fn a_frame_that_does_not_open_says_why() {
+    let forged = sealed_by(&KeySigner::from_seed([6; 32]), DEVICE, 1);
+    assert_eq!(
+        quarantined(forged),
+        QuarantineReason::Refused(Refusal::BadSignature)
+    );
+    let mut junk = frame(1);
+    junk.frame = vec![0xff; 40];
+    assert_eq!(
+        quarantined(junk.with_check()),
+        QuarantineReason::Refused(Refusal::Malformed)
+    );
 }
 
 #[test]
-fn bytes_that_are_not_what_the_hash_was_taken_over_are_damage() {
-    let raw = encoded(1);
-    let packed = compress(Compression::Zstd, &raw).unwrap();
-    let mut torn = packed.clone();
-    torn.truncate(packed.len() - 2);
-    let mut flipped = raw.clone();
-    let last = flipped.len() - 1;
-    flipped[last] ^= 1;
-    // Torn zstd, zstd marked as plain, a compression that cannot be undone, a flipped byte.
-    for (block, compression) in [(torn, 1), (packed.clone(), 0), (packed, 7), (flipped, 0)] {
-        assert!(matches!(
-            check_batch(batch_of(&raw, block, compression, 1)),
-            Verdict::Intact {
-                body: Body::Damaged,
-                ..
-            }
-        ));
-    }
-}
-
-#[test]
-fn a_block_that_matches_its_hash_and_does_not_hold_its_claim_is_unreadable() {
-    let junk = vec![0xff; 40];
-    assert!(matches!(
-        check_batch(batch_of(&junk, junk.clone(), 0, 1)),
-        Verdict::Intact {
-            body: Body::Unreadable,
-            ..
-        }
-    ));
-    for (held, claimed) in [(3, 1), (3, 2), (2, 3)] {
-        let raw = encoded(held);
-        assert!(
-            matches!(
-                check_batch(batch_of(&raw, raw.clone(), 0, claimed)),
-                Verdict::Intact {
-                    body: Body::Unreadable,
-                    ..
-                }
-            ),
-            "{held} held, {claimed} claimed"
+fn a_header_that_is_not_what_was_sent_is_a_mismatch() {
+    let lies: [fn(&mut Frame); 4] = [
+        |f| f.class = 0,
+        |f| f.first_seq -= 1,
+        |f| f.end_seq += 1,
+        |f| f.chain_after[0] ^= 1,
+    ];
+    for (i, lie) in lies.into_iter().enumerate() {
+        let mut f = frame(1);
+        lie(&mut f);
+        assert_eq!(
+            quarantined(f.with_check()),
+            QuarantineReason::OuterMismatch,
+            "lie {i}"
         );
     }
+    let another = sealed_by(&signer(), [0xd2; 16], 1);
+    assert_eq!(quarantined(another), QuarantineReason::WrongDevice);
 }
 
 #[test]
-fn read_body_is_what_a_store_decodes_its_bytes_with() {
-    let raw = encoded(2);
-    let hash = block_hash(&raw);
-    assert!(matches!(
-        read_body(FRAME_FORMAT, 0, &raw, &hash, 2),
-        Body::Block(_)
-    ));
-    assert_eq!(
-        read_body(FRAME_FORMAT + 1, 0, &raw, &hash, 2),
-        Body::UnknownFormat
-    );
+fn a_frame_is_placed_by_the_mark_and_the_chain_there() {
+    let chain = [1; 32];
+    let at = |first_seq, end_seq, cursor_seq, chain_after| Outer {
+        class: Class::P0,
+        first_seq,
+        end_seq,
+        cursor_seq,
+        chain_after,
+    };
+    for (outer, expected) in [
+        (at(10, 12, 10, [2; 32]), Place::New),
+        (at(15, 16, 10, [2; 32]), Place::New),
+        (at(12, 13, 12, [2; 32]), Place::OutOfOrder),
+        (at(9, 12, 9, [2; 32]), Place::OutOfOrder),
+        (at(9, 12, 10, [2; 32]), Place::Conflict),
+        (at(8, 10, 8, chain), Place::Resend),
+        (at(8, 10, 8, [2; 32]), Place::Conflict),
+        (at(7, 9, 7, [2; 32]), Place::Resend),
+    ] {
+        assert_eq!(place(10, Some(&chain), &outer), expected, "{outer:?}");
+    }
+    assert_eq!(place(10, None, &at(8, 10, 8, [2; 32])), Place::Resend);
 }

@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use sl_proto::artifact::ArtifactKind;
 use sl_proto::ids::Class;
 use sl_proto::wire::{DeviceState, Envelope};
-use sl_server_core::store::{Archived, ArtifactReport, Registration};
+use sl_server_core::store::{Archived, ArtifactReport, FrameRow, Registration};
 use sl_server_core::types::{Alert, Deferred, DeviceKey, Reply, SessionId, StoredBlock};
 
 /// A fault only a server with a commit pipeline has.
@@ -37,10 +37,18 @@ pub trait ProtocolServer {
     fn restore_from_backup(&mut self);
     /// Each stored block of a class once, in the order it first arrived.
     fn stored(&self, device: &DeviceKey, class: Class) -> Cow<'_, [StoredBlock]>;
-    fn stored_hashes(&self, device: &DeviceKey, class: Class) -> Vec<[u8; 16]> {
+    fn stored_hashes(&self, device: &DeviceKey, class: Class) -> Vec<[u8; 32]> {
         self.stored(device, class).iter().map(|b| b.hash).collect()
     }
     fn quarantined(&self, device: &DeviceKey, class: Class) -> usize;
+    /// Every frame of a class taken past the mark, stored or quarantined, in commit order.
+    fn frames(&self, device: &DeviceKey, class: Class) -> Vec<FrameRow>;
+    /// The operator lets a class's quarantined frames go; what that sends to the device's session.
+    fn release_quarantined(
+        &mut self,
+        device: &DeviceKey,
+        class: Class,
+    ) -> Vec<(SessionId, Envelope)>;
     fn committed_next(&self, device: &DeviceKey, class: Class) -> u64;
     /// The device's current epoch: `None` before its first, after it was retired, and for a
     /// device never registered. Marks belong to it, so a change of epoch is the one way
@@ -48,9 +56,9 @@ pub trait ProtocolServer {
     fn epoch(&self, device: &DeviceKey) -> Option<[u8; 16]>;
     /// Every alert raised, in order.
     fn alerts(&self) -> &[Alert];
-    /// Every batch taken past its class's mark, in order.
+    /// Every frame taken past its class's mark, in order.
     fn arrivals(&self) -> &[(DeviceKey, Class)];
-    /// Batches archived after batch number `after`, in commit order: what a decoder reads.
+    /// Frames archived after frame number `after`, in commit order: what a decoder reads.
     /// Only a server with an archive has any; the reference server keeps none.
     fn archive_since(&self, _after: u64) -> Vec<Archived> {
         Vec::new()

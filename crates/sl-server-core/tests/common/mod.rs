@@ -1,21 +1,23 @@
 //! A device's side of a session against the core, written out by hand.
 #![allow(dead_code)]
 use sl_proto::auth::{KeySigner, Signer, auth_message};
-use sl_proto::block::{Block, block_hash, chain_hash};
 use sl_proto::ids::Class;
+use sl_proto::v2::block::Block;
+use sl_proto::v2::frame::ChainHash;
 use sl_proto::value::Value;
-use sl_proto::wire::{Auth, Batch, Body, Cursor, DeviceState, Envelope, Hello, Welcome};
-use sl_server_core::entropy::CounterEntropy;
+use sl_proto::wire::{Auth, Body, Cursor, DeviceState, Envelope, Frame, Hello, Welcome};
+use sl_server_core::entropy::{CounterEntropy, Entropy as _};
 use sl_server_core::machine::{Config, Core, Output};
 use sl_server_core::store::{ArtifactSet, CommitRequest, CommitResult, DeviceRecord, Outcome};
-use sl_server_core::test_identity;
-use sl_server_core::types::{Alert, Lsn, SessionId};
+use sl_server_core::test_identity::{self, SealAs};
+use sl_server_core::types::{Alert, Epoch, Lsn, SessionId};
 
 pub const DEVICE: [u8; 16] = [0xd1; 16];
 pub const HOST: &str = "ingest.sim";
 /// Chain value before a device's first frame.
-pub const START: [u8; 16] = [0; 16];
-pub const GRANT: [u64; 3] = [1_000; 3];
+pub const START: ChainHash = [0; 32];
+/// Room for a few small frames, each charged `MIN_FRAME_CHARGE`.
+pub const GRANT: [u64; 3] = [10_000; 3];
 
 pub fn signer() -> KeySigner {
     KeySigner::from_seed([5; 32])
@@ -78,11 +80,16 @@ pub fn handshake(
         out = core.take_outputs();
     }
     let nonce = challenge_in(&out, sid).expect("a Challenge");
+    auth(core, sid, &nonce);
+    core.take_outputs()
+}
+
+/// The Auth over a Challenge's `nonce`.
+pub fn auth(core: &mut Core, sid: SessionId, nonce: &[u8]) {
     let signature = signer()
-        .sign(&auth_message(&nonce, &DEVICE, HOST, &[0xB1; 32]))
+        .sign(&auth_message(nonce, &DEVICE, HOST, &[0xB1; 32]))
         .to_vec();
     core.on_message(sid, Envelope::of(Body::Auth(Auth { signature })));
-    core.take_outputs()
 }
 
 /// A handshake to an active session: a fresh epoch, if one is asked for, commits at `lsn`.
@@ -199,109 +206,133 @@ pub fn commit_all(core: &mut Core, out: &[Output], lsn: u64) -> Vec<Output> {
     core.take_outputs()
 }
 
-fn sealed(prev: [u8; 16], class: Class, first_seq: u64, block: Block) -> Batch {
-    let mut encoded = Vec::new();
-    block.encode(&mut encoded);
-    let hash = block_hash(&encoded);
-    let count = block.record_count();
-    let mut b = Batch {
+/// The epoch the core gives the first device that connects: the nonce is its entropy's first
+/// draw, and this the second.
+pub fn first_epoch() -> Epoch {
+    let mut entropy = CounterEntropy::default();
+    let (mut nonce, mut epoch) = ([0; 32], [0; 16]);
+    entropy.fill(&mut nonce);
+    entropy.fill(&mut epoch);
+    epoch
+}
+
+fn block_of(first_seq: u64, value: Value) -> Block {
+    let mut block = Block::new(1, 1, 0);
+    block.push_sample(1, None, first_seq, value);
+    block
+}
+
+/// A frame of one sample of `DEVICE` under `epoch`, chained from `prev`.
+pub fn frame_in(epoch: Epoch, prev: ChainHash, class: Class, first_seq: u64, tag: i64) -> Frame {
+    sealed(epoch, prev, class, first_seq, Value::I64(tag))
+}
+
+/// The same of another `device` with the same key.
+pub fn frame_of_device(
+    device: [u8; 16],
+    epoch: Epoch,
+    prev: ChainHash,
+    class: Class,
+    first_seq: u64,
+    tag: i64,
+) -> Frame {
+    let seal_as = SealAs {
+        device,
+        epoch,
+        class,
+        first_seq,
+        chain_before: prev,
+    };
+    let block = block_of(first_seq, Value::I64(tag));
+    test_identity::frame_of(&signer(), &seal_as, &[block])
+}
+
+fn sealed(epoch: Epoch, prev: ChainHash, class: Class, first_seq: u64, value: Value) -> Frame {
+    let seal_as = SealAs {
+        device: DEVICE,
+        epoch,
+        class,
+        first_seq,
+        chain_before: prev,
+    };
+    test_identity::frame_of(&signer(), &seal_as, &[block_of(first_seq, value)])
+}
+
+/// A frame of one sample whose value is `tag`, under `first_epoch`, chained from `prev`.
+pub fn frame(prev: ChainHash, class: Class, first_seq: u64, tag: i64) -> Frame {
+    frame_in(first_epoch(), prev, class, first_seq, tag)
+}
+
+/// A frame of one blob sample of `bytes` bytes, under `first_epoch`.
+pub fn sized(prev: ChainHash, class: Class, first_seq: u64, bytes: usize) -> Frame {
+    let blob = Value::Blob(vec![7; bytes]);
+    sealed(first_epoch(), prev, class, first_seq, blob)
+}
+
+/// `len` bytes that are not a frame, sent as one record: its outer fields are in order.
+pub fn junk(class: Class, first_seq: u64, len: usize) -> Frame {
+    Frame {
         class: class as u32,
         first_seq,
-        count,
-        format_version: 1,
-        compression: 0,
-        hash: hash.to_vec(),
-        block: encoded,
-        chain: chain_hash(&prev, first_seq, count, &hash).to_vec(),
+        end_seq: first_seq + 1,
         cursor_seq: Some(first_seq),
+        chain_after: vec![first_seq as u8 + 1; 32],
+        frame: vec![0xff; len],
         check: Vec::new(),
-    };
-    b.check = b.header_check().to_vec();
-    b
+    }
+    .with_check()
 }
 
-/// A sealed batch of one sample whose value is `tag`, chained from `prev`.
-pub fn batch(prev: [u8; 16], class: Class, first_seq: u64, tag: i64) -> Batch {
-    let mut block = Block::new(1, 1);
-    block.push_sample(1, first_seq, Value::I64(tag));
-    sealed(prev, class, first_seq, block)
+pub fn chain_of(f: &Frame) -> ChainHash {
+    f.chain_after.as_slice().try_into().unwrap()
 }
 
-/// A sealed batch of one blob sample of `bytes` bytes.
-pub fn sized(prev: [u8; 16], class: Class, first_seq: u64, bytes: usize) -> Batch {
-    let mut block = Block::new(1, 1);
-    block.push_sample(1, first_seq, Value::Blob(vec![7; bytes]));
-    sealed(prev, class, first_seq, block)
-}
-
-/// A sealed batch of 40 bytes that are not a block, with their true hash.
-pub fn junk(prev: [u8; 16], class: Class, first_seq: u64, len: usize) -> Batch {
-    let block = vec![0xff; len];
-    let hash = block_hash(&block);
-    let mut b = Batch {
-        class: class as u32,
-        first_seq,
-        count: 1,
-        format_version: 1,
-        compression: 0,
-        hash: hash.to_vec(),
-        block,
-        chain: chain_hash(&prev, first_seq, 1, &hash).to_vec(),
-        cursor_seq: Some(first_seq),
-        check: Vec::new(),
-    };
-    b.check = b.header_check().to_vec();
-    b
-}
-
-/// The batch with its check taken again over the header as it now stands.
-pub fn resealed(mut b: Batch) -> Batch {
-    b.check = b.header_check().to_vec();
-    b
-}
-
-pub fn chain_of(b: &Batch) -> [u8; 16] {
-    b.chain.as_slice().try_into().unwrap()
-}
-
-pub fn send(core: &mut Core, sid: SessionId, b: Batch) -> Vec<Output> {
-    core.on_message(sid, Envelope::of(Body::Batch(b)));
+pub fn send(core: &mut Core, sid: SessionId, f: Frame) -> Vec<Output> {
+    core.on_message(sid, Envelope::of(Body::Frame(f)));
     core.take_outputs()
 }
 
 /// The chain the Welcome `w` states for `class`, or `START` before the class's first frame.
-pub fn welcome_chain(w: &Welcome, class: Class) -> [u8; 16] {
+pub fn welcome_chain(w: &Welcome, class: Class) -> ChainHash {
     w.marks
         .iter()
         .find(|m| m.class == class as u32)
-        .and_then(|m| <[u8; 16]>::try_from(m.chain.as_slice()).ok())
+        .and_then(|m| ChainHash::try_from(m.chain.as_slice()).ok())
         .unwrap_or(START)
 }
 
-/// Send, on `sid`, a one-sample batch at `first_seq` chained from what `w` states.
-pub fn send_batch(
-    core: &mut Core,
-    sid: SessionId,
-    w: &Welcome,
-    class: Class,
-    first_seq: u64,
-) -> Vec<Output> {
-    send(
-        core,
-        sid,
-        batch(welcome_chain(w, class), class, first_seq, first_seq as i64),
+fn frame_for(w: &Welcome, class: Class, first_seq: u64) -> Frame {
+    let epoch = w.epoch.as_slice().try_into().unwrap();
+    frame_in(
+        epoch,
+        welcome_chain(w, class),
+        class,
+        first_seq,
+        first_seq as i64,
     )
 }
 
-/// As `send_batch`, with one byte of the hash flipped after sealing: damaged on the way.
-pub fn send_damaged_batch(
+/// Send, on `sid`, a one-sample frame at `first_seq` under the epoch and from the chain `w` states.
+pub fn send_frame(
     core: &mut Core,
     sid: SessionId,
     w: &Welcome,
     class: Class,
     first_seq: u64,
 ) -> Vec<Output> {
-    let mut b = batch(welcome_chain(w, class), class, first_seq, first_seq as i64);
-    b.hash[0] ^= 1;
-    send(core, sid, b)
+    send(core, sid, frame_for(w, class, first_seq))
+}
+
+/// As `send_frame`, with one byte of the chain flipped after its check was taken: damaged on
+/// the way.
+pub fn send_damaged_frame(
+    core: &mut Core,
+    sid: SessionId,
+    w: &Welcome,
+    class: Class,
+    first_seq: u64,
+) -> Vec<Output> {
+    let mut f = frame_for(w, class, first_seq);
+    f.chain_after[0] ^= 1;
+    send(core, sid, f)
 }

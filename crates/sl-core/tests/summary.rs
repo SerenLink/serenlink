@@ -1,9 +1,9 @@
 //! The recorder's declared-loss summary on format 2: two copies in metadata slots 4 and 5, and
 //! which record carries which gap.
 use proptest::prelude::*;
+use sl_core::gaps::Dated;
 use sl_core::mem_storage::MemStorage;
 use sl_core::storage::Storage;
-use sl_core::gaps::Dated;
 use sl_core::summary::{Carried, MAX_CARRIED, Summary};
 use sl_proto::record::{Gap, GapReason};
 

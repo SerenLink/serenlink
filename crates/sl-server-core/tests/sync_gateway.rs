@@ -1,3 +1,6 @@
+mod common;
+
+use common::{DEVICE, GRANT, HOST, START, chain_of, frame, frame_of_device, junk, signer};
 use sl_server_core::entropy::CounterEntropy;
 use sl_server_core::machine::Config;
 use sl_server_core::mem_store::MemStore;
@@ -5,22 +8,18 @@ use sl_server_core::test_identity;
 use std::borrow::Cow;
 
 use sl_proto::artifact::ArtifactKind;
-use sl_proto::auth::{KeySigner, Signer, auth_message};
-use sl_proto::block::{Block, block_hash, chain_hash};
+use sl_proto::auth::{Signer, auth_message};
 use sl_proto::ids::Class;
-use sl_proto::value::Value;
-use sl_proto::wire::{Auth, Batch, Body, Cursor, DeviceState, Envelope, Hello, Welcome};
+use sl_proto::v2::frame::MAX_FRAME_BYTES;
+use sl_proto::wire::{Auth, Body, Cursor, DeviceState, Envelope, Frame, Hello, Welcome};
 use sl_server_core::store::{
-    Archived, ArtifactReport, CommitRequest, CommitResult, DeviceRecord, Fleet, Registration,
-    Store, StoreError, TestStore,
+    Archived, ArtifactReport, CommitRequest, CommitResult, DeviceRecord, Fleet, FrameRow,
+    Registration, Store, StoreError, TestStore,
 };
 use sl_server_core::sync_gateway::{CommitFault, SyncGateway, Witness};
 use sl_server_core::types::{Alert, DeviceKey, Epoch, Lsn, Reply, SessionId, StoredBlock};
 
-const DEVICE: [u8; 16] = [0xd1; 16];
 const OTHER: [u8; 16] = [0xd2; 16];
-const HOST: &str = "ingest.sim";
-const START: [u8; 16] = [0; 16];
 
 type Gateway = SyncGateway<Probe>;
 
@@ -100,8 +99,12 @@ impl TestStore for Probe {
     fn epoch(&self, device: &DeviceKey) -> Option<Epoch> {
         self.inner.epoch(device)
     }
-    fn batch_rows(&self, device: &DeviceKey, class: Class) -> usize {
-        self.inner.batch_rows(device, class)
+    fn frames(&self, device: &DeviceKey, class: Class) -> Vec<FrameRow> {
+        self.inner.frames(device, class)
+    }
+
+    fn release_quarantined(&mut self, device: &DeviceKey, class: Class) {
+        self.inner.release_quarantined(device, class)
     }
 
     fn archive_since(&self, after: u64) -> Vec<Archived> {
@@ -132,10 +135,6 @@ impl TestStore for Probe {
     }
 }
 
-fn signer() -> KeySigner {
-    KeySigner::from_seed([5; 32])
-}
-
 fn gateway_with(config: Config, witness: Witness) -> Gateway {
     let mut g = SyncGateway::new(
         Probe::default(),
@@ -152,7 +151,7 @@ fn gateway_with(config: Config, witness: Witness) -> Gateway {
 }
 
 fn gateway(witness: Witness) -> Gateway {
-    gateway_with(Config::reference(HOST, [1_000; 3]), witness)
+    gateway_with(Config::reference(HOST, GRANT), witness)
 }
 
 fn hello_as(device: DeviceKey, epoch: &[u8], next_seq: [u64; 3]) -> Envelope {
@@ -217,34 +216,8 @@ fn welcome_of(out: &[Envelope]) -> Welcome {
     }
 }
 
-fn batch(prev: [u8; 16], class: Class, first_seq: u64, tag: i64) -> Batch {
-    let mut block = Block::new(1, 1);
-    block.push_sample(1, first_seq, Value::I64(tag));
-    let mut encoded = Vec::new();
-    block.encode(&mut encoded);
-    let hash = block_hash(&encoded);
-    let mut b = Batch {
-        class: class as u32,
-        first_seq,
-        count: 1,
-        format_version: 1,
-        compression: 0,
-        hash: hash.to_vec(),
-        block: encoded,
-        chain: chain_hash(&prev, first_seq, 1, &hash).to_vec(),
-        cursor_seq: Some(first_seq),
-        check: Vec::new(),
-    };
-    b.check = b.header_check().to_vec();
-    b
-}
-
-fn chain_of(b: &Batch) -> [u8; 16] {
-    b.chain.as_slice().try_into().unwrap()
-}
-
-fn send(g: &mut Gateway, sid: SessionId, b: Batch) -> Reply {
-    g.on_message(sid, Envelope::of(Body::Batch(b)))
+fn send(g: &mut Gateway, sid: SessionId, f: Frame) -> Reply {
+    g.on_message(sid, Envelope::of(Body::Frame(f)))
 }
 
 fn acks(out: &[Envelope]) -> Vec<(u32, u64, u64)> {
@@ -256,15 +229,24 @@ fn acks(out: &[Envelope]) -> Vec<(u32, u64, u64)> {
         .collect()
 }
 
+fn credit_of(out: &[Envelope]) -> Vec<(u32, u64)> {
+    out.iter()
+        .filter_map(|e| match &e.body {
+            Some(Body::Credit(c)) => Some((c.class, c.bytes)),
+            _ => None,
+        })
+        .collect()
+}
+
 #[test]
-fn a_batch_is_stored_committed_and_acknowledged_at_once() {
+fn a_frame_is_stored_committed_and_acknowledged_at_once() {
     let mut g = gateway(Witness::Snapshot);
     let (sid, out) = handshake(&mut g, &[], [0; 3]);
     assert_eq!(welcome_of(&out).epoch.len(), 16);
-    let reply = send(&mut g, sid, batch(START, Class::P0, 0, 1));
+    let reply = send(&mut g, sid, frame(START, Class::P0, 0, 1));
     assert_eq!(acks(&reply.out), [(0, 1, 0)]);
     assert_eq!(g.store().committed_next(&DEVICE, Class::P0), 1);
-    assert_eq!(g.store().batch_rows(&DEVICE, Class::P0), 1);
+    assert_eq!(g.store().frames(&DEVICE, Class::P0).len(), 1);
     assert_eq!(g.arrivals(), [(DEVICE, Class::P0)]);
 }
 
@@ -273,7 +255,7 @@ fn the_never_witness_backs_nothing_up() {
     let mut g = gateway(Witness::Never);
     let (sid, out) = handshake(&mut g, &[], [0; 3]);
     let epoch = welcome_of(&out).epoch;
-    send(&mut g, sid, batch(START, Class::P0, 0, 1));
+    send(&mut g, sid, frame(START, Class::P0, 0, 1));
     assert!(g.advance_backup().is_empty());
     let (_, out) = handshake(&mut g, &epoch, [1, 0, 0]);
     assert_eq!(welcome_of(&out).marks[0].backed_up_next, 0);
@@ -283,7 +265,7 @@ fn the_never_witness_backs_nothing_up() {
 fn the_at_commit_witness_backs_up_what_commits() {
     let mut g = gateway(Witness::AtCommit);
     let (sid, _) = handshake(&mut g, &[], [0; 3]);
-    let reply = send(&mut g, sid, batch(START, Class::P0, 0, 1));
+    let reply = send(&mut g, sid, frame(START, Class::P0, 0, 1));
     assert!(
         acks(&reply.out).contains(&(0, 1, 1)),
         "{:?}",
@@ -296,8 +278,8 @@ fn the_snapshot_witness_is_the_reference_servers_backup() {
     let mut g = gateway(Witness::Snapshot);
     let (sid, out) = handshake(&mut g, &[], [0; 3]);
     let epoch = welcome_of(&out).epoch;
-    let first = batch(START, Class::P0, 0, 1);
-    let second = batch(chain_of(&first), Class::P0, 1, 2);
+    let first = frame(START, Class::P0, 0, 1);
+    let second = frame(chain_of(&first), Class::P0, 1, 2);
     send(&mut g, sid, first);
     let backup = g.advance_backup();
     assert_eq!(backup.len(), 3);
@@ -305,7 +287,7 @@ fn the_snapshot_witness_is_the_reference_servers_backup() {
     send(&mut g, sid, second.clone());
     g.restore_from_backup();
     assert_eq!(g.store().committed_next(&DEVICE, Class::P0), 1);
-    assert!(send(&mut g, sid, batch(chain_of(&second), Class::P0, 2, 3)).close);
+    assert!(send(&mut g, sid, frame(chain_of(&second), Class::P0, 2, 3)).close);
     let (sid, out) = handshake(&mut g, &epoch, [2, 0, 0]);
     let w = welcome_of(&out);
     assert_eq!(
@@ -324,7 +306,7 @@ fn held_commits_answer_only_when_released() {
     let mut g = gateway(Witness::Snapshot);
     let (sid, _) = handshake(&mut g, &[], [0; 3]);
     g.delay_commits(2);
-    let reply = send(&mut g, sid, batch(START, Class::P0, 0, 1));
+    let reply = send(&mut g, sid, frame(START, Class::P0, 0, 1));
     assert!(reply.out.is_empty() && !reply.close);
     assert_eq!(g.store().committed_next(&DEVICE, Class::P0), 0);
     g.tick();
@@ -343,7 +325,7 @@ fn a_reconnect_waits_for_held_commits_before_its_welcome() {
     let (sid, out) = handshake(&mut g, &[], [0; 3]);
     let epoch = welcome_of(&out).epoch;
     g.delay_commits(1);
-    send(&mut g, sid, batch(START, Class::P0, 0, 1));
+    send(&mut g, sid, frame(START, Class::P0, 0, 1));
     let again = g.connect([0xB1; 32]);
     let reply = handshake_on(&mut g, again, &epoch, [1, 0, 0]);
     assert!(
@@ -366,7 +348,7 @@ fn a_failed_commit_closes_the_session_and_nothing_moves() {
         let mut g = gateway(Witness::Snapshot);
         let (sid, out) = handshake(&mut g, &[], [0; 3]);
         let epoch = welcome_of(&out).epoch;
-        let first = batch(START, Class::P0, 0, 1);
+        let first = frame(START, Class::P0, 0, 1);
         g.fail_next_commit(fault);
         let reply = send(&mut g, sid, first.clone());
         assert!(reply.close && reply.out.is_empty(), "{fault:?}");
@@ -387,19 +369,19 @@ fn a_fault_for_another_device_waits_for_a_group_that_holds_it() {
     let (sid, _) = handshake(&mut g, &[], [0; 3]);
     g.fail_next_commit(CommitFault::Device([0xee; 16]));
     assert_eq!(
-        acks(&send(&mut g, sid, batch(START, Class::P0, 0, 1)).out),
+        acks(&send(&mut g, sid, frame(START, Class::P0, 0, 1)).out),
         [(0, 1, 0)]
     );
 }
 
 #[test]
 fn a_crash_after_the_commit_and_before_the_ack_is_answered_by_the_resend() {
-    // The device sends again, the batch ends at the mark with the hash stored
+    // The device sends again, the frame ends at the mark with the hash stored
     // there, and it is acknowledged and not stored again.
     let mut g = gateway(Witness::Snapshot);
     let (sid, out) = handshake(&mut g, &[], [0; 3]);
     let epoch = welcome_of(&out).epoch;
-    let first = batch(START, Class::P0, 0, 1);
+    let first = frame(START, Class::P0, 0, 1);
     g.delay_commits(5);
     send(&mut g, sid, first.clone());
     g.crash(true);
@@ -409,25 +391,25 @@ fn a_crash_after_the_commit_and_before_the_ack_is_answered_by_the_resend() {
         "the commit was on its way and landed"
     );
     assert!(
-        send(&mut g, sid, batch(chain_of(&first), Class::P0, 1, 2)).close,
+        send(&mut g, sid, frame(chain_of(&first), Class::P0, 1, 2)).close,
         "the session died with the process"
     );
     let (sid, out) = handshake(&mut g, &epoch, [1, 0, 0]);
     assert_eq!(welcome_of(&out).marks[0].committed_next, 1);
     assert_eq!(acks(&send(&mut g, sid, first).out), [(0, 1, 0)]);
     assert_eq!(
-        g.store().batch_rows(&DEVICE, Class::P0),
+        g.store().frames(&DEVICE, Class::P0).len(),
         1,
         "and it is not stored again"
     );
 }
 
 #[test]
-fn a_crash_that_loses_the_commit_takes_the_batch_again() {
+fn a_crash_that_loses_the_commit_takes_the_frame_again() {
     let mut g = gateway(Witness::Snapshot);
     let (sid, out) = handshake(&mut g, &[], [0; 3]);
     let epoch = welcome_of(&out).epoch;
-    let first = batch(START, Class::P0, 0, 1);
+    let first = frame(START, Class::P0, 0, 1);
     g.delay_commits(5);
     send(&mut g, sid, first.clone());
     g.crash(false);
@@ -435,7 +417,7 @@ fn a_crash_that_loses_the_commit_takes_the_batch_again() {
     let (sid, out) = handshake(&mut g, &epoch, [1, 0, 0]);
     assert_eq!(welcome_of(&out).marks[0].committed_next, 0);
     assert_eq!(acks(&send(&mut g, sid, first).out), [(0, 1, 0)]);
-    assert_eq!(g.store().batch_rows(&DEVICE, Class::P0), 1);
+    assert_eq!(g.store().frames(&DEVICE, Class::P0).len(), 1);
 }
 
 #[test]
@@ -463,7 +445,7 @@ fn a_state_change_reaches_the_store_and_ends_the_session() {
     let (sid, out) = handshake(&mut g, &[], [0; 3]);
     let epoch = welcome_of(&out).epoch;
     g.set_state(&DEVICE, DeviceState::Hold).unwrap();
-    assert!(send(&mut g, sid, batch(START, Class::P1, 0, 1)).close);
+    assert!(send(&mut g, sid, frame(START, Class::P1, 0, 1)).close);
     let (_, out) = handshake(&mut g, &epoch, [0; 3]);
     assert_eq!(welcome_of(&out).state(), DeviceState::Hold);
     let credited: Vec<u32> = out
@@ -479,15 +461,15 @@ fn a_state_change_reaches_the_store_and_ends_the_session() {
 #[test]
 fn the_clock_reaches_the_core() {
     let mut g = gateway_with(
-        Config::production(HOST, [1_000; 3], test_identity::identity(HOST)),
+        Config::production(HOST, GRANT, test_identity::identity(HOST)),
         Witness::Snapshot,
     );
     g.set_clock(5_000);
     let (sid, out) = handshake(&mut g, &[], [0; 3]);
     let epoch = welcome_of(&out).epoch;
-    let mut bad = batch(START, Class::P0, 0, 1);
-    let last = bad.block.len() - 1;
-    bad.block[last] ^= 1;
+    let mut bad = frame(START, Class::P0, 0, 1);
+    let last = bad.frame.len() - 1;
+    bad.frame[last] ^= 1;
     let mut sid = sid;
     for _ in 0..3 {
         assert!(send(&mut g, sid, bad.clone()).close);
@@ -512,7 +494,7 @@ fn a_restore_after_a_backup_keeps_the_backup_mark() {
     let mut g = gateway(Witness::Snapshot);
     let (sid, out) = handshake(&mut g, &[], [0; 3]);
     let epoch = welcome_of(&out).epoch;
-    send(&mut g, sid, batch(START, Class::P0, 0, 1));
+    send(&mut g, sid, frame(START, Class::P0, 0, 1));
     let backup = g.advance_backup();
     assert_eq!(
         acks(&backup.iter().map(|(_, e)| e.clone()).collect::<Vec<_>>())[0],
@@ -558,7 +540,7 @@ fn under_the_at_commit_witness_a_restore_loses_nothing_a_device_was_told_is_back
     let mut g = gateway(Witness::AtCommit);
     let (sid, out) = handshake(&mut g, &[], [0; 3]);
     let epoch = welcome_of(&out).epoch;
-    assert!(acks(&send(&mut g, sid, batch(START, Class::P0, 0, 1)).out).contains(&(0, 1, 1)));
+    assert!(acks(&send(&mut g, sid, frame(START, Class::P0, 0, 1)).out).contains(&(0, 1, 1)));
     g.restore_from_backup();
     let (_, out) = handshake(&mut g, &epoch, [1, 0, 0]);
     let w = welcome_of(&out);
@@ -577,8 +559,8 @@ fn held_rounds_commit_as_separate_groups_in_order() {
     // Each round the core emits is a transaction of its own, held or not.
     let mut g = gateway(Witness::Snapshot);
     let (sid, _) = handshake(&mut g, &[], [0; 3]);
-    let first = batch(START, Class::P0, 0, 1);
-    let second = batch(chain_of(&first), Class::P0, 1, 2);
+    let first = frame(START, Class::P0, 0, 1);
+    let second = frame(chain_of(&first), Class::P0, 1, 2);
     let before = g.store().current_lsn();
     g.delay_commits(1);
     send(&mut g, sid, first);
@@ -594,7 +576,7 @@ fn a_crash_that_keeps_commits_in_flight_counts_their_arrivals() {
     let mut g = gateway(Witness::Snapshot);
     let (sid, _) = handshake(&mut g, &[], [0; 3]);
     g.delay_commits(5);
-    send(&mut g, sid, batch(START, Class::P0, 0, 1));
+    send(&mut g, sid, frame(START, Class::P0, 0, 1));
     g.crash(true);
     assert_eq!(g.arrivals(), [(DEVICE, Class::P0)]);
 }
@@ -604,8 +586,8 @@ fn a_backup_whose_marks_cannot_be_recorded_announces_nothing_and_keeps_the_last_
     let mut g = gateway(Witness::Snapshot);
     let (sid, out) = handshake(&mut g, &[], [0; 3]);
     let epoch = welcome_of(&out).epoch;
-    let first = batch(START, Class::P0, 0, 1);
-    let second = batch(chain_of(&first), Class::P0, 1, 2);
+    let first = frame(START, Class::P0, 0, 1);
+    let second = frame(chain_of(&first), Class::P0, 1, 2);
     send(&mut g, sid, first);
     assert_eq!(
         acks(
@@ -659,9 +641,9 @@ fn a_failed_backup_restarts_the_process_as_a_crash_that_keeps_its_commits() {
     let (sid, out) = handshake(&mut g, &[], [0; 3]);
     let epoch = welcome_of(&out).epoch;
     g.delay_commits(1);
-    send(&mut g, sid, batch(START, Class::P0, 0, 1));
+    send(&mut g, sid, frame(START, Class::P0, 0, 1));
     g.tick();
-    // The batch's Ack waits in `deferred`; the other device's fresh epoch is held.
+    // The frame's Ack waits in `deferred`; the other device's fresh epoch is held.
     g.delay_commits(5);
     let other = g.connect([0xB1; 32]);
     assert!(
@@ -686,7 +668,7 @@ fn a_failed_backup_restarts_the_process_as_a_crash_that_keeps_its_commits() {
     assert!(g.take_deferred().is_empty());
     assert_eq!(g.store().current_lsn(), lsn, "and was not applied again");
     assert!(
-        send(&mut g, sid, batch(START, Class::P0, 0, 1)).close,
+        send(&mut g, sid, frame(START, Class::P0, 0, 1)).close,
         "the session died with the process"
     );
     let (_, out) = handshake(&mut g, &epoch, [1, 0, 0]);
@@ -709,9 +691,9 @@ fn messages_held_for_a_session_go_out_ahead_of_its_newer_ones() {
     let (sid, out) = handshake(&mut g, &[], [0; 3]);
     let epoch = welcome_of(&out).epoch;
     g.delay_commits(1);
-    send(&mut g, sid, batch(START, Class::P0, 0, 1));
+    send(&mut g, sid, frame(START, Class::P0, 0, 1));
     g.tick();
-    // The Ack and Credit for the held batch wait in `deferred`.
+    // The Ack and Credit for the held frame wait in `deferred`.
     let backup = g.advance_backup();
     let bodies: Vec<_> = backup.iter().map(|(s, e)| (*s, e.clone())).collect();
     assert!(bodies.iter().all(|(s, _)| *s == sid));
@@ -721,12 +703,12 @@ fn messages_held_for_a_session_go_out_ahead_of_its_newer_ones() {
 
     // The same for a reply: the reconnect's Welcome, deferred, comes before the next reply.
     g.delay_commits(1);
-    let first = batch(START, Class::P0, 0, 1);
-    send(&mut g, sid, batch(chain_of(&first), Class::P0, 1, 2));
+    let first = frame(START, Class::P0, 0, 1);
+    send(&mut g, sid, frame(chain_of(&first), Class::P0, 1, 2));
     let again = g.connect([0xB1; 32]);
     handshake_as_on(&mut g, DEVICE, again, &epoch, [2, 0, 0]);
     g.tick();
-    let reply = send(&mut g, again, batch(START, Class::P0, 0, 1));
+    let reply = send(&mut g, again, frame(START, Class::P0, 0, 1));
     assert_eq!(welcome_of(&reply.out).marks[0].committed_next, 2);
     assert!(g.take_deferred().iter().all(|d| d.sid != again));
 }
@@ -741,10 +723,12 @@ fn a_fault_lands_on_the_held_round_it_names_and_no_other() {
         )
         .unwrap();
         let (a, _) = handshake_as(&mut g, DEVICE, &[], [0; 3]);
-        let (b, _) = handshake_as(&mut g, OTHER, &[], [0; 3]);
+        let (b, out) = handshake_as(&mut g, OTHER, &[], [0; 3]);
+        let epoch = welcome_of(&out).epoch.try_into().unwrap();
         g.delay_commits(1);
-        send(&mut g, a, batch(START, Class::P0, 0, 1));
-        send(&mut g, b, batch(START, Class::P0, 0, 1));
+        send(&mut g, a, frame(START, Class::P0, 0, 1));
+        let other = frame_of_device(OTHER, epoch, START, Class::P0, 0, 1);
+        send(&mut g, b, other);
         g.fail_next_commit(fault);
         g.tick();
         let deferred = g.take_deferred();
@@ -769,22 +753,22 @@ fn a_fault_lands_on_the_held_round_it_names_and_no_other() {
 
 #[test]
 fn a_failed_held_round_makes_the_next_one_stale_and_the_device_is_loaded_again() {
-    // The second batch continues from a mark the first never moved; the store
+    // The second frame continues from a mark the first never moved; the store
     // answers it Stale and the core drops its record, so the next Hello loads the device.
     // Eviction is off: what is under test is which failures make the cached record go.
     for rounds in [1, 2] {
         let config = Config {
             idle_evict_ms: None,
-            ..Config::reference(HOST, [1_000; 3])
+            ..Config::reference(HOST, GRANT)
         };
         let mut g = gateway_with(config, Witness::Snapshot);
         let (sid, out) = handshake(&mut g, &[], [0; 3]);
         let epoch = welcome_of(&out).epoch;
-        let first = batch(START, Class::P0, 0, 1);
+        let first = frame(START, Class::P0, 0, 1);
         g.delay_commits(1);
         send(&mut g, sid, first.clone());
         if rounds == 2 {
-            send(&mut g, sid, batch(chain_of(&first), Class::P0, 1, 2));
+            send(&mut g, sid, frame(chain_of(&first), Class::P0, 1, 2));
         }
         g.fail_next_commit(CommitFault::Device(DEVICE));
         g.tick();
@@ -830,7 +814,38 @@ fn registering_another_device_does_not_close_a_live_session() {
         test_identity::registration(&OTHER, signer().public_key(), DeviceState::Active),
     )
     .unwrap();
-    let reply = send(&mut g, sid, batch(START, Class::P0, 0, 1));
+    let reply = send(&mut g, sid, frame(START, Class::P0, 0, 1));
     assert!(!reply.close);
     assert_eq!(acks(&reply.out), [(0, 1, 0)]);
+}
+
+#[test]
+fn a_release_empties_the_quarantine_and_sends_the_withheld_credit() {
+    let config = Config::reference(HOST, GRANT);
+    let quota = config.limits.quarantine_quota;
+    let mut g = gateway_with(config, Witness::Snapshot);
+    let (sid, _) = handshake(&mut g, &[], [0; 3]);
+    // Frames of the largest size that are not frames, until the class has no room for another.
+    let mut seq = 0;
+    let mut withheld = 0;
+    while (seq + 1) * MAX_FRAME_BYTES as u64 <= quota {
+        let reply = send(&mut g, sid, junk(Class::P2, seq, MAX_FRAME_BYTES));
+        assert!(!reply.close, "frame {seq}");
+        let given = credit_of(&reply.out);
+        if given.is_empty() {
+            withheld += MAX_FRAME_BYTES as u64;
+        } else {
+            assert_eq!(given, [(2, MAX_FRAME_BYTES as u64)]);
+        }
+        seq += 1;
+    }
+    assert_eq!(withheld, MAX_FRAME_BYTES as u64, "only the last");
+    assert!(g.release_quarantined(&OTHER, Class::P2).is_empty());
+    let sent = g.release_quarantined(&DEVICE, Class::P2);
+    assert!(sent.iter().all(|(to, _)| *to == sid));
+    let sent: Vec<Envelope> = sent.into_iter().map(|(_, e)| e).collect();
+    assert_eq!(credit_of(&sent), [(2, withheld)]);
+    assert!(g.store().frames(&DEVICE, Class::P2).is_empty());
+    assert_eq!(g.store().committed_next(&DEVICE, Class::P2), seq);
+    assert!(g.release_quarantined(&DEVICE, Class::P2).is_empty());
 }

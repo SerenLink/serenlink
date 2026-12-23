@@ -1,15 +1,18 @@
 mod common;
 
 use common::keys;
-use sl_core::device::{Device, DeviceConfig};
+use sl_core::device::{Device, DeviceConfig, OpenDeviceError};
+use sl_core::framer::Limits;
 use sl_core::mem_sink::MemSink;
 use sl_core::mem_storage::MemStorage;
-use sl_core::recorder::RecorderConfig;
+use sl_core::recorder::{EntryError, RecorderConfig, Restart};
 use sl_core::session::{Phase, SessionError};
 use sl_proto::artifact::ArtifactKind;
 use sl_proto::auth::{KeySigner, Signer as _};
+use sl_proto::compress::Compression;
 use sl_proto::ids::Class;
-use sl_proto::record::{AnchorSource, Define, Kind, TimeAnchor};
+use sl_proto::record::{AnchorSource, GapReason, Kind};
+use sl_proto::v2::block::{Block, Define, Entry, EntryKind, Leap, TimeAnchor};
 use sl_proto::v2::manifest::Manifest;
 use sl_proto::v2::refusal::Refusal;
 use sl_proto::v2::trust::TrustStore;
@@ -27,11 +30,21 @@ fn cfg(boot_id: u32) -> DeviceConfig {
         hostname: "ingest.sim".into(),
         hardware_id: keys::HARDWARE_ID.into(),
         boot_id,
+        restart: Restart::PowerCut,
         running: [0, 1, 1, 0],
         recorder: RecorderConfig::default(),
-        max_batches_per_poll: 32,
+        limits: Limits::default(),
+        compression: Compression::None,
+        max_frames_per_poll: 32,
         control_lane: true,
     }
+}
+
+fn opened() -> Device<MemStorage, MemSink> {
+    let storage = MemStorage::new(1 << 20);
+    Device::open(cfg(1), storage, MemSink::new(), &baseline(), 0)
+        .unwrap()
+        .0
 }
 
 fn def() -> Define {
@@ -43,18 +56,14 @@ fn def() -> Define {
         value_type: ValueType::F64,
         unit: String::new(),
         kind: Kind::Linear,
+        scale: None,
+        heartbeat_ms: 60_000,
     }
 }
 
 #[test]
 fn a_fresh_device_says_hello_with_what_it_runs() {
-    let (mut d, _) = Device::open(
-        cfg(1),
-        MemStorage::new(1 << 20),
-        MemSink::new(),
-        &baseline(),
-    )
-    .unwrap();
+    let mut d = opened();
     assert_eq!(d.phase(), Phase::Disconnected);
     let hello = d.connect([9; 32], 0).expect("a hello");
     let Some(Body::Hello(h)) = hello.body else {
@@ -76,69 +85,116 @@ fn a_fresh_device_says_hello_with_what_it_runs() {
 
 #[test]
 fn sealed_samples_survive_into_parts_and_reopen() {
-    let (mut d, _) = Device::open(
-        cfg(1),
-        MemStorage::new(1 << 20),
-        MemSink::new(),
-        &baseline(),
-    )
-    .unwrap();
-    d.sample(Class::P1, &def(), 10, Value::F64(4.5));
+    let mut d = opened();
+    d.sample(Class::P1, &def(), false, 10, Value::F64(4.5));
     let mut sealed = Vec::new();
     d.flush(20, &mut sealed).unwrap();
     assert_eq!(sealed.len(), 1);
     let end = sealed[0].first_seq + u64::from(sealed[0].count);
     assert_eq!(d.log().next_seq(Class::P1), end);
     let (storage, sink) = d.into_parts();
-    let (d2, recovery) = Device::open(cfg(2), storage, sink, &baseline()).unwrap();
+    let (d2, recovery, sealed) = Device::open(cfg(2), storage, sink, &baseline(), 5).unwrap();
     assert_eq!(recovery.truncated_bytes, [0; 3]);
     assert_eq!(d2.log().next_seq(Class::P1), end);
+    // Ready to record: the time it was off is declared already.
+    assert_eq!(sealed.len(), 1);
+    let first = &d2.log().read_all(Class::P0).unwrap()[0];
+    let gap = Block::decode_bounded(&first.block, 65_536).unwrap().gaps[0];
+    assert_eq!(gap.reason, GapReason::PowerOff);
+    assert_eq!(
+        (gap.from_boot, gap.from_mono_ms, gap.to_mono_ms),
+        (1, 20, 5)
+    );
+}
+
+#[test]
+fn an_update_is_declared_as_one() {
+    let mut d = opened();
+    d.sample(Class::P1, &def(), false, 10, Value::F64(4.5));
+    d.flush(20, &mut Vec::new()).unwrap();
+    let (storage, sink) = d.into_parts();
+    let after = DeviceConfig {
+        restart: Restart::Update,
+        ..cfg(2)
+    };
+    let (d, ..) = Device::open(after, storage, sink, &baseline(), 5).unwrap();
+    let first = &d.log().read_all(Class::P0).unwrap()[0];
+    let gap = Block::decode_bounded(&first.block, 65_536).unwrap().gaps[0];
+    assert_eq!(gap.reason, GapReason::UpdateReboot);
+}
+
+#[test]
+fn a_boot_id_that_does_not_go_up_is_refused_and_the_newest_is_named() {
+    let mut d = Device::open(
+        cfg(7),
+        MemStorage::new(1 << 20),
+        MemSink::new(),
+        &baseline(),
+        0,
+    )
+    .unwrap()
+    .0;
+    d.sample(Class::P1, &def(), false, 10, Value::F64(4.5));
+    d.flush(20, &mut Vec::new()).unwrap();
+    let (storage, _) = d.into_parts();
+    let open = |boot| Device::open(cfg(boot), storage.clone(), MemSink::new(), &baseline(), 0);
+    for boot in [6, 7] {
+        let refused = open(boot).err();
+        assert_eq!(refused, Some(OpenDeviceError::BootId { newest: 7 }));
+    }
+    assert!(open(8).is_ok());
+}
+
+#[test]
+fn an_entry_is_recorded_and_one_the_format_cannot_hold_is_refused() {
+    let mut d = opened();
+    let entry = |text: String| Entry {
+        mono_ms: 1,
+        utc_ms: 2,
+        kind: EntryKind::Note,
+        text,
+        attachments: Vec::new(),
+    };
+    d.entry(entry("engine oil changed".into())).unwrap();
+    let too_long = d.entry(entry("x".repeat(1 << 20)));
+    assert_eq!(too_long, Err(EntryError::TextTooLong));
+    d.flush(20, &mut Vec::new()).unwrap();
+    let first = &d.log().read_all(Class::P0).unwrap()[0];
+    let block = Block::decode_bounded(&first.block, 65_536).unwrap();
+    assert_eq!(block.entries, [entry("engine oil changed".into())]);
 }
 
 #[test]
 fn an_offer_outside_an_active_session_is_the_sessions_and_drops_the_link() {
-    let (mut d, _) = Device::open(
-        cfg(1),
-        MemStorage::new(1 << 20),
-        MemSink::new(),
-        &baseline(),
-    )
-    .unwrap();
+    let mut d = opened();
     d.connect([9; 32], 0).unwrap();
     let offer = Envelope {
         body: Some(Body::Offer(Offer::default())),
     };
     assert_eq!(d.receive(offer, 1), Err(SessionError::Unexpected));
     assert_eq!(d.phase(), Phase::Disconnected);
-    assert!(d.poll().is_empty());
+    assert!(d.poll(0).is_empty());
 }
 
 #[test]
 fn a_device_without_a_control_lane_sends_offers_to_the_session() {
     let mut c = cfg(1);
     c.control_lane = false;
-    let (mut d, _) =
-        Device::open(c, MemStorage::new(1 << 20), MemSink::new(), &baseline()).unwrap();
+    let storage = MemStorage::new(1 << 20);
+    let (mut d, ..) = Device::open(c, storage, MemSink::new(), &baseline(), 0).unwrap();
     assert!(!d.config().control_lane);
-    assert!(d.poll().is_empty());
+    assert!(d.poll(0).is_empty());
 }
 
 #[test]
 fn the_public_key_is_the_seeds() {
-    let (d, _) = Device::open(
-        cfg(1),
-        MemStorage::new(1 << 20),
-        MemSink::new(),
-        &baseline(),
-    )
-    .unwrap();
+    let d = opened();
     assert_eq!(d.public_key(), KeySigner::from_seed([4; 32]).public_key());
 }
 
 /// A device in an active session, its store fresh until `keys::FRESH_UNTIL_MS`.
 fn active() -> Device<MemStorage, MemSink> {
-    let storage = MemStorage::new(1 << 20);
-    let (mut d, _) = Device::open(cfg(1), storage, MemSink::new(), &baseline()).unwrap();
+    let mut d = opened();
     let (binding, nonce) = ([9; 32], [7; 32]);
     d.connect(binding, 0).unwrap();
     let id = keys::identity(1, "ingest.sim", &keys::RELEASE);
@@ -172,6 +228,8 @@ fn anchor(mono_ms: u64, utc_ms: u64, source: AnchorSource) -> TimeAnchor {
         utc_ms,
         source,
         quality: 1,
+        valid: true,
+        leap: Leap::None,
     }
 }
 
@@ -182,7 +240,7 @@ fn offered_tables(d: &mut Device<MemStorage, MemSink>, now_ms: u64) -> Option<u3
     let signed = vec![keys::sign_manifest(&m, &[keys::RELEASE])];
     let offer = Envelope::of(Body::Offer(Offer { signed }));
     assert_eq!(d.receive(offer, now_ms), Ok(vec![]));
-    let out = d.poll();
+    let out = d.poll(0);
     match &out[..] {
         [
             Envelope {
@@ -245,6 +303,29 @@ fn the_latest_gnss_anchor_tells_the_time() {
 }
 
 #[test]
+fn an_anchor_its_receiver_does_not_call_valid_tells_no_time() {
+    let mut d = active();
+    let no_fix = TimeAnchor {
+        valid: false,
+        ..anchor(1_000, keys::FRESH_UNTIL_MS + 1, AnchorSource::Gnss)
+    };
+    d.anchor(no_fix);
+    assert_eq!(d.trust_is_stale(1_000), None);
+    d.anchor(anchor(500, 5, AnchorSource::Gnss));
+    d.anchor(no_fix);
+    assert_eq!(
+        d.trust_is_stale(1_000),
+        Some(false),
+        "the valid one is kept"
+    );
+    // It is recorded all the same, for whoever reads the data to judge.
+    d.flush(2_000, &mut Vec::new()).unwrap();
+    let first = &d.log().read_all(Class::P0).unwrap()[0];
+    let block = Block::decode_bounded(&first.block, 65_536).unwrap();
+    assert_eq!(block.anchors.iter().filter(|a| !a.valid).count(), 2);
+}
+
+#[test]
 fn a_stale_trust_store_is_reported_and_still_used() {
     let mut d = active();
     assert_eq!(d.trust_is_stale(10), None);
@@ -271,7 +352,7 @@ fn a_manifest_for_other_hardware_is_refused() {
     let signed = vec![keys::sign_manifest(&m, &[keys::RELEASE])];
     d.receive(Envelope::of(Body::Offer(Offer { signed })), 0)
         .unwrap();
-    let out = d.poll();
+    let out = d.poll(0);
     let Some(Body::Report(r)) = &out[0].body else {
         panic!("{out:?}");
     };

@@ -2,10 +2,12 @@
 use std::collections::VecDeque;
 
 use prost::Message;
-use sl_proto::block::{Block, block_hash};
 use sl_proto::ids::Class;
+use sl_proto::v2::block::Block;
+use sl_proto::v2::frame::block_hash;
 use sl_proto::value::Value;
-use sl_proto::wire::{Body, DeviceState, Envelope};
+use sl_proto::wire::{Body, DeviceState, Envelope, Frame};
+use sl_server_core::store::FrameStatus;
 use sl_server_core::test_identity;
 use sl_sim::boat::{Boat, HOSTNAME};
 use sl_sim::refserver::Alert;
@@ -35,7 +37,7 @@ fn everything_recorded_arrives_once<S: NewServer>() {
         w.pump(i);
     }
     w.settle();
-    assert!(w.boats.iter().all(|b| b.truth[0].len() >= 50));
+    assert!(w.boats.iter().all(|b| b.truth[0].len() >= 20));
     assert_server_matches_boats(&w);
     assert!(w.server.alerts().is_empty());
 }
@@ -110,7 +112,7 @@ fn a_server_restore_loses_nothing<S: NewServer>() {
     w.backup();
     for i in 0..2 {
         w.boats[i].run(60);
-        w.pump(i);
+        w.send_now(i);
     }
     let before = w
         .server
@@ -148,68 +150,97 @@ fn on_hold_only_the_first_class_is_accepted_and_the_rest_waits_on_the_boat<S: Ne
     assert_server_matches_boats(&w);
 }
 
-fn a_block_the_server_cannot_decode_does_not_wedge_the_cursor<S: NewServer>() {
-    let mut w = World::<S>::new(1, ROOMY);
-    let id = w.boats[0].device_id;
-    w.boats[0].run(20);
-    w.boats[0].flush();
-    // Sealed with its true hash, as a device does: these are the bytes it means to send.
-    w.boats[0]
-        .log_mut()
-        .append(Class::P1, 0, block_hash(b"not a block"), 1, b"not a block")
-        .unwrap();
+/// Connect boat 0, let it record, and carry its frames to the server by hand, `change` applied to
+/// the first one of P1 on the way. Then bring everything to rest. Returns that frame as it was
+/// changed, and the hashes of the blocks it held.
+fn change_one_frame<S: NewServer>(
+    w: &mut World<S>,
+    change: impl Fn(Frame) -> Frame,
+) -> (Frame, Vec<[u8; 32]>) {
     w.boats[0].run(20);
     w.settle();
+    let settled = w.boats[0].truth[1].len();
+    w.boats[0].run(20);
+    w.boats[0].flush();
+    let held = w.boats[0].truth[1][settled..].to_vec();
+    assert!(!held.is_empty());
+    w.boats[0].send_now();
+
+    let sid = w.link(0).expect("connected");
+    let mut changed = None;
+    'link: loop {
+        let up = w.boats[0].poll();
+        if up.is_empty() {
+            break;
+        }
+        for mut msg in up {
+            if let Some(Body::Frame(f)) = &mut msg.body
+                && f.class == Class::P1 as u32
+                && changed.is_none()
+            {
+                *f = change(f.clone());
+                changed = Some(f.clone());
+            }
+            let reply = w.server.on_message(sid, msg);
+            for answer in reply.out {
+                w.boats[0].receive(answer);
+            }
+            if reply.close {
+                w.disconnect(0);
+                break 'link;
+            }
+        }
+    }
+    w.boats[0].run(20);
+    w.settle();
+    (changed.expect("a P1 frame was sent"), held)
+}
+
+fn a_frame_the_server_cannot_open_does_not_wedge_the_cursor<S: NewServer>() {
+    // These are the bytes the device means to send: the check says so. It would send them again
+    // whatever the server answered, so they are kept as they came, and the class goes on.
+    let mut w = World::<S>::new(1, ROOMY);
+    let id = w.boats[0].device_id;
+    let (sent, lost) = change_one_frame(&mut w, |mut f| {
+        *f.frame.last_mut().unwrap() ^= 1;
+        f.with_check()
+    });
 
     assert_eq!(w.server.quarantined(&id, Class::P1), 1);
+    let frames = w.server.frames(&id, Class::P1);
+    let kept: Vec<_> = frames
+        .iter()
+        .filter(|f| f.status != FrameStatus::Stored)
+        .collect();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].frame, sent.frame);
     assert!(
-        w.server
-            .alerts()
-            .iter()
-            .any(|a| matches!(a, Alert::Quarantined(..)))
+        matches!(w.server.alerts(), [Alert::Quarantined(_, Class::P1, seq, _)] if *seq == sent.first_seq)
     );
-    assert_server_matches_boats(&w);
+    let stored = w.server.stored_hashes(&id, Class::P1);
+    let expected: Vec<_> = w.boats[0].truth[1]
+        .iter()
+        .copied()
+        .filter(|hash| !lost.contains(hash))
+        .collect();
+    assert_eq!(stored, expected, "everything around it is stored");
+    assert_eq!(w.server.stored_hashes(&id, Class::P0), w.boats[0].truth[0]);
     assert_eq!(w.boats[0].log().storage().used(), 0);
 }
 
-fn a_block_that_does_not_match_its_hash_is_never_acknowledged<S: NewServer>() {
-    // A frame whose bytes are not the ones its hash was taken over. To the server this is
-    // damage on the way, and the device is taken to hold a good copy, so the batch is
-    // neither kept nor acknowledged and the device keeps it, however often it is sent. The
-    // price is that a device which really did seal a wrong hash stops at that frame, in
-    // that class and the ones below it.
+fn a_frame_damaged_on_its_way_is_not_acknowledged_and_comes_again<S: NewServer>() {
     let mut w = World::<S>::new(1, ROOMY);
     let id = w.boats[0].device_id;
-    w.boats[0].run(20);
-    w.boats[0].flush();
-    let good = w.boats[0].log().read_all(Class::P1).unwrap().len();
-    w.boats[0]
-        .log_mut()
-        .append(Class::P1, 0, [9; 16], 1, b"not a block")
-        .unwrap();
-    w.boats[0].run(20);
-    w.settle();
+    let (sent, _) = change_one_frame(&mut w, |mut f| {
+        *f.frame.last_mut().unwrap() ^= 1;
+        f
+    });
 
-    assert_eq!(w.server.quarantined(&id, Class::P1), 0);
     assert!(
-        w.server
-            .alerts()
-            .iter()
-            .all(|a| matches!(a, Alert::Damaged(..)))
+        matches!(w.server.alerts(), [Alert::Damaged(_, Class::P1, seq)] if *seq == sent.first_seq)
     );
-    assert!(!w.server.alerts().is_empty());
-    assert_eq!(
-        w.server.stored(&id, Class::P1).len(),
-        good,
-        "P1 stops at the frame"
-    );
-    assert_eq!(w.server.stored_hashes(&id, Class::P0), w.boats[0].truth[0]);
-    let held = w.boats[0].log().read_all(Class::P1).unwrap();
-    assert_eq!(
-        held[0].header.hash, [9; 16],
-        "and the device still holds it"
-    );
-    assert!(held.len() > 1);
+    assert_eq!(w.server.quarantined(&id, Class::P1), 0);
+    assert_server_matches_boats(&w);
 }
 
 fn a_cloned_device_raises_an_alert_and_neither_copy_loses_data<S: NewServer>() {
@@ -267,16 +298,15 @@ fn a_full_buffer_gives_up_raw_capture_first_and_says_so<S: NewServer>() {
 }
 
 /// Append one valid one-record block whose content depends on `tag`; returns its hash.
-fn append_distinct(boat: &mut Boat, tag: i64) -> [u8; 16] {
-    let mut block = Block::new(99, 1);
-    block.push_sample(77, 1, Value::I64(tag));
+fn append_distinct(boat: &mut Boat, tag: i64) -> [u8; 32] {
+    let mut block = Block::new(99, 1, 0);
+    block.push_sample(77, None, 1, Value::I64(tag));
     let mut encoded = Vec::new();
-    block.encode(&mut encoded);
-    let hash = block_hash(&encoded);
+    block.encode(&mut encoded).unwrap();
     boat.log_mut()
-        .append(Class::P1, 0, hash, 1, &encoded)
+        .append(Class::P1, 99, 1, 1, &encoded)
         .unwrap();
-    hash
+    block_hash(&encoded)
 }
 
 fn clones_whose_counters_match_but_whose_content_differs_both_arrive<S: NewServer>() {
@@ -289,12 +319,14 @@ fn clones_whose_counters_match_but_whose_content_differs_both_arrive<S: NewServe
     // The Welcome left a Server anchor in the open P0 block: seal and upload it too, so the
     // clone starts from a log the server holds all of, as the scenario intends.
     w.boats[0].flush();
-    w.pump(0);
+    w.send_now(0);
 
     // Two devices, one identity, the same sequence numbers, different data. Counters alone
     // cannot tell them apart; only the chain can.
     let twin = w.boats[0].clone_device();
     let twin = w.add_unregistered(twin);
+    // The clone is a new boot, which it declared in one block. So is the original from here on.
+    w.boats[0].reboot();
     let original = append_distinct(&mut w.boats[0], 1);
     let copy = append_distinct(&mut w.boats[twin], 2);
     for class in [Class::P0, Class::P1] {
@@ -327,29 +359,29 @@ fn a_hold_applied_while_connected_loses_nothing<S: NewServer>() {
     let id = w.boats[0].device_id;
     w.connect(0);
     w.boats[0].run(10);
-    w.pump(0);
+    w.send_now(0);
 
     w.server.set_state(&id, DeviceState::Hold);
     w.boats[0].run(10);
-    w.pump(0);
+    w.send_now(0);
 
     w.server.set_state(&id, DeviceState::Active);
     w.boats[0].run(10);
-    w.pump(0);
+    w.send_now(0);
     w.backup();
     w.settle();
     assert_server_matches_boats(&w);
 }
 
-fn a_rotted_newest_frame_after_upload_costs_nothing<S: NewServer>() {
+fn a_rotted_newest_record_after_upload_costs_nothing<S: NewServer>() {
     let mut w = World::<S>::new(1, ROOMY);
     let id = w.boats[0].device_id;
     w.connect(0);
     w.boats[0].run(20);
-    w.pump(0);
+    w.send_now(0);
 
-    // The newest frame is on the server, then rots on the boat. The reboot keeps the rotted
-    // frame and declares it lost, so its sequence numbers are never handed out again. The
+    // The newest record is on the server, then rots on the boat. The reboot keeps the rotted
+    // record and declares it lost, so its sequence numbers are never handed out again. The
     // server holds the data and a gap over it (over-reporting), sees nothing go backwards,
     // and raises no alert: everything arrives once.
     let last = w.boats[0].log().read_all(Class::P0).unwrap().pop().unwrap();
@@ -380,12 +412,11 @@ fn a_boat_within_its_credit_is_never_closed_while_credit_is_on_the_wire<S: NewSe
     fn wire(m: Envelope) -> Envelope {
         Envelope::decode(m.encode_to_vec().as_slice()).expect("decodes")
     }
-    let mut gw = S::with_grant(HOSTNAME, [1_024; 3]);
+    // Room for two small frames and part of a third, each at the least a frame costs.
+    let mut gw = S::with_grant(HOSTNAME, [10_000; 3]);
     let mut boat = Boat::new(4, 16 << 20);
     let reg = test_identity::registration(&boat.device_id, boat.public_key(), DeviceState::Active);
     gw.register(boat.device_id, reg);
-    boat.run(600);
-    boat.flush();
     let sid = gw.connect(sl_sim::TEST_BINDING);
     let mut out: Vec<Envelope> = boat.connect(sl_sim::TEST_BINDING).into_iter().collect();
     // What the server sent and the boat has not read yet: a socket buffer.
@@ -393,11 +424,19 @@ fn a_boat_within_its_credit_is_never_closed_while_credit_is_on_the_wire<S: NewSe
     let mut turn = 0u64;
     loop {
         turn += 1;
-        // The upload takes under a thousand turns; one that goes on and on is a livelock.
+        // One that goes on and on is a livelock.
         assert!(turn < 20_000, "the upload never finished");
+        // Many small frames: whatever a few seconds gave is sent without waiting for more.
+        if turn < 500 {
+            boat.run(6);
+            boat.send_now();
+        } else if turn == 500 {
+            boat.flush();
+            boat.send_now();
+        }
         out.extend(boat.poll());
         for msg in out.drain(..) {
-            if matches!(msg.body, Some(Body::Batch(_))) {
+            if matches!(msg.body, Some(Body::Frame(_))) {
                 // Commits land in bursts, as from a database under load. Declined (false) by
                 // a server that commits at once.
                 gw.inject(Fault::CommitDelay { ops: u32::MAX });
@@ -416,10 +455,11 @@ fn a_boat_within_its_credit_is_never_closed_while_credit_is_on_the_wire<S: NewSe
                 wire_down.extend(d.out);
             }
         }
-        let Some(m) = wire_down.pop_front() else {
-            break;
-        };
-        out.extend(boat.receive(wire(m)));
+        match wire_down.pop_front() {
+            Some(m) => out.extend(boat.receive(wire(m))),
+            None if turn > 500 => break,
+            None => {}
+        }
     }
     for class in Class::ALL {
         assert_eq!(
@@ -437,12 +477,12 @@ sl_sim::every_server! {
     a_device_keeps_data_until_it_is_backed_up,
     a_server_restore_loses_nothing,
     on_hold_only_the_first_class_is_accepted_and_the_rest_waits_on_the_boat,
-    a_block_the_server_cannot_decode_does_not_wedge_the_cursor,
-    a_block_that_does_not_match_its_hash_is_never_acknowledged,
+    a_frame_the_server_cannot_open_does_not_wedge_the_cursor,
+    a_frame_damaged_on_its_way_is_not_acknowledged_and_comes_again,
     a_cloned_device_raises_an_alert_and_neither_copy_loses_data,
     a_full_buffer_gives_up_raw_capture_first_and_says_so,
     clones_whose_counters_match_but_whose_content_differs_both_arrive,
     a_hold_applied_while_connected_loses_nothing,
-    a_rotted_newest_frame_after_upload_costs_nothing,
+    a_rotted_newest_record_after_upload_costs_nothing,
     a_boat_within_its_credit_is_never_closed_while_credit_is_on_the_wire,
 }

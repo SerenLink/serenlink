@@ -20,8 +20,8 @@ use crate::changes::{Changes, UNSEALED};
 use crate::gaps::{Dated, MAX_LOSS_GAPS, MAX_OUTAGES, by_block, merge};
 use crate::log::{DECLARATION_RESERVE, DurableLog, LostRange, RecordRef, Recovery};
 use crate::record::{MAX_RECORD_BLOCK, OVERHEAD};
-use crate::summary::Summary;
 use crate::storage::{Storage, StorageError};
+use crate::summary::Summary;
 
 /// Most bytes of a declaration block's fixed fields, and of one gap in it.
 const DECLARATION_HEAD: usize = 30;

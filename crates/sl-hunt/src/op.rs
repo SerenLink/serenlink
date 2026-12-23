@@ -4,6 +4,7 @@
 //! shrunk scenario prints as a test.
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
+use sl_proto::wire::MIN_FRAME_CHARGE;
 
 /// Direction of a link queue.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -246,7 +247,7 @@ pub enum Profile {
     /// `UnexpectedAlert` is checked. Run it with `--server gateway`; parsed as `gateway-quiet`.
     GatewayQuiet,
     /// Credits in flight (`SlowRead`) over long offline recording, with delayed commits and
-    /// link cuts, a small grant, and nothing that may make an honest batch unacceptable, so
+    /// link cuts, a small grant, and nothing that may make an honest frame unacceptable, so
     /// `CreditClose` is checked. Run it with `--server gateway`. Numbered 9, not 8: a profile's
     /// number is part of its seeds (`generate`), and number 8 is retired.
     Credit = 9,
@@ -315,8 +316,9 @@ pub struct Scenario {
 
 /// Upload allowance the server grants per class at the start of a session.
 pub const GRANT: [u64; 3] = [64 * 1024; 3];
-/// The credit profile's allowance per class.
-pub const CREDIT_GRANT: u64 = 1024;
+/// The credit profile's allowance per class: two frames of the least a frame is charged, so that
+/// a device runs it down within a poll.
+pub const CREDIT_GRANT: u64 = 2 * MIN_FRAME_CHARGE;
 
 /// Most devices a scenario may reach through `CloneDevice`.
 pub const MAX_DEVICES: usize = 6;
@@ -448,7 +450,9 @@ pub fn generate(profile: Profile, seed: u64, opts: &GenOptions) -> Scenario {
         _ => 3,
     });
     let capacity = opts.capacity.unwrap_or_else(|| match profile {
-        Profile::Storage => [4 << 10, 16 << 10, 64 << 10, 64 << 20][rng.gen_range(0..4)],
+        // Declarations keep 1.5 KiB of a log for themselves and a record costs 155 bytes, so the
+        // smallest still has room for a few records.
+        Profile::Storage => [6 << 10, 16 << 10, 64 << 10, 64 << 20][rng.gen_range(0..4)],
         Profile::Everything => [16 << 10, 64 << 20][rng.gen_range(0..2)],
         _ => 64 << 20,
     });

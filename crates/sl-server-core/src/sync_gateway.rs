@@ -93,7 +93,7 @@ impl<S: Store> SyncGateway<S> {
         &self.alerts
     }
 
-    /// Every batch committed past its class's mark, in commit order.
+    /// Every frame committed past its class's mark, in commit order.
     pub fn arrivals(&self) -> &[(DeviceKey, Class)] {
         &self.arrivals
     }
@@ -366,11 +366,11 @@ impl<S: Store> SyncGateway<S> {
         }
     }
 
-    /// Record the group's committed batches; returns the newest position one committed at.
+    /// Record the group's committed frames; returns the newest position one committed at.
     fn count_arrivals(&mut self, group: &[CommitRequest], results: &[CommitResult]) -> Option<Lsn> {
         let mut newest = None;
         for (request, result) in group.iter().zip(results) {
-            if let (CommitKind::Batch { row, .. }, Outcome::Committed { lsn }) =
+            if let (CommitKind::Frame { row, .. }, Outcome::Committed { lsn }) =
                 (&request.kind, result.outcome)
             {
                 self.arrivals.push((request.device, row.class));
@@ -420,6 +420,48 @@ impl<S: TestStore> SyncGateway<S> {
         Ok(())
     }
 
+    /// Drop every quarantined frame the store keeps of the class, then tell the core what is
+    /// left. Returns the Credits that had been withheld, behind what was already waiting for
+    /// their sessions.
+    pub fn release_quarantined(
+        &mut self,
+        device: &DeviceKey,
+        class: Class,
+    ) -> Vec<(SessionId, Envelope)> {
+        self.store.release_quarantined(device, class);
+        // A device the store cannot read now is loaded, with its count, at its next Hello.
+        if let Ok(Some(record)) = self.store.load_device(device, u64::MAX) {
+            self.core
+                .on_quarantine_released(device, record.quarantined_bytes);
+        }
+        let routed = self.drive();
+        self.collect(routed)
+    }
+
+    /// The messages in `routed`, each session's behind what already waited for it; closes wait
+    /// in `deferred`.
+    fn collect(&mut self, routed: Vec<Routed>) -> Vec<(SessionId, Envelope)> {
+        let mut out = Vec::new();
+        let mut drained = Vec::new();
+        for routed in routed {
+            match routed {
+                Routed::Send(sid, msg) => {
+                    if !drained.contains(&sid) {
+                        drained.push(sid);
+                        let (earlier, closed) = self.take_deferred_for(sid);
+                        out.extend(earlier.into_iter().map(|m| (sid, m)));
+                        if closed {
+                            self.defer(sid, None);
+                        }
+                    }
+                    out.push((sid, msg));
+                }
+                Routed::Close(sid) => self.defer(sid, None),
+            }
+        }
+        out
+    }
+
     /// The server finishes a backup: under `Snapshot`, everything committed is archived and
     /// active sessions hear it. Returns those Acks.
     ///
@@ -449,23 +491,7 @@ impl<S: TestStore> SyncGateway<S> {
                 self.crash(true);
                 return Vec::new();
             }
-            let mut drained = Vec::new();
-            for routed in routed {
-                match routed {
-                    Routed::Send(sid, msg) => {
-                        if !drained.contains(&sid) {
-                            drained.push(sid);
-                            let (earlier, closed) = self.take_deferred_for(sid);
-                            acks.extend(earlier.into_iter().map(|m| (sid, m)));
-                            if closed {
-                                self.defer(sid, None);
-                            }
-                        }
-                        acks.push((sid, msg));
-                    }
-                    Routed::Close(sid) => self.defer(sid, None),
-                }
-            }
+            acks = self.collect(routed);
         }
         self.store.snapshot();
         acks

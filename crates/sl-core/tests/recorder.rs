@@ -4,10 +4,10 @@ mod common;
 
 use common::rig::*;
 use proptest::prelude::*;
-use sl_core::mem_storage::MemStorage;
-use sl_core::storage::{Storage, StorageError};
 use sl_core::log::{DECLARATION_RESERVE, DurableLog, LostRange, Recovery};
+use sl_core::mem_storage::MemStorage;
 use sl_core::recorder::{EntryError, Recorder, RecorderConfig, Restart, Sealed};
+use sl_core::storage::{Storage, StorageError};
 use sl_proto::ids::Class;
 use sl_proto::record::{AnchorSource, Gap, GapReason};
 use sl_proto::v2::block::{Define, Entry, Leap, MAX_ATTACHMENTS, MAX_BLOB, TimeAnchor};
