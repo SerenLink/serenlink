@@ -30,8 +30,9 @@ pub struct Snapshot {
     /// mark check in `Oracle::observe` for what that relies on.
     pub epochs: BTreeMap<DevKey, Option<[u8; 16]>>,
     /// Blocks in the frames the server keeps in quarantine, for those that open under their
-    /// device's key: the server has the bytes, though none of them is `stored`. A whole frame of
-    /// an earlier epoch, played again into a new one, ends here.
+    /// device's key and are not of its current epoch: the server has the bytes, though none of
+    /// them is `stored`. A whole frame of an earlier epoch, played again into a new one, ends
+    /// here.
     /// Looked at only after the heal: until then they are not `stored`.
     pub quarantined: BTreeMap<DevKey, [Vec<BlockKey>; 3]>,
     pub alerts: usize,
