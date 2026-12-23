@@ -131,6 +131,7 @@ fn body() -> impl Strategy<Value = Body> {
                         })
                         .collect(),
                     check,
+                    ..Default::default()
                 };
                 Body::Welcome(if honest {
                     welcome.with_check()
@@ -191,6 +192,7 @@ fn body() -> impl Strategy<Value = Body> {
             config_version: 0,
             table_version: 0,
             trust_version: 0,
+            ..Default::default()
         })),
         bytes(80).prop_map(|signature| Body::Auth(Auth { signature })),
     ]
@@ -261,6 +263,7 @@ fn active_session(log: &mut DurableLog<MemStorage>) -> Session<KeySigner> {
                 epoch: vec![5; 16],
                 marks: Vec::new(),
                 check: Vec::new(),
+                ..Default::default()
             }
             .with_check(),
         )),
@@ -288,6 +291,7 @@ fn active_server() -> (RefServer, SessionId) {
         config_version: 1,
         table_version: 1,
         trust_version: 1,
+        ..Default::default()
     };
     let reply = server.on_message(sid, Envelope::of(Body::Hello(hello)));
     let Some(Body::Challenge(c)) = &reply.out[0].body else {

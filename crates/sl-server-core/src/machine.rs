@@ -1214,6 +1214,7 @@ impl Core {
             epoch: dev.epoch.unwrap_or_default().to_vec(),
             marks,
             check: Vec::new(),
+            ..Default::default()
         }
         .with_check();
         self.out
@@ -1835,6 +1836,7 @@ fn wanted(artifacts: &ArtifactSet, fleet: &ArtifactSet, versions: &[u32; 4]) -> 
 fn offer(set: &ArtifactSet) -> Envelope {
     Envelope::of(Body::Offer(Offer {
         manifests: set.values().cloned().collect(),
+        ..Default::default()
     }))
 }
 

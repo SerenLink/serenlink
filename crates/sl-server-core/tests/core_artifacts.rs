@@ -178,7 +178,8 @@ fn the_offer_follows_the_welcome_and_skips_what_the_hello_runs() {
     assert_eq!(
         out[4..],
         [Body::Offer(Offer {
-            manifests: vec![firmware]
+            manifests: vec![firmware],
+            ..Default::default()
         })]
     );
 }
@@ -195,7 +196,8 @@ fn a_pin_overrides_the_fleet() {
     assert_eq!(
         offers(&out),
         [Offer {
-            manifests: vec![old]
+            manifests: vec![old],
+            ..Default::default()
         }]
     );
     // Another device follows the fleet.
@@ -214,7 +216,8 @@ fn configuration_is_per_device() {
     assert_eq!(
         offers(&out),
         [Offer {
-            manifests: vec![cfg]
+            manifests: vec![cfg],
+            ..Default::default()
         }]
     );
     let (_, out) = session_as(&mut g, OTHER, [0; 4]);
@@ -235,7 +238,8 @@ fn the_offer_holds_every_kind_in_kind_order() {
     assert_eq!(
         offers(&out),
         [Offer {
-            manifests: vec![cfg, tables, firmware, trust]
+            manifests: vec![cfg, tables, firmware, trust],
+            ..Default::default()
         }]
     );
 }
@@ -249,7 +253,8 @@ fn a_fleet_change_reoffers_mid_session() {
     assert_eq!(
         deferred_offers(&mut g, sid),
         [Offer {
-            manifests: vec![firmware]
+            manifests: vec![firmware],
+            ..Default::default()
         }]
     );
     // The same set again is not offered again.
@@ -270,7 +275,8 @@ fn a_pin_change_reoffers_mid_session() {
     assert_eq!(
         deferred_offers(&mut g, sid),
         [Offer {
-            manifests: vec![old]
+            manifests: vec![old],
+            ..Default::default()
         }]
     );
 }
@@ -289,7 +295,8 @@ fn an_applied_report_raises_what_the_session_runs() {
     assert_eq!(
         offers(&out),
         [Offer {
-            manifests: vec![pinned]
+            manifests: vec![pinned],
+            ..Default::default()
         }]
     );
 
@@ -312,7 +319,13 @@ fn an_applied_report_raises_what_the_session_runs() {
     // Back to the fleet default, version 3: older than what runs, so not offered.
     g.set_device_artifact(&DEVICE, ArtifactKind::Tables, None)
         .unwrap();
-    assert_eq!(deferred_offers(&mut g, sid), [Offer { manifests: vec![] }]);
+    assert_eq!(
+        deferred_offers(&mut g, sid),
+        [Offer {
+            manifests: vec![],
+            ..Default::default()
+        }]
+    );
 }
 
 #[test]
@@ -322,7 +335,13 @@ fn clearing_the_last_wanted_artifact_offers_nothing_explicitly() {
     let (sid, out) = session(&mut g, [0; 4]);
     assert_eq!(offers(&out).len(), 1);
     g.set_fleet(ArtifactKind::Firmware, None).unwrap();
-    assert_eq!(deferred_offers(&mut g, sid), [Offer { manifests: vec![] }]);
+    assert_eq!(
+        deferred_offers(&mut g, sid),
+        [Offer {
+            manifests: vec![],
+            ..Default::default()
+        }]
+    );
 }
 
 #[test]
@@ -390,7 +409,8 @@ fn active_core_with_firmware() -> (Core, Manifest) {
     assert_eq!(
         offers(&sent(&out, 1)),
         [Offer {
-            manifests: vec![m.clone()]
+            manifests: vec![m.clone()],
+            ..Default::default()
         }]
     );
     (core, m)
@@ -454,7 +474,10 @@ fn a_chunk_read_answers_its_fetch_after_a_reoffer() {
     core.on_fleet(ArtifactKind::Firmware, None);
     assert_eq!(
         offers(&sent(&core.take_outputs(), 1)),
-        [Offer { manifests: vec![] }]
+        [Offer {
+            manifests: vec![],
+            ..Default::default()
+        }]
     );
     core.on_chunk_read(1, Ok(vec![7; 3]));
     assert_eq!(chunks(&sent(&core.take_outputs(), 1)).len(), 1);
@@ -622,7 +645,8 @@ fn a_device_artifact_change_during_a_load_is_not_lost() {
     assert_eq!(
         offers(&sent(&out, 1)),
         [Offer {
-            manifests: vec![cfg]
+            manifests: vec![cfg],
+            ..Default::default()
         }]
     );
 }
@@ -637,7 +661,8 @@ fn the_hello_versions_filter_the_offer_after_a_resync() {
     assert_eq!(
         offers(&out),
         [Offer {
-            manifests: vec![firmware.clone()]
+            manifests: vec![firmware.clone()],
+            ..Default::default()
         }]
     );
     let reply = g.on_message(sid, Envelope::of(Body::Resync(Default::default())));
@@ -645,7 +670,8 @@ fn the_hello_versions_filter_the_offer_after_a_resync() {
     assert_eq!(
         offers(&bodies(&reply)),
         [Offer {
-            manifests: vec![firmware]
+            manifests: vec![firmware],
+            ..Default::default()
         }]
     );
 }

@@ -9,6 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
+prost = { version = "0.13", default-features = false }
 sl-proto = { path = "..", features = ["zstd"] }
 
 # Its own workspace: never built with the main workspace.
@@ -46,6 +47,13 @@ bench = false
 [[bin]]
 name = "evidence"
 path = "fuzz_targets/evidence.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "envelope"
+path = "fuzz_targets/envelope.rs"
 test = false
 doc = false
 bench = false

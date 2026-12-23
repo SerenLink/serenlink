@@ -48,6 +48,7 @@ fn connect_with_state(state: DeviceState) -> Session<KeySigner> {
                 epoch: vec![4; 16],
                 marks: Vec::new(),
                 check: Vec::new(),
+                ..Default::default()
             }
             .with_check(),
         )),

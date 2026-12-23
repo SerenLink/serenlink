@@ -90,7 +90,13 @@ impl Rig {
 
     fn offer(&mut self, manifests: Vec<Manifest>) {
         let trust = self.anchor.active().clone();
-        self.control.on_offer(Offer { manifests }, &trust);
+        self.control.on_offer(
+            Offer {
+                manifests,
+                ..Default::default()
+            },
+            &trust,
+        );
     }
 
     fn poll(&mut self) -> Vec<Envelope> {

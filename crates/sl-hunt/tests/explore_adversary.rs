@@ -230,6 +230,7 @@ impl Device {
                 epoch,
                 marks,
                 check: Vec::new(),
+                ..Default::default()
             }
             .with_check(),
         );
@@ -244,6 +245,7 @@ impl Device {
                     epoch: vec![self.epochs; 16],
                     marks: Vec::new(),
                     check: Vec::new(),
+                    ..Default::default()
                 }
                 .with_check(),
             ));
@@ -376,6 +378,7 @@ fn handshake(server: &mut RefServer, id: [u8; 16], seed: [u8; 32], epoch: Vec<u8
         config_version: 1,
         table_version: 1,
         trust_version: 1,
+        ..Default::default()
     };
     let reply = server.on_message(sid, Envelope::of(Body::Hello(hello)));
     let Some(Body::Challenge(c)) = &reply.out[0].body else {

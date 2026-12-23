@@ -179,6 +179,7 @@ impl<G: Signer> Session<G> {
             config_version: self.cfg.config_version,
             table_version: self.cfg.table_version,
             trust_version: self.trust.version,
+            ..Default::default()
         })))
     }
 
@@ -356,6 +357,9 @@ impl<G: Signer> Session<G> {
             }
             // The control lane's: the shell routes these to `Control`.
             (Phase::Active, Body::Offer(_) | Body::Chunk(_)) => Ok(Vec::new()),
+            // Protocol 2's messages, which this session does not speak yet: ignored like a kind
+            // it does not know.
+            (Phase::Active, Body::Frame(_) | Body::UpdateRequired(_)) => Ok(Vec::new()),
             _ => Err(SessionError::Unexpected),
         }
     }

@@ -54,7 +54,8 @@ class Vectors(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.d = Path(self.tmp.name)
         for f in VECTORS.iterdir():
-            shutil.copy(f, self.d)
+            if f.is_file():  # wire/ holds protocol messages, which the verifier does not read
+                shutil.copy(f, self.d)
 
     def tearDown(self):
         self.tmp.cleanup()
