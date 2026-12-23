@@ -40,6 +40,10 @@ pub enum Alert {
     /// kept or acknowledged, and the session was closed: the device still holds what it sealed.
     Damaged(DeviceKey, Class, u64),
     BadSignature(DeviceKey),
+    /// A revoked device proved itself: it is refused.
+    RevokedDevice(DeviceKey),
+    /// A device proved itself and named other hardware than its certificate does.
+    WrongHardware(DeviceKey),
     /// The same frame arrived damaged for the third time. The device is
     /// asked to wait before its next session.
     RepeatedDamage(DeviceKey, Class, u64),

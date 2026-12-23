@@ -22,7 +22,8 @@ use sl_proto::v2::block::Block;
 use sl_proto::v2::frame::{ChainHash, block_hash, chain_hash, open};
 use sl_proto::value::Value;
 use sl_proto::wire::{
-    Ack, Auth, Body, Credit, DeviceState, Envelope, Frame, Hello, Mark, Resync, Rewind, Welcome,
+    Ack, Auth, Body, Credit, DeviceState, Envelope, Frame, Hello, Mark, PROTOCOL_VERSION, Resync,
+    Rewind, Welcome,
 };
 use sl_server_core::test_identity::{self, SealAs, frame_of};
 use sl_sim::refserver::{RefServer, SessionId};
@@ -233,7 +234,7 @@ impl Device {
         // guards against damage on the way, not against the server.
         let welcome = Body::Welcome(
             Welcome {
-                protocol_version: 1,
+                protocol_version: PROTOCOL_VERSION,
                 state: DeviceState::Active as i32,
                 server_time_ms: 0,
                 epoch,
@@ -248,7 +249,7 @@ impl Device {
             self.epochs += 1;
             self.deliver(Body::Welcome(
                 Welcome {
-                    protocol_version: 1,
+                    protocol_version: PROTOCOL_VERSION,
                     state: DeviceState::Active as i32,
                     server_time_ms: 0,
                     epoch: vec![self.epochs; 16],
@@ -384,7 +385,8 @@ proptest! {
 fn handshake(server: &mut RefServer, id: [u8; 16], seed: [u8; 32]) -> (SessionId, [u8; 16]) {
     let sid = server.connect(sl_sim::TEST_BINDING);
     let hello = Hello {
-        protocol_versions: vec![1],
+        protocol_versions: vec![PROTOCOL_VERSION],
+        hardware_id: test_identity::HARDWARE_ID.into(),
         device_id: id.to_vec(),
         epoch: Vec::new(),
         cursors: Vec::new(),

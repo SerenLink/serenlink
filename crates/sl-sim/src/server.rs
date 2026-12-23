@@ -4,7 +4,7 @@ use std::borrow::Cow;
 
 use sl_proto::artifact::ArtifactKind;
 use sl_proto::ids::Class;
-use sl_proto::wire::{DeviceState, Envelope};
+use sl_proto::wire::{DeviceState, Envelope, PROTOCOL_VERSION};
 use sl_server_core::store::{Archived, ArtifactReport, FrameRow, Registration};
 use sl_server_core::types::{Alert, Deferred, DeviceKey, Reply, SessionId, StoredBlock};
 
@@ -56,6 +56,8 @@ pub trait ProtocolServer {
     fn epoch(&self, device: &DeviceKey) -> Option<[u8; 16]>;
     /// Every alert raised, in order.
     fn alerts(&self) -> &[Alert];
+    /// Messages and reports from a later protocol that were skipped (spec 5.2).
+    fn skipped(&self) -> u64;
     /// Every frame taken past its class's mark, in order.
     fn arrivals(&self) -> &[(DeviceKey, Class)];
     /// Frames archived after frame number `after`, in commit order: what a decoder reads.
@@ -89,7 +91,17 @@ pub trait ProtocolServer {
 }
 
 pub trait NewServer: ProtocolServer + Sized {
-    fn with_grant(hostname: &str, grant: [u64; 3]) -> Self;
+    fn with_grant(hostname: &str, grant: [u64; 3]) -> Self {
+        Self::with_versions(hostname, grant, vec![PROTOCOL_VERSION], 0)
+    }
+    /// One that speaks `protocol_versions`, and gives a device whose highest shared version is
+    /// below `min_full_version` an update-only session.
+    fn with_versions(
+        hostname: &str,
+        grant: [u64; 3],
+        protocol_versions: Vec<u32>,
+        min_full_version: u32,
+    ) -> Self;
     /// Whether `set_clock` decides the time a Welcome carries. Not for a server that keeps
     /// its own clock.
     fn settable_clock() -> bool {

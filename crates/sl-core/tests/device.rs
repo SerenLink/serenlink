@@ -17,7 +17,9 @@ use sl_proto::v2::manifest::Manifest;
 use sl_proto::v2::refusal::Refusal;
 use sl_proto::v2::trust::TrustStore;
 use sl_proto::value::{Value, ValueType};
-use sl_proto::wire::{Body, Challenge, DeviceState, Envelope, Offer, Welcome};
+use sl_proto::wire::{
+    Body, Challenge, DeviceState, Envelope, Offer, PROTOCOL_VERSION, UpdateRequired, Welcome,
+};
 
 fn baseline() -> Vec<u8> {
     keys::baseline()
@@ -192,8 +194,8 @@ fn the_public_key_is_the_seeds() {
     assert_eq!(d.public_key(), KeySigner::from_seed([4; 32]).public_key());
 }
 
-/// A device in an active session, its store fresh until `keys::FRESH_UNTIL_MS`.
-fn active() -> Device<MemStorage, MemSink> {
+/// A device whose server has proved who it is and has not answered the Auth yet.
+fn awaiting_welcome() -> Device<MemStorage, MemSink> {
     let mut d = opened();
     let (binding, nonce) = ([9; 32], [7; 32]);
     d.connect(binding, 0).unwrap();
@@ -207,8 +209,14 @@ fn active() -> Device<MemStorage, MemSink> {
     };
     d.receive(Envelope::of(Body::Challenge(challenge)), 0)
         .unwrap();
+    d
+}
+
+/// A device in an active session, its store fresh until `keys::FRESH_UNTIL_MS`.
+fn active() -> Device<MemStorage, MemSink> {
+    let mut d = awaiting_welcome();
     let welcome = Welcome {
-        protocol_version: 1,
+        protocol_version: PROTOCOL_VERSION,
         state: DeviceState::Active as i32,
         // Far past every artifact's life: a server's word on the time decides nothing here.
         server_time_ms: keys::FRESH_UNTIL_MS * 2,
@@ -254,6 +262,54 @@ fn offered_tables(d: &mut Device<MemStorage, MemSink>, now_ms: u64) -> Option<u3
         ] => None,
         other => panic!("{other:?}"),
     }
+}
+
+/// What the device answers to an offer of firmware 2, which speaks protocols 1 and 2.
+fn offered_firmware(d: &mut Device<MemStorage, MemSink>) -> Envelope {
+    let m = keys::manifest(ArtifactKind::Firmware, 2, b"firmware");
+    assert_eq!(m.protocol_versions, [1, 2]);
+    let signed = vec![keys::sign_manifest(&m, &[keys::RELEASE])];
+    let offer = Envelope::of(Body::Offer(Offer { signed }));
+    assert_eq!(d.receive(offer, 1), Ok(vec![]));
+    let mut out = d.poll(1);
+    assert_eq!(out.len(), 1);
+    out.remove(0)
+}
+
+#[test]
+fn an_update_only_session_installs_what_its_server_speaks() {
+    let update_only = |protocol_versions: Vec<u32>| {
+        let mut d = awaiting_welcome();
+        let update = UpdateRequired { protocol_versions };
+        d.receive(Envelope::of(Body::UpdateRequired(update)), 0)
+            .unwrap();
+        assert_eq!(d.phase(), Phase::UpdateOnly);
+        d
+    };
+    // The one it shares is not the one this build speaks.
+    let mut d = update_only(vec![1]);
+    let Some(Body::Fetch(fetch)) = offered_firmware(&mut d).body else {
+        panic!("expected a Fetch");
+    };
+    assert_eq!((fetch.version, fetch.offset), (2, 0));
+    let mut d = update_only(vec![3]);
+    let Some(Body::Report(report)) = offered_firmware(&mut d).body else {
+        panic!("expected a Report");
+    };
+    assert_eq!(report.reason, u32::from(Refusal::Unsupported.code()));
+    // It goes on recording.
+    d.entry(Entry {
+        mono_ms: 1,
+        utc_ms: 2,
+        kind: EntryKind::Note,
+        text: "alongside".into(),
+        attachments: Vec::new(),
+    })
+    .unwrap();
+    let mut sealed = Vec::new();
+    d.flush(20, &mut sealed).unwrap();
+    assert!(!sealed.is_empty());
+    assert!(d.poll(60_000).is_empty());
 }
 
 #[test]

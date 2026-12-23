@@ -6,11 +6,11 @@ use sl_proto::auth::{Signer, auth_message};
 use sl_proto::ids::Class;
 use sl_proto::v2::identity::{Challenged, verify_identity};
 use sl_proto::v2::trust::TrustStore;
-use sl_proto::wire::{Auth, Body, Challenge, DeviceState, Envelope, Resync};
+use sl_proto::wire::{Auth, Body, Challenge, DeviceState, Envelope, PROTOCOL_VERSION, Resync};
 use sl_server_core::machine::{Config, Output};
 use sl_server_core::store::{CommitKind, EpochReason, Outcome, StoreError};
 use sl_server_core::test_identity;
-use sl_server_core::types::Alert;
+use sl_server_core::types::{Alert, Lsn};
 
 #[test]
 fn a_device_is_loaded_once_and_its_sessions_wait_for_it() {
@@ -247,6 +247,78 @@ fn a_welcome_waits_for_the_devices_commits_in_flight() {
     assert_eq!((welcome.epoch, welcome.marks[0].committed_next), (epoch, 1));
 }
 
+/// A core that speaks another protocol than the devices here.
+fn from_later() -> sl_server_core::machine::Core {
+    with_config(Config {
+        protocol_versions: vec![PROTOCOL_VERSION, PROTOCOL_VERSION + 1],
+        ..Config::reference(HOST, GRANT)
+    })
+}
+
+/// Hello naming `versions` on `sid`, for a device already loaded, then its Auth.
+fn open_with(core: &mut sl_server_core::machine::Core, sid: u64, versions: &[u32]) -> Vec<Output> {
+    core.on_connect(sid, [0xB1; 32]);
+    let mut msg = hello(&[], [0; 3]);
+    let Some(Body::Hello(said)) = msg.body.as_mut() else {
+        unreachable!()
+    };
+    said.protocol_versions = versions.to_vec();
+    core.on_message(sid, msg);
+    let nonce = challenge_in(&core.take_outputs(), sid).expect("a Challenge");
+    auth(core, sid, &nonce);
+    core.take_outputs()
+}
+
+#[test]
+fn an_update_only_session_waits_for_no_commit_in_flight() {
+    let mut core = from_later();
+    let rec = record(DeviceState::Active);
+    connect(&mut core, 1, &rec, &[], [0; 3], 1);
+    let pending = commits(&send(&mut core, 1, frame(START, Class::P0, 0, 1)));
+    // The device came back with a build this server gives no full session.
+    let out = open_with(&mut core, 2, &[PROTOCOL_VERSION - 1]);
+    assert!(evicted(&out, 1), "it is the device's session now");
+    assert!(commits(&out).is_empty(), "no epoch is settled");
+    assert!(matches!(
+        sent(&out, 2).as_slice(),
+        [Body::UpdateRequired(_), Body::Offer(_)]
+    ));
+    // The commit lands: no Ack, no Credit, to either session.
+    let out = answer(&mut core, &pending[0], committed(2));
+    assert!(sent(&out, 1).is_empty() && sent(&out, 2).is_empty());
+    core.on_archived(Lsn(2));
+    assert!(sent(&core.take_outputs(), 2).is_empty());
+    // And what was committed is there for the next full session.
+    let out = open_with(&mut core, 3, &[PROTOCOL_VERSION]);
+    assert!(evicted(&out, 2));
+    let out = commit_all(&mut core, &out, 3);
+    assert!(welcome_in(&out, 3).is_some());
+}
+
+#[test]
+fn a_record_that_no_longer_holds_opens_no_update_only_session() {
+    let mut core = from_later();
+    let rec = record(DeviceState::Active);
+    connect(&mut core, 1, &rec, &[], [0; 3], 1);
+    // Two commits, so that the record is still held after the first is answered.
+    let first = frame(START, Class::P0, 0, 1);
+    let second = frame(chain_of(&first), Class::P0, 1, 1);
+    let pending = commits(&send(&mut core, 1, first));
+    assert_eq!(commits(&send(&mut core, 1, second)).len(), 1);
+    core.on_connect(2, [0xB1; 32]);
+    let mut msg = hello(&[], [0; 3]);
+    if let Some(Body::Hello(said)) = msg.body.as_mut() {
+        said.protocol_versions = vec![PROTOCOL_VERSION - 1];
+    }
+    core.on_message(2, msg);
+    let nonce = challenge_in(&core.take_outputs(), 2).expect("a Challenge");
+    // Between its Hello and its Auth the store turned the record down.
+    answer(&mut core, &pending[0], Outcome::Stale);
+    auth(&mut core, 2, &nonce);
+    let out = core.take_outputs();
+    assert!(closed(&out, 2) && sent(&out, 2).is_empty(), "{out:?}");
+}
+
 #[test]
 fn a_resync_starts_a_fresh_epoch_once_and_only_as_the_answer_to_a_welcome() {
     let mut core = reference();
@@ -299,7 +371,7 @@ fn a_state_change_evicts_the_session_and_the_next_welcome_carries_it() {
             welcome_in(&out, 2).expect("Welcome").state(),
             DeviceState::Hold
         );
-        assert_eq!(credits(&out, 2), [(0, GRANT[0])]);
+        assert_eq!(credits(&out, 2), []);
     }
 }
 
@@ -334,7 +406,7 @@ fn epoch_fights_put_the_device_on_hold() {
         welcome_in(&out, 3).expect("Welcome").state(),
         DeviceState::Hold
     );
-    assert_eq!(credits(&out, 3), [(0, GRANT[0])]);
+    assert_eq!(credits(&out, 3), []);
 }
 
 #[test]
@@ -460,12 +532,8 @@ fn a_state_change_during_a_load_is_not_lost() {
         .to_vec();
     core.on_message(1, Envelope::of(Body::Auth(Auth { signature })));
     let out = core.take_outputs();
-    let out = commit_all(&mut core, &out, 1);
-    assert_eq!(
-        welcome_in(&out, 1).expect("Welcome").state(),
-        DeviceState::Revoked
-    );
-    assert!(credits(&out, 1).is_empty());
+    assert!(closed(&out, 1) && sent(&out, 1).is_empty(), "{out:?}");
+    assert_eq!(alerts(&out), [Alert::RevokedDevice(DEVICE)]);
 }
 
 #[test]

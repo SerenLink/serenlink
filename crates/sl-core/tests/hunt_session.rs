@@ -9,7 +9,7 @@ use sl_core::mem_storage::MemStorage;
 use sl_core::session::{Phase, Session, SessionConfig};
 use sl_proto::auth::KeySigner;
 use sl_proto::compress::Compression;
-use sl_proto::wire::{Body, Challenge, DeviceState, Envelope, Welcome};
+use sl_proto::wire::{Body, Challenge, DeviceState, Envelope, PROTOCOL_VERSION, Welcome};
 
 fn session() -> Session<KeySigner> {
     let cfg = SessionConfig {
@@ -48,7 +48,7 @@ fn connect_with_state(state: DeviceState) -> Session<KeySigner> {
     s.on_message(
         Envelope::of(Body::Welcome(
             Welcome {
-                protocol_version: 1,
+                protocol_version: PROTOCOL_VERSION,
                 state: state as i32,
                 server_time_ms: 0,
                 epoch: vec![4; 16],

@@ -117,6 +117,8 @@ $H shrink --profile everything --seed 42 --differential --id DIFF-001
   or by a genuine one it could not verify (above), a failed hash by a forged
   chunk of it, a failed apply by a deferred apply of it that failed when the gates opened,
   a storage failure by a power cut on that device. Any other is `UnexpectedAlert`.
+  In every profile `Alert::RevokedDevice` is explained the same way: by a `SetState` that
+  revoked that device id.
 - `--server ref|gateway` (default `ref`) picks the server for `run`, `replay` and `shrink`. The
   gateway is `SyncGateway<MemStore>` with the reference limits (`sl_sim::gateway::SimGateway`).
 - `--differential` (on `run`, `replay` and `shrink`) runs each seed on both servers in lockstep
@@ -160,7 +162,7 @@ $H shrink --profile everything --seed 42 --differential --id DIFF-001
 | `PrematureTrim` | a block left a device's readable log while no backup held it, and no gap ever declared it; the op kind is where it vanished |
 | `SilentLoss` | after the heal, a block is on neither server nor device and no gap declares it |
 | `Undelivered` | after the heal, a block is still on a device and not on the server. A block in a frame of an earlier epoch that the server set aside in quarantine counts as delivered here and in `SilentLoss`: the server has the bytes. One in a frame of the current epoch does not: that frame should have been stored |
-| `UnexpectedAlert` | alerts in a scenario with no clone, corruption, restore, byzantine op or gateway crash. `Relay` and `ForgedServer` are deliberately not on that list: a scenario holding them stays quiet, so any alert they cause surfaces. In the control profile, also an artifact alert that no forged op, power cut or failed deferred apply explains |
+| `UnexpectedAlert` | alerts in a scenario with no clone, corruption, restore, byzantine op or gateway crash. `Relay` and `ForgedServer` are deliberately not on that list: a scenario holding them stays quiet, so any alert they cause surfaces. In every profile, a device refused as revoked that no op revoked. In the control profile, also an artifact alert that no forged op, power cut or failed deferred apply explains |
 | `Diverged` | (`--differential` only) the two servers sent a device different bytes, or disagree about the oracle's verdict, marks, epochs, stored blocks or alerts |
 | `Panic` | something panicked; the detail is the message |
 | `Livelock` | one pump exchanged messages 10 000 times without going quiet |

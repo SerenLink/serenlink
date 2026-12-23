@@ -11,11 +11,12 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use sl_proto::artifact::{self, ArtifactKind, MAX_CHUNK};
 use sl_proto::auth::{auth_message, verify};
 use sl_proto::ids::Class;
+use sl_proto::v2::device_cert::DeviceCert;
 use sl_proto::v2::frame::{ChainHash, MAX_FRAME_BYTES};
 use sl_proto::v2::identity::ServerIdentity;
 use sl_proto::wire::{
     Ack, Body, Challenge, Chunk, Credit, DeviceState, Envelope, Fetch, Hello, Mark, Offer,
-    PROTOCOL_VERSION, Report, Welcome, frame_charge,
+    PROTOCOL_VERSION, Report, UpdateRequired, Welcome, frame_charge,
 };
 
 use crate::admission::{Admission, AdmitAll};
@@ -31,6 +32,8 @@ use crate::types::{Alert, DeviceKey, Epoch, Lsn, SessionId};
 /// A Hello names one cursor per class.
 const MAX_CURSORS: usize = 3;
 const MAX_VERSIONS: usize = 8;
+/// Bytes of a hardware id, which is never empty.
+const MAX_HARDWARE_ID: usize = 64;
 /// Messages kept for a session while it waits on a load or a commit. A device sends nothing
 /// while it waits for a Challenge or a Welcome, so more than this is not a device following
 /// the protocol.
@@ -64,6 +67,11 @@ pub struct Config {
     /// The fleet defaults, as the store held them at start; `Core::on_fleet` keeps them
     /// current. Empty in both constructors.
     pub fleet: Fleet,
+    /// The protocol versions spoken, as every `Welcome` and `UpdateRequired` lists them.
+    pub protocol_versions: Vec<u32>,
+    /// A device whose highest shared version is below this gets an update-only session. The
+    /// shell takes it from the trust store it serves; 0 in both constructors: none is retired.
+    pub min_full_version: u32,
 }
 
 impl Config {
@@ -79,6 +87,8 @@ impl Config {
             commit_ids: (1, 1),
             backups_witnessed: true,
             fleet: Fleet::new(),
+            protocol_versions: vec![PROTOCOL_VERSION],
+            min_full_version: 0,
         }
     }
 
@@ -96,6 +106,8 @@ impl Config {
             commit_ids: (1, 1),
             backups_witnessed: true,
             fleet: Fleet::new(),
+            protocol_versions: vec![PROTOCOL_VERSION],
+            min_full_version: 0,
         }
     }
 }
@@ -209,6 +221,9 @@ struct Device {
     public_key: [u8; 32],
     /// What every manifest it is offered must name.
     hardware_id: String,
+    /// The hardware its certificate names, which its Hello must name too. `None` for a
+    /// certificate that cannot be read: no Hello agrees with it.
+    certified_hardware: Option<String>,
     state: DeviceState,
     epoch: Option<Epoch>,
     retired: bool,
@@ -236,6 +251,7 @@ impl Device {
         Self {
             public_key: rec.public_key,
             hardware_id: rec.hardware_id,
+            certified_hardware: certified_hardware(&rec.certificate),
             state: rec.state,
             epoch: rec.epoch,
             retired: rec.retired,
@@ -264,8 +280,31 @@ struct PendingAck {
     credit: u64,
 }
 
-struct ActiveSession {
+/// What a session speaks and what its device runs, as its Hello and its reports say.
+#[derive(Clone, Copy)]
+struct Terms {
+    /// The highest protocol version both sides speak.
+    protocol: u32,
+    /// Artifact versions, by `ArtifactKind::index`.
+    versions: [u32; 4],
+}
+
+/// The control lane of a session. An update-only session has nothing else.
+struct Lane {
     device: DeviceKey,
+    /// What the Hello said the device runs, by `ArtifactKind::index`, and what it reported
+    /// applied since.
+    versions: [u32; 4],
+    /// The set last sent in an `Offer`; empty before the first.
+    offered: ArtifactSet,
+    /// The Fetch whose chunk is being read: (kind, version, offset).
+    fetching: Option<(ArtifactKind, u32, u64)>,
+}
+
+struct ActiveSession {
+    lane: Lane,
+    /// The protocol version the Welcome named.
+    protocol: u32,
     /// Upload allowance outstanding per class, as the device counts it: a frame costs its
     /// `frame_charge`, so the balance can fall below zero by less than one frame. It equals the
     /// device's balance plus the Credits on their way to it.
@@ -277,12 +316,6 @@ struct ActiveSession {
     may_resync: bool,
     /// Acks owed, per class, in arrival order.
     pending: [VecDeque<PendingAck>; 3],
-    /// What the Hello said the device runs, by `ArtifactKind::index`.
-    versions: [u32; 4],
-    /// The set last sent in an `Offer`; empty before the first.
-    offered: ArtifactSet,
-    /// The Fetch whose chunk is being read: (kind, version, offset).
-    fetching: Option<(ArtifactKind, u32, u64)>,
 }
 
 impl ActiveSession {
@@ -313,16 +346,19 @@ enum Phase {
     Quiescing {
         device: DeviceKey,
         hello: Hello,
+        protocol: u32,
     },
     /// Waiting for a fresh epoch to commit before the Welcome.
     AwaitEpoch {
         device: DeviceKey,
         commit: CommitId,
         may_resync: bool,
-        /// The Hello's artifact versions, for the Offer after the Welcome.
-        versions: [u32; 4],
+        /// For the Welcome and the Offer after it.
+        terms: Terms,
     },
     Active(ActiveSession),
+    /// Proved, and speaks no version still served: no epoch, no data, only the control lane.
+    UpdateOnly(Lane),
 }
 
 impl Phase {
@@ -331,6 +367,22 @@ impl Phase {
             self,
             Phase::Loading { .. } | Phase::Quiescing { .. } | Phase::AwaitEpoch { .. }
         )
+    }
+
+    /// The control lane, in the two phases that have one.
+    fn lane(&mut self) -> Option<&mut Lane> {
+        match self {
+            Phase::Active(active) => Some(&mut active.lane),
+            Phase::UpdateOnly(lane) => Some(lane),
+            _ => None,
+        }
+    }
+
+    /// A `Resync` answers the Welcome and nothing else: the device has said something else.
+    fn end_resync_window(&mut self) {
+        if let Phase::Active(active) = self {
+            active.may_resync = false;
+        }
     }
 }
 
@@ -379,6 +431,8 @@ pub struct Core {
     out: Vec<Output>,
     /// When the sweep for quiet devices last ran.
     last_sweep_ms: Option<u64>,
+    /// Messages and reports from a later protocol that were skipped.
+    skipped: u64,
 }
 
 impl Core {
@@ -403,6 +457,7 @@ impl Core {
             next_commit,
             out: Vec::new(),
             last_sweep_ms: None,
+            skipped: 0,
         }
     }
 
@@ -410,6 +465,12 @@ impl Core {
     pub fn with_admission(mut self, admission: Box<dyn Admission>) -> Self {
         self.admission = admission;
         self
+    }
+
+    /// How many messages and reports from a later protocol were skipped, over every session
+    /// since the core was made (spec 5.2).
+    pub fn skipped(&self) -> u64 {
+        self.skipped
     }
 
     pub fn config(&self) -> &Config {
@@ -625,7 +686,7 @@ impl Core {
                 // Only an epoch that took counts toward a fight.
                 dev.epochs.issue(&self.config.limits, issued_at_ms);
                 let reload = dev.reload;
-                if let Some((sid, may_resync, versions)) =
+                if let Some((sid, may_resync, terms)) =
                     self.awaiting_epoch(device, session, result.id)
                 {
                     if reload {
@@ -633,7 +694,7 @@ impl Core {
                         // that may no longer hold.
                         self.close(sid);
                     } else {
-                        self.activate(sid, device, may_resync, versions);
+                        self.activate(sid, device, may_resync, terms);
                         self.resume(sid);
                     }
                 }
@@ -702,7 +763,7 @@ impl Core {
             .sessions
             .iter()
             .filter_map(|(sid, s)| match &s.phase {
-                Phase::Active(a) => Some((*sid, a.device)),
+                Phase::Active(a) => Some((*sid, a.lane.device)),
                 _ => None,
             })
             .collect();
@@ -771,14 +832,11 @@ impl Core {
     /// The store read the chunk a session's Fetch asked for (`Output::ReadChunk`). An answer
     /// for a session that is gone, or no longer waits for one, is dropped.
     pub fn on_chunk_read(&mut self, sid: SessionId, result: Result<Vec<u8>, StoreError>) {
-        let Some(Session {
-            phase: Phase::Active(active),
-            ..
-        }) = self.sessions.get_mut(&sid)
-        else {
-            return;
-        };
-        let Some((kind, version, offset)) = active.fetching.take() else {
+        let asked = self
+            .sessions
+            .get_mut(&sid)
+            .and_then(|session| session.phase.lane()?.fetching.take());
+        let Some((kind, version, offset)) = asked else {
             return;
         };
         match result {
@@ -797,7 +855,7 @@ impl Core {
     }
 
     /// The fleet default of `kind` for `hardware_id` changed (`None`: it has none now). Every
-    /// active session whose offer this changes is offered again.
+    /// session with a control lane whose offer this changes is offered again.
     pub fn on_fleet(
         &mut self,
         kind: ArtifactKind,
@@ -809,13 +867,8 @@ impl Core {
             Some(p) => self.config.fleet.insert(key, p),
             None => self.config.fleet.remove(&key),
         };
-        let active: Vec<SessionId> = self
-            .sessions
-            .iter()
-            .filter(|(_, s)| matches!(s.phase, Phase::Active(_)))
-            .map(|(sid, _)| *sid)
-            .collect();
-        for sid in active {
+        let sids: Vec<SessionId> = self.sessions.keys().copied().collect();
+        for sid in sids {
             self.reoffer(sid);
         }
     }
@@ -836,31 +889,31 @@ impl Core {
         }
     }
 
-    /// Send the session what it is now offered, if that is not what it was last sent; an
-    /// empty Offer included, which tells the device to stop.
+    /// Send the session, if its control lane is open, what it is now offered, if that is not
+    /// what it was last sent; an empty Offer included, which tells the device to stop.
     fn reoffer(&mut self, sid: SessionId) {
-        let Some(Session {
-            phase: Phase::Active(active),
-            ..
-        }) = self.sessions.get_mut(&sid)
+        let Some(lane) = self
+            .sessions
+            .get_mut(&sid)
+            .and_then(|session| session.phase.lane())
         else {
             return;
         };
-        let Some(dev) = self.devices.get(&active.device) else {
+        let Some(dev) = self.devices.get(&lane.device) else {
             return;
         };
         let now = wanted(
             &dev.artifacts,
             &self.config.fleet,
             &dev.hardware_id,
-            &active.versions,
+            &lane.versions,
         );
-        if now == active.offered {
+        if now == lane.offered {
             return;
         }
         // A chunk being read still answers the Fetch that asked for it.
         self.out.push(Output::Send(sid, offer(&now)));
-        active.offered = now;
+        lane.offered = now;
     }
 
     /// Quarantined frames of the device were released: `kept` bytes per class are what the store
@@ -962,9 +1015,9 @@ impl Core {
                 Incoming::Message(Envelope {
                     body: Some(Body::Frame(frame)),
                 }),
-            ) => match self.devices.get(&active.device) {
+            ) => match self.devices.get(&active.lane.device) {
                 Some(dev) => {
-                    let verdict = check_frame(frame, &active.device, &dev.public_key);
+                    let verdict = check_frame(frame, &active.lane.device, &dev.public_key);
                     self.on_frame(sid, active, verdict)
                 }
                 None => self.close(sid),
@@ -977,8 +1030,13 @@ impl Core {
         }
     }
 
-    fn on_body(&mut self, sid: SessionId, phase: Phase, body: Option<Body>) {
+    fn on_body(&mut self, sid: SessionId, mut phase: Phase, body: Option<Body>) {
         let Some(body) = body else {
+            // A message only a later protocol has: skipped once the session is open. Before
+            // that, only the message expected goes on.
+            if phase.lane().is_some() {
+                return self.skip(sid, phase);
+            }
             return self.close(sid);
         };
         match (phase, body) {
@@ -994,10 +1052,20 @@ impl Core {
             (Phase::Active(active), Body::Resync(_)) if active.may_resync => {
                 self.on_resync(sid, active)
             }
-            (Phase::Active(active), Body::Fetch(fetch)) => self.on_fetch(sid, active, fetch),
-            (Phase::Active(active), Body::Report(report)) => self.on_report(sid, active, report),
+            (phase @ (Phase::Active(_) | Phase::UpdateOnly(_)), Body::Fetch(fetch)) => {
+                self.on_fetch(sid, phase, fetch)
+            }
+            (phase @ (Phase::Active(_) | Phase::UpdateOnly(_)), Body::Report(report)) => {
+                self.on_report(sid, phase, report)
+            }
             _ => self.close(sid),
         }
+    }
+
+    /// Count what only a later protocol knows, and go on as if it had not come.
+    fn skip(&mut self, sid: SessionId, phase: Phase) {
+        self.skipped += 1;
+        self.set_phase(sid, phase);
     }
 
     fn on_hello(&mut self, sid: SessionId, hello: Hello) {
@@ -1007,7 +1075,7 @@ impl Core {
         // Nothing is kept for a peer that has not proved who it is beyond one bounded Hello.
         if hello.cursors.len() > MAX_CURSORS
             || hello.protocol_versions.len() > MAX_VERSIONS
-            || !hello.protocol_versions.contains(&PROTOCOL_VERSION)
+            || !(1..=MAX_HARDWARE_ID).contains(&hello.hardware_id.len())
         {
             return self.close(sid);
         }
@@ -1147,6 +1215,15 @@ impl Core {
             self.out.push(Output::Alert(Alert::BadSignature(device)));
             return self.close(sid);
         }
+        // Only a device that proved itself is told apart from an unknown one.
+        if dev.state == DeviceState::Revoked {
+            self.out.push(Output::Alert(Alert::RevokedDevice(device)));
+            return self.close(sid);
+        }
+        if dev.certified_hardware.as_ref() != Some(&hello.hardware_id) {
+            self.out.push(Output::Alert(Alert::WrongHardware(device)));
+            return self.close(sid);
+        }
         if !self.admission.admit(&device, self.now_ms) {
             self.forget(sid);
             self.out.push(Output::Refuse(sid));
@@ -1168,19 +1245,68 @@ impl Core {
         let Some(dev) = self.devices.get(&device) else {
             return self.close(sid);
         };
-        if !dev.in_flight.is_empty() {
-            self.set_phase(sid, Phase::Quiescing { device, hello });
-        } else if dev.reload {
-            // The cached record no longer holds: close, which drops it, and the next Hello
-            // loads it again.
-            self.close(sid);
-        } else {
-            self.open(sid, device, hello);
+        let protocol = self.shared_version(&hello);
+        match protocol {
+            Some(protocol) if !dev.in_flight.is_empty() => self.set_phase(
+                sid,
+                Phase::Quiescing {
+                    device,
+                    hello,
+                    protocol,
+                },
+            ),
+            // The cached record no longer holds: close, which drops it once nothing of it is
+            // in flight, and the next Hello loads it again.
+            _ if dev.reload => self.close(sid),
+            Some(protocol) => self.open(sid, device, hello, protocol),
+            // It settles no epoch and takes no data, so it waits for no commit.
+            None => self.update_only(sid, device, &hello),
         }
     }
 
+    /// The highest protocol version the device and this server both speak, unless it is one
+    /// the server no longer gives a full session.
+    fn shared_version(&self, hello: &Hello) -> Option<u32> {
+        let ours = &self.config.protocol_versions;
+        ours.iter()
+            .copied()
+            .filter(|v| hello.protocol_versions.contains(v))
+            .max()
+            .filter(|v| *v >= self.config.min_full_version)
+    }
+
+    /// Tell the device which versions are served, and offer it what it does not run yet; an
+    /// empty Offer included, which says there is nothing to update to.
+    fn update_only(&mut self, sid: SessionId, device: DeviceKey, hello: &Hello) {
+        let Some(dev) = self.devices.get(&device) else {
+            return self.close(sid);
+        };
+        let versions = hello_versions(hello);
+        let offered = wanted(
+            &dev.artifacts,
+            &self.config.fleet,
+            &dev.hardware_id,
+            &versions,
+        );
+        let required = UpdateRequired {
+            protocol_versions: self.config.protocol_versions.clone(),
+        };
+        self.out.push(Output::Send(
+            sid,
+            Envelope::of(Body::UpdateRequired(required)),
+        ));
+        self.out.push(Output::Send(sid, offer(&offered)));
+        let lane = Lane {
+            device,
+            versions,
+            offered,
+            fetching: None,
+        };
+        self.set_phase(sid, Phase::UpdateOnly(lane));
+    }
+
     /// Decide the session's epoch, as the reference server does after a valid signature.
-    fn open(&mut self, sid: SessionId, device: DeviceKey, hello: Hello) {
+    fn open(&mut self, sid: SessionId, device: DeviceKey, hello: Hello, protocol: u32) {
         // Drawn whether it is needed or not, as the reference server draws it.
         let mut epoch = [0u8; 16];
         self.entropy.fill(&mut epoch);
@@ -1210,10 +1336,13 @@ impl Core {
                 None
             }
         };
-        let versions = hello_versions(&hello);
+        let terms = Terms {
+            protocol,
+            versions: hello_versions(&hello),
+        };
         match reason {
-            Some(reason) => self.fresh_epoch(sid, device, reason, true, epoch, versions),
-            None => self.activate(sid, device, true, versions),
+            Some(reason) => self.fresh_epoch(sid, device, reason, true, epoch, terms),
+            None => self.activate(sid, device, true, terms),
         }
     }
 
@@ -1225,7 +1354,7 @@ impl Core {
         reason: EpochReason,
         may_resync: bool,
         epoch: Epoch,
-        versions: [u32; 4],
+        terms: Terms,
     ) {
         let now_ms = self.now_ms;
         let Some(dev) = self.devices.get_mut(&device) else {
@@ -1269,20 +1398,14 @@ impl Core {
                 device,
                 commit,
                 may_resync,
-                versions,
+                terms,
             },
         );
     }
 
     /// Send the Welcome for the device's current epoch and marks, then its credit, then what
     /// it is offered, if anything.
-    fn activate(
-        &mut self,
-        sid: SessionId,
-        device: DeviceKey,
-        may_resync: bool,
-        versions: [u32; 4],
-    ) {
+    fn activate(&mut self, sid: SessionId, device: DeviceKey, may_resync: bool, terms: Terms) {
         let (grant, quota) = (self.config.grant, self.config.limits.quarantine_quota);
         let Some(dev) = self.devices.get_mut(&device) else {
             return self.close(sid);
@@ -1304,29 +1427,32 @@ impl Core {
             })
             .collect();
         let welcome = Welcome {
-            protocol_version: PROTOCOL_VERSION,
+            protocol_version: terms.protocol,
             state: state as i32,
             server_time_ms: self.now_ms,
             epoch: dev.epoch.unwrap_or_default().to_vec(),
             marks,
             check: Vec::new(),
-            ..Default::default()
+            protocol_versions: self.config.protocol_versions.clone(),
         }
         .with_check();
         self.out
             .push(Output::Send(sid, Envelope::of(Body::Welcome(welcome))));
         let mut active = ActiveSession {
-            device,
+            lane: Lane {
+                device,
+                versions: terms.versions,
+                offered: ArtifactSet::new(),
+                fetching: None,
+            },
+            protocol: terms.protocol,
             credit: [0; 3],
             withheld: [0; 3],
             may_resync,
             pending: Default::default(),
-            versions,
-            offered: ArtifactSet::new(),
-            fetching: None,
         };
-        for class in Class::ALL {
-            if accepts(state, class) {
+        if takes_data(state) {
+            for class in Class::ALL {
                 let bytes = grant[class.index()];
                 if dev.has_room(class, quota) {
                     self.out.push(active.give(sid, class, bytes));
@@ -1336,43 +1462,43 @@ impl Core {
             }
         }
         // The first Offer only if there is something in it.
-        active.offered = wanted(
+        active.lane.offered = wanted(
             &dev.artifacts,
             &self.config.fleet,
             &dev.hardware_id,
-            &versions,
+            &terms.versions,
         );
-        if !active.offered.is_empty() {
-            self.out.push(Output::Send(sid, offer(&active.offered)));
+        if !active.lane.offered.is_empty() {
+            self.out
+                .push(Output::Send(sid, offer(&active.lane.offered)));
         }
         self.set_phase(sid, Phase::Active(active));
     }
 
     fn on_resync(&mut self, sid: SessionId, active: ActiveSession) {
         // The device says our marks are not its history. Believe it: start over.
-        let device = active.device;
+        let device = active.lane.device;
         self.out.push(Output::Alert(Alert::Diverged(device)));
         let mut epoch = [0u8; 16];
         self.entropy.fill(&mut epoch);
-        self.fresh_epoch(
-            sid,
-            device,
-            EpochReason::Resync,
-            false,
-            epoch,
-            active.versions,
-        );
+        let terms = Terms {
+            protocol: active.protocol,
+            versions: active.lane.versions,
+        };
+        self.fresh_epoch(sid, device, EpochReason::Resync, false, epoch, terms);
     }
 
     /// One chunk at a time, of what the session was last offered.
-    fn on_fetch(&mut self, sid: SessionId, mut active: ActiveSession, fetch: Fetch) {
-        // A Resync answers the Welcome and nothing else.
-        active.may_resync = false;
-        if active.fetching.is_some() {
+    fn on_fetch(&mut self, sid: SessionId, mut phase: Phase, fetch: Fetch) {
+        phase.end_resync_window();
+        let Some(lane) = phase.lane() else {
+            return self.close(sid);
+        };
+        if lane.fetching.is_some() {
             return self.close(sid);
         }
         let offered = ArtifactKind::from_u32(fetch.kind)
-            .and_then(|kind| active.offered.get(&kind).map(|p| (kind, &p.manifest)))
+            .and_then(|kind| lane.offered.get(&kind).map(|p| (kind, &p.manifest)))
             .filter(|(_, m)| m.version == fetch.version);
         let Some((kind, m)) = offered else {
             // Not offered, or no longer: an empty chunk says so.
@@ -1384,40 +1510,43 @@ impl Core {
             };
             self.out
                 .push(Output::Send(sid, Envelope::of(Body::Chunk(chunk))));
-            return self.set_phase(sid, Phase::Active(active));
+            return self.set_phase(sid, phase);
         };
         if fetch.offset >= m.size {
             return self.close(sid);
         }
         let sha256 = m.sha256;
         let len = (m.size - fetch.offset).min(MAX_CHUNK as u64) as u32;
-        active.fetching = Some((kind, fetch.version, fetch.offset));
+        lane.fetching = Some((kind, fetch.version, fetch.offset));
         self.out.push(Output::ReadChunk {
             sid,
-            device: active.device,
+            device: lane.device,
             sha256,
             offset: fetch.offset,
             len,
         });
-        self.set_phase(sid, Phase::Active(active));
+        self.set_phase(sid, phase);
     }
 
     /// Kept, advisory; a refusal or failure is alerted.
-    fn on_report(&mut self, sid: SessionId, mut active: ActiveSession, report: Report) {
-        // A Resync answers the Welcome and nothing else.
-        active.may_resync = false;
+    fn on_report(&mut self, sid: SessionId, mut phase: Phase, report: Report) {
         let (Some(kind), Some(outcome)) = (
             ArtifactKind::from_u32(report.kind),
             artifact::Outcome::from_u32(report.outcome),
         ) else {
+            // Of a kind or an outcome only a later protocol has.
+            return self.skip(sid, phase);
+        };
+        phase.end_resync_window();
+        let Some(lane) = phase.lane() else {
             return self.close(sid);
         };
-        let device = active.device;
+        let device = lane.device;
         // What the device says it applied it runs: later Offers this session are filtered by
         // it, so a pin cleared back to an older fleet default offers nothing older. It sends no
         // Offer of its own; the next re-offer uses it.
         if outcome == artifact::Outcome::Applied {
-            let v = &mut active.versions[kind.index()];
+            let v = &mut lane.versions[kind.index()];
             *v = (*v).max(report.version);
         }
         self.out.push(Output::RecordReport(ArtifactReport {
@@ -1440,11 +1569,11 @@ impl Core {
                 reason: report.reason,
             }));
         }
-        self.set_phase(sid, Phase::Active(active));
+        self.set_phase(sid, phase);
     }
 
     fn on_frame(&mut self, sid: SessionId, mut active: ActiveSession, verdict: Verdict) {
-        let device = active.device;
+        let device = active.lane.device;
         active.may_resync = false;
         let (outer, opened, frame) = match verdict {
             Verdict::Malformed => return self.close(sid),
@@ -1466,7 +1595,7 @@ impl Core {
         // A frame is never dropped without an answer: the device has already moved its
         // cursor past it. One the protocol does not allow closes the session.
         let outstanding = active.credit[i];
-        if outstanding <= 0 || !accepts(dev.state, class) {
+        if outstanding <= 0 || !takes_data(dev.state) {
             return self.close(sid);
         }
         let Some(epoch) = dev.epoch else {
@@ -1656,15 +1785,16 @@ impl Core {
         if !matches!(&session.phase, Phase::Quiescing { device: d, .. } if *d == device) {
             return;
         }
-        let Phase::Quiescing { hello, .. } =
-            std::mem::replace(&mut session.phase, Phase::AwaitHello)
+        let Phase::Quiescing {
+            hello, protocol, ..
+        } = std::mem::replace(&mut session.phase, Phase::AwaitHello)
         else {
             return;
         };
         if reload {
             return self.close(sid);
         }
-        self.open(sid, device, hello);
+        self.open(sid, device, hello, protocol);
         self.resume(sid);
     }
 
@@ -1686,15 +1816,15 @@ impl Core {
         device: DeviceKey,
         session: Option<SessionId>,
         commit: CommitId,
-    ) -> Option<(SessionId, bool, [u32; 4])> {
+    ) -> Option<(SessionId, bool, Terms)> {
         let sid = session?;
         match &self.sessions.get(&sid)?.phase {
             Phase::AwaitEpoch {
                 device: d,
                 commit: c,
                 may_resync,
-                versions,
-            } if *d == device && *c == commit => Some((sid, *may_resync, *versions)),
+                terms,
+            } if *d == device && *c == commit => Some((sid, *may_resync, *terms)),
             _ => None,
         }
     }
@@ -1923,10 +2053,15 @@ fn offer(set: &ArtifactSet) -> Envelope {
     }))
 }
 
-fn accepts(state: DeviceState, class: Class) -> bool {
-    match state {
-        DeviceState::Active | DeviceState::Stolen => true,
-        DeviceState::Hold => class == Class::P0,
-        DeviceState::Unclaimed | DeviceState::Revoked => false,
-    }
+/// Whether the device's state lets it upload. A `Hold` pauses every class alike (spec 5.4).
+fn takes_data(state: DeviceState) -> bool {
+    matches!(state, DeviceState::Active | DeviceState::Stolen)
+}
+
+/// The hardware id in a device certificate. The certificate is the registry's own, so its signature
+/// is not checked.
+fn certified_hardware(certificate: &[u8]) -> Option<String> {
+    DeviceCert::read_unverified(certificate)
+        .ok()
+        .map(|cert| cert.hardware_id)
 }

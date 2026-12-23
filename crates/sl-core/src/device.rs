@@ -17,7 +17,7 @@ use sl_proto::record::AnchorSource;
 use sl_proto::v2::block::{Define, Entry, TimeAnchor};
 use sl_proto::v2::trust::TrustStore;
 use sl_proto::value::Value;
-use sl_proto::wire::{Body, DeviceState, Envelope, PROTOCOL_VERSION};
+use sl_proto::wire::{Body, DeviceState, Envelope};
 
 use crate::control::{Control, Event};
 use crate::framer::Limits;
@@ -48,7 +48,7 @@ pub struct DeviceConfig {
     pub limits: Limits,
     pub compression: Compression,
     pub max_frames_per_poll: usize,
-    /// Whether Offers and Chunks of an active session reach the control lane, and its
+    /// Whether Offers and Chunks of an open session reach the control lane, and its
     /// reports and Fetches go out. Off, they go to the session, as before the control lane.
     pub control_lane: bool,
 }
@@ -205,6 +205,11 @@ impl<S: Storage, K: ArtifactSink> Device<S, K> {
         self.session.phase() != Phase::Disconnected
     }
 
+    /// How many messages the device has skipped in open sessions, as `Session::skipped` counts.
+    pub fn skipped(&self) -> u64 {
+        self.session.skipped()
+    }
+
     /// The state the server reported in its last Welcome.
     pub fn state(&self) -> DeviceState {
         self.session.state()
@@ -222,19 +227,21 @@ impl<S: Storage, K: ArtifactSink> Device<S, K> {
         self.control.on_disconnected();
     }
 
-    /// The shell's routing: with the control lane on and the session active, an Offer or a
-    /// Chunk goes to the control lane; everything else to the session. A session error drops
+    /// The shell's routing: with the control lane on and the session open (`Phase::is_open`), an
+    /// Offer or a Chunk goes to the control lane; everything else to the session. A session error drops
     /// the link (close the transport) and comes back to the shell, which decides whether it was
     /// its storage failing.
     pub fn receive(&mut self, msg: Envelope, now_ms: u64) -> Result<Vec<Envelope>, SessionError> {
-        let lane = self.cfg.control_lane && self.session.phase() == Phase::Active;
+        let lane = self.cfg.control_lane && self.session.phase().is_open();
         let msg = match msg.body {
             Some(Body::Offer(offer)) if lane => {
                 let utc = self.now_utc_ms(now_ms);
-                // The session is active, so this is a version the server speaks. The Welcome's
-                // own list of them comes with protocol 2.
-                self.control
-                    .on_offer(offer, self.anchor.active(), &[PROTOCOL_VERSION], utc);
+                self.control.on_offer(
+                    offer,
+                    self.anchor.active(),
+                    self.session.server_versions(),
+                    utc,
+                );
                 return Ok(Vec::new());
             }
             Some(Body::Chunk(chunk)) if lane => {
@@ -282,7 +289,7 @@ impl<S: Storage, K: ArtifactSink> Device<S, K> {
         self.session.send_now();
     }
 
-    /// Frames first, then, with the control lane on and the session active, its reports and
+    /// Frames first, then, with the control lane on and the session open, its reports and
     /// its one Fetch. A storage error reading them yields none and is kept for
     /// `take_storage_fault`; the control lane still polls.
     pub fn poll(&mut self, now_ms: u64) -> Vec<Envelope> {
@@ -293,7 +300,7 @@ impl<S: Storage, K: ArtifactSink> Device<S, K> {
                 Vec::new()
             }
         };
-        if self.cfg.control_lane && self.session.phase() == Phase::Active {
+        if self.cfg.control_lane && self.session.phase().is_open() {
             out.extend(self.control.poll(&mut self.sink));
         }
         out

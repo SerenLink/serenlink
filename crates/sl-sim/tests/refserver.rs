@@ -148,21 +148,18 @@ fn an_unknown_device_is_challenged_and_refused_like_a_bad_signature<S: NewServer
     );
 }
 
-fn hold_grants_credit_only_for_the_first_class<S: NewServer>() {
+fn hold_grants_no_credit_and_takes_no_frame<S: NewServer>() {
     let mut server = server::<S>(DeviceState::Hold);
-    let (sid, out) = handshake(&mut server, &[], [0; 3]);
-    assert_eq!(credited_classes(&out), [0]);
-    assert_eq!(
-        ack_of(&send(&mut server, sid, frame(START, Class::P0, 0, 1))),
-        (1, 0)
-    );
-
-    // A frame the device had no credit for is not dropped in silence: the device has
-    // already moved past it, and would never send it again. The session ends, and the
-    // device starts over from the marks of its next Welcome.
-    assert!(send(&mut server, sid, frame(START, Class::P1, 0, 1)).close);
-    assert!(server.stored(&DEVICE, Class::P1).is_empty());
-    assert_eq!(server.committed_next(&DEVICE, Class::P1), 0);
+    for class in Class::ALL {
+        let (sid, out) = handshake(&mut server, &[], [0; 3]);
+        assert!(credited_classes(&out).is_empty());
+        // A frame the device had no credit for is not dropped in silence: the device has
+        // already moved past it, and would never send it again. The session ends, and the
+        // device starts over from the marks of its next Welcome.
+        assert!(send(&mut server, sid, frame(START, class, 0, 1)).close);
+        assert!(server.stored(&DEVICE, class).is_empty());
+        assert_eq!(server.committed_next(&DEVICE, class), 0);
+    }
 }
 
 fn changing_a_devices_state_ends_its_session<S: NewServer>() {
@@ -174,7 +171,7 @@ fn changing_a_devices_state_ends_its_session<S: NewServer>() {
 
     let (_, out) = handshake(&mut server, &[], [0; 3]);
     assert_eq!(welcome_of(&out).state(), DeviceState::Hold);
-    assert_eq!(credited_classes(&out), [0]);
+    assert!(credited_classes(&out).is_empty());
 }
 
 fn an_unclaimed_device_gets_no_credit_and_nothing_is_stored<S: NewServer>() {
@@ -515,10 +512,9 @@ fn a_hello_is_bounded_before_the_device_has_proved_anything<S: NewServer>() {
         }
         env
     };
-    let cases: [fn(&mut Hello); 3] = [
+    let cases: [fn(&mut Hello); 2] = [
         |h| h.cursors = vec![Cursor::default(); 4],
         |h| h.protocol_versions = vec![1; 9],
-        |h| h.protocol_versions = vec![2],
     ];
     for damage in cases {
         let mut server = server::<S>(DeviceState::Active);
@@ -598,7 +594,7 @@ sl_sim::every_server! {
     a_first_connection_gets_an_epoch_marks_and_credit,
     a_bad_signature_closes_the_session,
     an_unknown_device_is_challenged_and_refused_like_a_bad_signature,
-    hold_grants_credit_only_for_the_first_class,
+    hold_grants_no_credit_and_takes_no_frame,
     changing_a_devices_state_ends_its_session,
     an_unclaimed_device_gets_no_credit_and_nothing_is_stored,
     the_same_sequence_with_different_content_is_a_conflict,

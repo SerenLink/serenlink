@@ -799,6 +799,9 @@ mod wrapper {
         fn alerts(&self) -> &[Alert] {
             ProtocolServer::alerts(&self.0)
         }
+        fn skipped(&self) -> u64 {
+            ProtocolServer::skipped(&self.0)
+        }
         fn arrivals(&self) -> &[(DeviceKey, Class)] {
             ProtocolServer::arrivals(&self.0)
         }

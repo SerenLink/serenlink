@@ -15,8 +15,8 @@ use sl_proto::v2::block::Block;
 use sl_proto::v2::frame::{ChainHash, MAX_FRAME_RECORDS, open};
 use sl_proto::value::Value;
 use sl_proto::wire::{
-    Ack, Auth, Body, Challenge, Credit, DeviceState, Envelope, Frame, Hello, Mark, Resync, Rewind,
-    Welcome,
+    Ack, Auth, Body, Challenge, Credit, DeviceState, Envelope, Frame, Hello, Mark,
+    PROTOCOL_VERSION, Resync, Rewind, Welcome,
 };
 use sl_server_core::test_identity::{self, SealAs, frame_of};
 use sl_sim::refserver::{RefServer, SessionId};
@@ -170,7 +170,8 @@ fn body() -> impl Strategy<Value = Body> {
             }),
         frame(),
         (bytes(20), bytes(20)).prop_map(|(device_id, epoch)| Body::Hello(Hello {
-            protocol_versions: vec![1],
+            protocol_versions: vec![PROTOCOL_VERSION],
+            hardware_id: test_identity::HARDWARE_ID.into(),
             device_id,
             epoch,
             cursors: Vec::new(),
@@ -288,7 +289,7 @@ fn active_session(log: &mut DurableLog<MemStorage>) -> Session<KeySigner> {
     s.on_message(
         Envelope::of(Body::Welcome(
             Welcome {
-                protocol_version: 1,
+                protocol_version: PROTOCOL_VERSION,
                 state: DeviceState::Active as i32,
                 server_time_ms: 0,
                 epoch: vec![5; 16],
@@ -317,7 +318,8 @@ fn active_server() -> (RefServer, SessionId, [u8; 16]) {
     );
     let sid = server.connect(sl_sim::TEST_BINDING);
     let hello = Hello {
-        protocol_versions: vec![1],
+        protocol_versions: vec![PROTOCOL_VERSION],
+        hardware_id: test_identity::HARDWARE_ID.into(),
         device_id: ID.to_vec(),
         epoch: Vec::new(),
         cursors: Vec::new(),
