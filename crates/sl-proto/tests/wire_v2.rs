@@ -6,7 +6,7 @@ fn frame() -> Frame {
         class: 1,
         first_seq: 10,
         end_seq: 14,
-        cursor_seq: Some(10),
+        cursor_seq: Some(7),
         chain_after: vec![7; 32],
         frame: vec![1, 2, 3],
         check: vec![],
@@ -108,6 +108,18 @@ fn the_checks_are_the_spec_s_bytes() {
         &3u32.to_le_bytes(),
     ]);
     assert_eq!(welcome.check_v2().to_vec(), want);
+    let want = first8(&[
+        b"serenlink-p2-frame",
+        &1u32.to_le_bytes(),
+        &10u64.to_le_bytes(),
+        &14u64.to_le_bytes(),
+        &7u64.to_le_bytes(),
+        &32u32.to_le_bytes(),
+        &[7; 32],
+        &3u32.to_le_bytes(),
+        &[1, 2, 3],
+    ]);
+    assert_eq!(frame().check_v2().to_vec(), want);
 }
 
 proptest::proptest! {

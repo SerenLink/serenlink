@@ -42,8 +42,9 @@ Check from Python: `tools/verify_evidence.py crates/sl-proto/vectors $(cat crate
 
 One protobuf `Envelope` per message of protocol 2 (tags in 5.1 of
 `docs/specs/2026-12-22-device-engine-and-protocol-2-design.md`), with every field set but the
-retired tag 1 of `Offer`, written by `tests/wire_vectors.rs`. Keys, signatures, certificates, manifests and the signed frame inside them
-are filler bytes: these files pin the tags and the checks, nothing else.
+retired tag 1 of `Offer`, written by `tests/wire_vectors.rs`. Keys, signatures, certificates,
+manifests and the signed frame inside them are filler bytes: these files pin the tags and the
+checks, nothing else.
 
 `floor-*` is the update-me floor (`Hello`, `Challenge`, `Auth`, `Offer`, `Fetch`, `Chunk`, `Report`,
 `UpdateRequired`): frozen from M6. The others are `Welcome`, `Ack`, `Rewind` and `Frame`, each with
