@@ -102,6 +102,37 @@ jobs:
         if: steps.attest.outputs.attested != 'true'
         run: nix develop -c env REQUIRE_UV=1 python3 -m unittest discover -s scripts
 
+  # Seeded faults against both servers (crates/sl-hunt): the seeds are in scripts/ci-checks.sh, and
+  # crates/sl-hunt/HUNTING.md says how to replay one that fails.
+  hunt:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2   # the merge commit and both its parents
+      - name: Already checked locally?
+        id: attest
+        run: |
+          r=attested=false base=${{ github.event.pull_request.base.sha }}
+          if [ "${{ github.event_name }}" = pull_request ] &&
+             git show "$base:scripts/verify-local-ci.sh" > "$RUNNER_TEMP/verify-local-ci.sh"; then
+            r=$(bash "$RUNNER_TEMP/verify-local-ci.sh" "$base" \
+                  ${{ github.event.pull_request.head.sha }} "$GITHUB_SHA") || r=attested=false
+          fi
+          echo "$r" >> "$GITHUB_OUTPUT"
+      - if: steps.attest.outputs.attested != 'true'
+        uses: cachix/install-nix-action@v32
+      # The cache key as in the `rust` job, for the reasons given there.
+      - if: steps.attest.outputs.attested != 'true'
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ hashFiles('Cargo.toml') }}
+          cmd-format: nix develop --ignore-environment --keep HOME -c {0}
+      - name: Build the hunt, then run its seeds
+        if: steps.attest.outputs.attested != 'true'
+        run: nix develop -c scripts/ci-checks.sh hunt
+
   # Each committed payload vector against its rule in the CDDL, with the reference `cddl` tool
   # (ADR 0014) from the flake's pinned nixpkgs. It takes seconds, so it always runs here and is
   # not part of the local CI attestation.

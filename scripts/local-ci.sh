@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Run the slow CI checks (scripts/ci-checks.sh rust and verifier) here instead of on GitHub's slow
-# runners, then sign HEAD with the local CI key so that PR CI skips them
+# Run the slow CI checks (scripts/ci-checks.sh rust, verifier and hunt) here instead of on
+# GitHub's slow runners, then sign HEAD with the local CI key so that PR CI skips them
 # (scripts/verify-local-ci.sh says when).
 #
 #   scripts/local-ci.sh            after the last commit, before `git push`
@@ -84,7 +84,8 @@ echo "local CI: checking $(git rev-parse --short "$head") in $src"
 # shell's cargo is gone. Some callers' stdin is a socket (an agent's shell tool, for some
 # commands), so --norc, and the checks get /dev/null, which is all they need.
 nix develop "path:$src" --ignore-environment --keep HOME --keep CARGO_TARGET_DIR --keep CARGO_HOME \
-  -c bash --norc -c 'cd "$1" && scripts/ci-checks.sh rust && scripts/ci-checks.sh verifier' \
+  -c bash --norc -c 'cd "$1" && scripts/ci-checks.sh rust && scripts/ci-checks.sh verifier &&
+    scripts/ci-checks.sh hunt' \
   _ "$src" </dev/null
 
 # Re-sign HEAD exactly as it was; update-ref refuses if HEAD moved during the run.
