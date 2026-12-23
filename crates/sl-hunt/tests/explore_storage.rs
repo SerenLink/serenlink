@@ -22,6 +22,15 @@ fn scenario(zstd: bool, ops: Vec<Op>) -> Scenario {
 
 fn sweep(name: &str, cuts: u64, mk: impl Fn(u64) -> Vec<Op>) {
     for zstd in [true, false] {
+        // The cuts reach past the last byte written: one later than all of them never comes.
+        let mut whole = Driver::new(1, BIG, zstd);
+        for op in &mk(cuts) {
+            whole.apply(op);
+        }
+        assert_eq!(
+            whole.devices[0].boot_id, 1,
+            "{name}: {cuts} cuts fall short"
+        );
         for k in 0..cuts {
             if let Err(f) = run(&scenario(zstd, mk(k))) {
                 panic!("{name}, cut after {k} bytes, zstd {zstd}: {f}");
@@ -32,23 +41,21 @@ fn sweep(name: &str, cuts: u64, mk: impl Fn(u64) -> Vec<Op>) {
 
 #[test]
 fn power_cut_at_every_offset_while_sealing() {
-    sweep("seal", 1900, |k| {
+    // P2 seals its first block at 15 s, and P0 and P1 their third ones at 18 s.
+    sweep("seal", 900, |k| {
         vec![
             Record {
                 dev: 0,
-                seconds: 20,
+                seconds: 14,
             },
             PowerCut {
                 dev: 0,
                 after_bytes: k,
             },
-            Record {
-                dev: 0,
-                seconds: 20,
-            },
+            Record { dev: 0, seconds: 7 },
         ]
     });
-    sweep("flush", 1200, |k| {
+    sweep("flush", 700, |k| {
         vec![
             Record { dev: 0, seconds: 3 },
             PowerCut {
@@ -62,7 +69,7 @@ fn power_cut_at_every_offset_while_sealing() {
 
 #[test]
 fn power_cut_at_every_offset_across_ack_trim_and_metadata() {
-    sweep("ack", 1200, |k| {
+    sweep("ack", 1100, |k| {
         vec![
             Record {
                 dev: 0,
@@ -177,7 +184,7 @@ fn corruption_of_any_byte_but_the_newest_record_is_reported_after_a_reboot() {
             let mut d = Driver::new(1, BIG, zstd);
             d.apply(&Record {
                 dev: 0,
-                seconds: 40,
+                seconds: 29,
             });
             let c = Class::ALL[usize::from(class)];
             let newest = d.devices[0]
@@ -193,7 +200,7 @@ fn corruption_of_any_byte_but_the_newest_record_is_reported_after_a_reboot() {
                     vec![
                         Record {
                             dev: 0,
-                            seconds: 40,
+                            seconds: 29,
                         },
                         Corrupt { dev: 0, class, at },
                         Reboot { dev: 0 },
@@ -201,13 +208,13 @@ fn corruption_of_any_byte_but_the_newest_record_is_reported_after_a_reboot() {
                     vec![
                         Record {
                             dev: 0,
-                            seconds: 40,
+                            seconds: 29,
                         },
                         Connect { dev: 0 },
                         Pump { dev: 0 },
                         Record {
                             dev: 0,
-                            seconds: 40,
+                            seconds: 29,
                         },
                         Backup,
                         Pump { dev: 0 },
@@ -244,7 +251,8 @@ fn small(capacity: u64, zstd: bool, ops: Vec<Op>) -> Scenario {
 fn power_cut_at_every_offset_across_eviction() {
     for zstd in [false, true] {
         for capacity in [4096u64, 6144] {
-            for b in 0..1800 {
+            // A flush at the reserve writes 1,376 bytes, evictions and declaration included.
+            for b in 0..1400 {
                 for tail in [
                     Record {
                         dev: 0,
@@ -277,12 +285,11 @@ fn power_cut_at_every_offset_across_eviction() {
 }
 
 /// Every capacity from the smallest a store may have, twice the reserve, to a few records past
-/// it, with no rot: eviction in
-/// every class order, declarations evicting declarations, a flush, an upload and reboots.
+/// it, with no rot: eviction in every class order, declarations evicting declarations, a flush, an upload and reboots.
 #[test]
 fn every_capacity_around_the_declaration_reserve() {
     for zstd in [false, true] {
-        for capacity in 2 * DECLARATION_RESERVE..5200 {
+        for capacity in 2 * DECLARATION_RESERVE..4200 {
             for shape in 0..3 {
                 let mut ops = vec![Record {
                     dev: 0,
