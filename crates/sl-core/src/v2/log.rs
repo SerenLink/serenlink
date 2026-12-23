@@ -935,9 +935,9 @@ impl<S: Storage> DurableLog<S> {
     }
 
     /// Remove every byte of a class before `next_offset`, the end of a record returned by
-    /// `front_records` or, when all of it goes, of the class, and say which sequence numbers went, from the first readable record on.
-    /// The caller has declared them, and what rotted before that record: from `front_seq` on, and
-    /// with all of the class up to `next_seq`.
+    /// `front_records` or, when all of it goes, of the class, and say which sequence numbers
+    /// went, from the first readable record on. The caller has declared them, and what rotted
+    /// before that record: from `front_seq` on, and with all of the class up to `next_seq`.
     pub fn evict_through(
         &mut self,
         class: Class,
