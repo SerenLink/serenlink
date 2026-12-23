@@ -52,8 +52,7 @@ hunt() {
   echo "[2/3] differential"
   "$h" run --profile everything --seeds 0..300 --differential
   echo "[3/3] each profile"
-  # Seeds 11 (everything) and 872 (storage) are known to fail until the new log lands.
-  "$h" run --profile everything      --seeds 12..300 & pids+=($!)
+  "$h" run --profile everything      --seeds 0..300 & pids+=($!)
   "$h" run --profile storage         --seeds 0..500  & pids+=($!)
   "$h" run --profile byzantine       --seeds 0..500 --server gateway & pids+=($!)
   "$h" run --profile gateway         --seeds 0..500 --server gateway & pids+=($!)
