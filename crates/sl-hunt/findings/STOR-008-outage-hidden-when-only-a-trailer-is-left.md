@@ -50,4 +50,24 @@ a newest record rotted in its header and its trailer.
 
 ## Variants
 
-None known.
+`everything` 0..10000 (2026-12-23) fails on 4 seeds, the same on each server: 3982, 4081, 5507 and
+5651. Each shrinks to 4 or 5 ops with the same cause. They show that:
+
+- it is not only one record in one class. In 3982, 4081 and 5651 the headers of a P0 and a P1
+  record rot, and no other record names a boot;
+- a restore from an image does as a reboot does (5507: `CloneDevice` after the rot);
+- a power cut at the boot that found the rot, or just before it, changes nothing (3982, 5651).
+
+The smallest, 4081:
+
+```rust
+// one device, 16 KiB, no compression
+Record { dev: 0, seconds: 6 },
+RotEdge { device: 0, class: 0, part: Header, bits: 2 },
+RotEdge { device: 0, class: 1, part: Header, bits: 2 },
+Reboot { dev: 0 },
+```
+
+Checked by experiment, not proposed as the fix: with `measure_outage` declaring an outage from the
+start of time when `last_boot()` is `None` and the log has used a sequence number, these four seeds
+and `storage` 1071 pass.

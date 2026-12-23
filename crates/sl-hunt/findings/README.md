@@ -13,14 +13,14 @@ one are left out.
 
 ## Current status
 
-One known failing seed: `storage` 1071, STOR-008. Last run wide on 2026-12-23, with format 2,
-protocol 2 and their own faults in the hunt (`HUNTING.md`): `everything` 0..2000 on each server
-and compared, `storage` 0..3000, `byzantine` and `gateway` 0..2000 on the gateway, `identity`
+Five known failing seeds, all STOR-008: `storage` 1071 and `everything` 3982, 4081, 5507 and 5651.
+Last run wide on 2026-12-23, with format 2, protocol 2 and their own faults in the hunt
+(`HUNTING.md`): `everything` 0..10000 on each server, 0..2000 of it compared, `storage` 0..3000, `byzantine` and `gateway` 0..2000 on the gateway, `identity`
 0..1000, `control` 0..500 and `credit` 0..500 on the gateway.
 
 One finding is open, STOR-008 (`HiddenOutage:Heal`): the only record a log ever held rots in its
 header, and the outage after it is not declared. The spec does not say from when it should be. It
-takes a rot before the metadata is first written, so a wide enough `storage` run can meet it. Its
+takes a rot before the metadata is first written, so a wide enough run with rot can meet it. Its
 test is the only one ignored.
 
 Residual 1's four seeds (`storage` 872, 917 and 1139, `everything` 11) are kept as shrunk
