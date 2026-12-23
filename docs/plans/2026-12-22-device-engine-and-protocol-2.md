@@ -754,6 +754,13 @@ proptest::proptest! {
 git add crates && git commit -m "sl-proto: the protocol 2 messages, their checks and vectors"
 ```
 
+> **Amended 2026-12-23 (#163).** Five departures.
+> - "Nothing live changes" needed a line in `Session::on_message`. A message kind the build does not know is skipped once the session is active; with tags 14 and 15 known, `Frame` and `UpdateRequired` would have closed it instead. An active session ignores both, and `tests/session.rs` holds it to that. Tasks 9 and 10 replace the line.
+> - `an_unknown_field_is_skipped` put the unknown field beside the message, in the envelope, and not in the message, which is what its comment promises. It now tries both places.
+> - The fuzz crate takes `prost` as a dependency of its own, for `Envelope::decode`. The target is run with the committed messages as seeds.
+> - `UpdateRequired` is documented as spec 5.2 has it: also sent when the versions in common are all below `min_full_version`.
+> - `tools/test_verify_evidence.py` copied every entry of `vectors/` as a file and failed on the new directory. It copies the files only; the verifier itself does not change.
+
 ---
 
 ### Task 5: The local log on format 2
