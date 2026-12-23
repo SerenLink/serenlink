@@ -6,6 +6,7 @@ use sl_proto::v2::device_cert::{DeviceCert, MAX_DEVICE_CERT_BYTES};
 use sl_proto::v2::identity::IdentityCert;
 use sl_proto::v2::refusal::Refusal;
 use sl_proto::v2::release::{ReleaseSecret, Roles};
+use sl_proto::v2::signed::{Kind, seal_one};
 use sl_proto::v2::trust::{FloorStep, IdentityRevocation, Thresholds, TrustStore};
 
 fn store_with(key: &ReleaseSecret) -> TrustStore {
@@ -193,12 +194,53 @@ fn a_device_certificate_is_small_and_bound_to_its_issuer() {
         "{} bytes",
         signed.len()
     );
-    assert_eq!(DeviceCert::open(&signed, &issuer.public_key()), Ok(cert));
+    assert_eq!(
+        DeviceCert::open(&signed, &issuer.public_key()),
+        Ok(cert.clone())
+    );
     let other = KeySigner::from_seed([8; 32]);
     assert_eq!(
         DeviceCert::open(&signed, &other.public_key()),
         Err(Refusal::BadSignature)
     );
+    assert_eq!(DeviceCert::read_unverified(&signed), Ok(cert));
+}
+
+#[test]
+fn a_certificate_read_without_its_issuer_is_still_held_to_the_format() {
+    let cert = DeviceCert {
+        public_key: [5; 32],
+        device_id: [7; 16],
+        hardware_id: "signalk-wasm".into(),
+        serial: 10,
+    };
+    let signed = cert.sign(&KeySigner::from_seed([4; 32])).unwrap();
+    // Only the signature, the last 64 bytes, may be wrong.
+    let mut forged = signed.clone();
+    *forged.last_mut().unwrap() ^= 1;
+    assert_eq!(DeviceCert::read_unverified(&forged), Ok(cert.clone()));
+
+    let read = |bytes: &[u8]| DeviceCert::read_unverified(bytes).err();
+    assert_eq!(read(&[]), Some(Refusal::Malformed));
+    assert_eq!(read(&signed[..signed.len() - 1]), Some(Refusal::Malformed));
+    let too_long = [&signed[..], &[0; MAX_DEVICE_CERT_BYTES][..]].concat();
+    assert_eq!(read(&too_long), Some(Refusal::TooLarge));
+    let frame = seal_one(
+        Kind::Frame,
+        cert.to_payload(),
+        &KeySigner::from_seed([4; 32]),
+    );
+    assert!(read(&frame).is_some(), "another kind of object");
+    let nameless = DeviceCert {
+        hardware_id: String::new(),
+        ..cert
+    };
+    let nameless = seal_one(
+        Kind::DeviceCert,
+        nameless.to_payload(),
+        &KeySigner::from_seed([4; 32]),
+    );
+    assert_eq!(read(&nameless), Some(Refusal::Malformed));
 }
 
 #[test]
