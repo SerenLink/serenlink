@@ -128,7 +128,8 @@ fn vectors() -> Vec<(&'static str, Body)> {
                     class: 1,
                     first_seq: 300,
                     end_seq: 312,
-                    cursor_seq: Some(300),
+                    // A jump: the cursor stood below the frame's first record.
+                    cursor_seq: Some(288),
                     chain_after: vec![0xC2; 32],
                     frame: vec![0xF0; 7],
                     check: vec![],
