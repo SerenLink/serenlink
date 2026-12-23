@@ -35,6 +35,17 @@ impl NewServer for SimGateway {
             Witness::Snapshot,
         )
     }
+
+    fn with_quarantine_quota(hostname: &str, grant: [u64; 3], quota: u64) -> Self {
+        let mut config = Config::reference(hostname, grant);
+        config.limits.quarantine_quota = quota;
+        SyncGateway::new(
+            MemStore::new(),
+            config,
+            Box::new(CounterEntropy::default()),
+            Witness::Snapshot,
+        )
+    }
 }
 
 impl<S: TestStore> ProtocolServer for SyncGateway<S> {
