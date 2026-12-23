@@ -4,9 +4,9 @@ use core::cell::Cell;
 
 use sl_core::mem_storage::MemStorage;
 use sl_core::storage::{Storage, StorageError};
-use sl_core::v2::log::{DECLARATION_RESERVE, DurableLog, Lineage, LostRange, OpenError, Recovery};
-use sl_core::v2::meta::Meta;
-use sl_core::v2::record::{
+use sl_core::log::{DECLARATION_RESERVE, DurableLog, Lineage, LostRange, OpenError, Recovery};
+use sl_core::meta::Meta;
+use sl_core::record::{
     HEADER_LEN, MAX_RECORD_BLOCK, OVERHEAD, TRAILER_LEN, Trailer, VERSION, build,
 };
 use sl_proto::ids::Class;
