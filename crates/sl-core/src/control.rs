@@ -3,7 +3,7 @@
 //!
 //! `Control` sits beside `Session`, not inside it: the shell routes `Offer` and `Chunk` here
 //! while the session is `Active` and sends what `poll` returns after `Session::poll`, so data
-//! batches go first in each round and one `Fetch` in flight bounds what the lane costs them.
+//! frames go first in each round and one `Fetch` in flight bounds what the lane costs them.
 //!
 //! Of the four kinds, only the trust store is applied here (through `TrustAnchor::offer`); the
 //! rest go to the shell's `ArtifactSink`. Versions only go up: an offer that is not newer than
