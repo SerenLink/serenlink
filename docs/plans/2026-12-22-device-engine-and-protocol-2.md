@@ -2757,6 +2757,21 @@ The spec's status becomes "implemented"; `docs/architecture.md` describes what i
 git add -A && git commit -m "sim: a boat's day on both servers closes M2 slice A"
 ```
 
+> **Amended 2026-12-23 (#172).** What was done differs from the steps above in these points.
+>
+> 1. *The spec's status stays "proposed".* Section 8 asks that 10,000 seeds of `everything` pass on both servers. 9,996 do. 3982, 4081, 5507 and 5651 fail on each, with `HiddenOutage:Heal`: they are STOR-008, which is open and waits for the owner. The rest of section 8 is shown. For the same reason the commit does not say that it closes the slice, and the comment on the epic waits.
+> 2. *Nine outages, not five.* In hours 3, 9, 15 and 21 the power cut falls inside `run(60)`, and `Boat::run` restarts the boat there; the plan's `reboot()` after it is a second restart. With the week's that makes 1 + 4 × 2. The day itself is the plan's.
+> 3. *`World::record_sent()`* takes no argument, and `World::sent()` gives the messages: a borrowed list could not be read while the world is in use. A close is an empty message.
+> 4. *The test asks for more.* `assert_nothing_was_lost`: the log has room for the week, so the day declares no loss. More than 200 messages are sent, so an empty day does not pass. Every outage covers the time in which nothing was recorded. The two days run in two threads, about 15 s in a test build.
+> 5. *Fuzzing has no address sanitizer.* nixpkgs' rustc comes without its runtime, so the targets were built with `cargo fuzz build -s none`. Debug assertions and overflow checks were on; a bad read in zstd's C code would not be seen.
+> 6. *Mutants.* 418 in `sl-core`: 328 caught, 24 timed out, 50 do not build, 16 missed. New tests kill 12 of the 16. The other four are equivalent, all in `log.rs`:
+>    - `next_header`, `<` to `<=` at the end of the log: one more turn finds no header there and marks a skip of no bytes.
+>    - `lineage`, `>` to `>=`: equality has returned on the line before.
+>    - `cut_torn`, `>` to `>=`: it cuts the log at the end it has.
+>    - `trim`, `<` to `<=`: a cursor at that offset has passed the trimmed records, so its floor is no lower than theirs.
+>
+>    20 in `sl-server-core`'s `check.rs`: 17 caught, 3 do not build.
+
 ---
 
 ## Coverage of the spec
