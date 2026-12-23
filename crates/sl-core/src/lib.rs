@@ -15,3 +15,4 @@ pub mod sink;
 pub mod storage;
 pub mod summary;
 pub mod trust;
+pub mod v2;
