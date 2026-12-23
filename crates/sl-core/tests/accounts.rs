@@ -13,9 +13,9 @@ use sl_core::log::{DECLARATION_RESERVE, DurableLog};
 use sl_core::mem_storage::MemStorage;
 use sl_core::record::OVERHEAD;
 use sl_core::recorder::{Recorder, RecorderConfig, Restart, Sealed};
+use sl_proto::frame::block_hash;
 use sl_proto::ids::Class;
 use sl_proto::record::{Gap, GapReason};
-use sl_proto::v2::frame::block_hash;
 use sl_proto::value::{Value, ValueType};
 
 /// The smallest store that is never stuck: evicting all of it frees room for the largest

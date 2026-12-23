@@ -7,7 +7,7 @@ fuzz_target!(|data: &[u8]| {
     let Ok(e) = Envelope::decode(data) else { return };
     match &e.body {
         Some(Body::Frame(f)) => {
-            let _ = (f.is_intact(), sl_proto::v2::frame::open(&f.frame, &[1; 32]));
+            let _ = (f.is_intact(), sl_proto::frame::open(&f.frame, &[1; 32]));
         }
         Some(Body::Welcome(w)) => {
             let _ = w.fields_check();

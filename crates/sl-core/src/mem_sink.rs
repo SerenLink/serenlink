@@ -3,7 +3,7 @@
 use alloc::vec::Vec;
 
 use sl_proto::artifact::ArtifactKind;
-use sl_proto::v2::manifest::Manifest;
+use sl_proto::manifest::Manifest;
 
 use crate::sink::{ApplyResult, ArtifactSink, SinkError};
 

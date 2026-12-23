@@ -6,12 +6,12 @@ use std::path::Path;
 use sha2::{Digest, Sha256};
 use sl_proto::artifact::ArtifactKind;
 use sl_proto::auth::{KeySigner, Signer as _};
-use sl_proto::v2::identity::{IdentityCert, ServerIdentity};
-use sl_proto::v2::manifest::Manifest;
-use sl_proto::v2::refusal::Refusal;
-use sl_proto::v2::release::{ReleaseKey, ReleaseSecret, Roles};
-use sl_proto::v2::signed::{self, Kind};
-use sl_proto::v2::trust::{IdentityRevocation, Thresholds, TrustStore};
+use sl_proto::identity::{IdentityCert, ServerIdentity};
+use sl_proto::manifest::Manifest;
+use sl_proto::refusal::Refusal;
+use sl_proto::release::{ReleaseKey, ReleaseSecret, Roles};
+use sl_proto::signed::{self, Kind};
+use sl_proto::trust::{IdentityRevocation, Thresholds, TrustStore};
 
 /// A release key is named by its Ed25519 seed, which decides its SLH-DSA half too.
 pub const RELEASE: [u8; 32] = [0x11; 32];

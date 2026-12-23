@@ -2,10 +2,10 @@
 use std::path::{Path, PathBuf};
 
 use sl_proto::artifact::ArtifactKind;
-use sl_proto::v2::device_cert::DeviceCert;
-use sl_proto::v2::manifest::Manifest;
-use sl_proto::v2::refusal::Refusal;
-use sl_proto::v2::trust::TrustStore;
+use sl_proto::device_cert::DeviceCert;
+use sl_proto::manifest::Manifest;
+use sl_proto::refusal::Refusal;
+use sl_proto::trust::TrustStore;
 use sl_server_core::test_identity::{
     HARDWARE_ID, RELEASE_SEED, ROGUE_SEED, device_cert, identity, manifest, manifest_for,
     sign_manifest, signed_once, trust, trust_store,

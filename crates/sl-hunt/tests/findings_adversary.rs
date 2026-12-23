@@ -9,12 +9,12 @@ use sl_core::log::DurableLog;
 use sl_core::mem_storage::MemStorage;
 use sl_core::session::{Session, SessionConfig, SessionError};
 use sl_proto::auth::{KeySigner, Signer, auth_message};
+use sl_proto::block::Block;
 use sl_proto::compress::Compression;
+use sl_proto::frame::{MAX_FRAME_BLOCKS_BYTES, MAX_FRAME_BYTES, MAX_FRAME_RECORDS};
 use sl_proto::ids::Class;
-use sl_proto::v2::block::Block;
-use sl_proto::v2::frame::{MAX_FRAME_BLOCKS_BYTES, MAX_FRAME_BYTES, MAX_FRAME_RECORDS};
-use sl_proto::v2::refusal::Refusal;
-use sl_proto::v2::signed::{Kind, open_one, seal_one};
+use sl_proto::refusal::Refusal;
+use sl_proto::signed::{Kind, open_one, seal_one};
 use sl_proto::value::Value;
 use sl_proto::wire::{
     Ack, Auth, Body, Credit, DeviceState, Envelope, Frame, Hello, PROTOCOL_VERSION, Rewind, Welcome,

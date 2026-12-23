@@ -1,6 +1,6 @@
 #![no_main]
 use libfuzzer_sys::fuzz_target;
-use sl_proto::v2::block::Block;
+use sl_proto::block::Block;
 
 fuzz_target!(|data: &[u8]| {
     if let Ok(b) = Block::decode_bounded(data, 100_000) {

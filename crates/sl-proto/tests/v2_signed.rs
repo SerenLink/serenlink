@@ -2,23 +2,23 @@ mod common;
 
 use common::{countersigned, deep, secret, under_1000, with_unprotected};
 use sha2::{Digest, Sha256};
+use sl_proto::alg::{self, Alg};
 use sl_proto::artifact::ArtifactKind;
 use sl_proto::auth::{KeySigner, Signer as _};
-use sl_proto::v2::alg::{self, Alg};
-use sl_proto::v2::cbor::MAX_DEPTH;
-use sl_proto::v2::coset::cbor::value::Value;
-use sl_proto::v2::coset::{
+use sl_proto::cbor::MAX_DEPTH;
+use sl_proto::coset::cbor::value::Value;
+use sl_proto::coset::{
     AsCborValue, CoseSign, CoseSign1, CoseSign1Builder, CoseSignBuilder, CoseSignatureBuilder,
     Header, HeaderBuilder, Label, RegisteredLabelWithPrivate, TaggedCborSerializable,
 };
-use sl_proto::v2::identity::IdentityCert;
-use sl_proto::v2::manifest::Manifest;
-use sl_proto::v2::refusal::Refusal;
-use sl_proto::v2::release::{ReleaseSecret, Roles};
-use sl_proto::v2::signed::{
+use sl_proto::identity::IdentityCert;
+use sl_proto::manifest::Manifest;
+use sl_proto::refusal::Refusal;
+use sl_proto::release::{ReleaseSecret, Roles};
+use sl_proto::signed::{
     FORMAT_LABEL, Kind, open_multi, open_one, payload_unverified, seal_multi, seal_one,
 };
-use sl_proto::v2::trust::TrustStore;
+use sl_proto::trust::TrustStore;
 
 const CAP: usize = 64 * 1024;
 
@@ -280,13 +280,13 @@ fn a_protected_header_in_another_key_order_is_refused() {
         CoseSign1::from_tagged_slice(&seal_one(Kind::Frame, b"f".to_vec(), &device)).unwrap();
     let original = one.protected.original_data.clone().unwrap();
     let Value::Map(mut entries) =
-        sl_proto::v2::coset::cbor::de::from_reader::<Value, _>(&original[..]).unwrap()
+        sl_proto::coset::cbor::de::from_reader::<Value, _>(&original[..]).unwrap()
     else {
         panic!("protected header is not a map")
     };
     entries.reverse();
     let mut reordered = Vec::new();
-    sl_proto::v2::coset::cbor::ser::into_writer(&Value::Map(entries), &mut reordered).unwrap();
+    sl_proto::coset::cbor::ser::into_writer(&Value::Map(entries), &mut reordered).unwrap();
     one.protected.original_data = Some(reordered);
     let b = one.to_tagged_vec().unwrap();
     assert_eq!(
@@ -485,7 +485,7 @@ fn reheader_one(bytes: &[u8], edit: impl FnOnce(&mut Header)) -> Vec<u8> {
     s.to_tagged_vec().unwrap()
 }
 
-fn private(l: i64) -> RegisteredLabelWithPrivate<sl_proto::v2::coset::iana::HeaderParameter> {
+fn private(l: i64) -> RegisteredLabelWithPrivate<sl_proto::coset::iana::HeaderParameter> {
     RegisteredLabelWithPrivate::PrivateUse(l)
 }
 
@@ -637,7 +637,7 @@ fn a_counter_signature_is_refused_before_coset_recurses_into_it() {
 
     // The same in the unprotected header: `{7: [chain, {}, h'']}`.
     let mut header = vec![0xa1, 0x07, 0x83];
-    sl_proto::v2::coset::cbor::ser::into_writer(&Value::Bytes(chain), &mut header).unwrap();
+    sl_proto::coset::cbor::ser::into_writer(&Value::Bytes(chain), &mut header).unwrap();
     header.extend([0xa0, 0x40]);
     let opened = open_all(
         &with_unprotected(&one, &header),
@@ -662,7 +662,7 @@ where
     T: TaggedCborSerializable + AsCborValue,
 {
     let mut encoded = Vec::new();
-    sl_proto::v2::coset::cbor::ser::into_writer(header, &mut encoded).unwrap();
+    sl_proto::coset::cbor::ser::into_writer(header, &mut encoded).unwrap();
     let Value::Array(mut items) = T::from_tagged_slice(bytes)
         .unwrap()
         .to_cbor_value()
@@ -673,7 +673,7 @@ where
     items[0] = Value::Bytes(encoded);
     let object = Value::Tag(T::TAG, Box::new(Value::Array(items)));
     let mut out = Vec::new();
-    sl_proto::v2::coset::cbor::ser::into_writer(&object, &mut out).unwrap();
+    sl_proto::coset::cbor::ser::into_writer(&object, &mut out).unwrap();
     out
 }
 

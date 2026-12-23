@@ -3,7 +3,7 @@
 - **Class:** bug
 - **Severity:** panic (memory exhaustion: an allocation failure aborts the process)
 - **Signature:** none (hand-built hostile-device batch against `RefServer`)
-- **Found with:** reading `sl-sim/src/refserver.rs::decode` and `sl-proto/src/block.rs::decode`, confirmed with a counting allocator
+- **Found with:** reading `sl-sim/src/refserver.rs::decode` and `sl-proto/src/block.rs::decode` (the v1 codec, since removed), confirmed with a counting allocator
 - **Test:** `tests/findings_adversary.rs::adv_002_a_lying_record_count_lets_a_small_frame_allocate_40x_its_blocks` (rebuilt with format 2, where a frame takes the place of a batch)
 - **Fixed:** the block is decoded against the count its batch claims (`Block::decode_bounded`)
 
@@ -39,7 +39,7 @@ remaining bytes, and each sample costs as little as one byte to claim).
 ## Suspected cause (hypothesis)
 
 `crates/sl-sim/src/refserver.rs:508-517`: the record limit is applied to the claimed count, not
-to what the block itself declares while decoding. `crates/sl-proto/src/block.rs:191-207` has no
+to what the block itself declares while decoding. `crates/sl-proto/src/block.rs:191-207` (v1) has no
 cap on records per block and pre-allocates `n` per-sample structures. A fix would bound records
 inside `Block::decode` (e.g. a `decode_with_limit(max_records)` that fails once the running total
 exceeds the claim / `MAX_RECORDS`), so the check really happens before the work.

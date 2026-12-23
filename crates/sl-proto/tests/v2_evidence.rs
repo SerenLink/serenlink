@@ -1,25 +1,25 @@
 mod common;
 
 use common::{World, deep, secret, signed_frame, under_1000, with_unprotected, world};
-use sl_proto::v2::alg::Alg;
-use sl_proto::v2::cbor::{self, MAX_DEPTH};
-use sl_proto::v2::coset::cbor::value::Value;
-use sl_proto::v2::coset::{
+use sl_proto::alg::Alg;
+use sl_proto::cbor::{self, MAX_DEPTH};
+use sl_proto::coset::cbor::value::Value;
+use sl_proto::coset::{
     CoseSign1, Header, Label, RegisteredLabelWithPrivate, TaggedCborSerializable,
 };
-use sl_proto::v2::device_cert::DeviceCert;
-use sl_proto::v2::frame;
-use sl_proto::v2::identity::IdentityCert;
-use sl_proto::v2::merkle::{Hash, MemTree, node_hash, verify_consistency};
-use sl_proto::v2::receipt::{
+use sl_proto::device_cert::DeviceCert;
+use sl_proto::frame;
+use sl_proto::identity::IdentityCert;
+use sl_proto::merkle::{Hash, MemTree, node_hash, verify_consistency};
+use sl_proto::receipt::{
     CHECKPOINT_MS_LABEL, Checkpoint, KeyProtection, LogEntry, MAX_ANCHOR_BYTES, MAX_RECEIPT_BYTES,
     MAX_STATEMENT_BYTES, RECEIPTS_LABEL, REGISTERED_MS_LABEL, TREE_SIZE_LABEL, anchor, attach,
     receipt, verify_evidence,
 };
-use sl_proto::v2::refusal::Refusal;
-use sl_proto::v2::release::{ReleaseSecret, Roles};
-use sl_proto::v2::signed::{FORMAT_LABEL, Kind, seal_one};
-use sl_proto::v2::trust::{FloorStep, IdentityRevocation, TrustStore};
+use sl_proto::refusal::Refusal;
+use sl_proto::release::{ReleaseSecret, Roles};
+use sl_proto::signed::{FORMAT_LABEL, Kind, seal_one};
+use sl_proto::trust::{FloorStep, IdentityRevocation, TrustStore};
 
 const T0: u64 = 1_796_000_000_000;
 const CERT_MS: u64 = T0 + 500;

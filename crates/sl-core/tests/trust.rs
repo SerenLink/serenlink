@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 use sl_core::mem_storage::MemStorage;
 use sl_core::storage::{META_SLOTS, Storage, StorageError};
 use sl_core::trust::{OfferError, OpenError, TRUST_SLOTS, TrustAnchor};
-use sl_proto::v2::refusal::Refusal;
+use sl_proto::refusal::Refusal;
 
 #[test]
 fn a_fresh_device_trusts_its_baseline() {

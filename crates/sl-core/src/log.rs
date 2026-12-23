@@ -7,10 +7,10 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use sl_proto::ids::Class;
-use sl_proto::v2::frame::{
+use sl_proto::frame::{
     ChainHash, MAX_FRAME_BLOCKS_BYTES, MAX_FRAME_RECORDS, SealedBlock, block_hash,
 };
+use sl_proto::ids::Class;
 
 use crate::meta::Meta;
 use crate::record::{

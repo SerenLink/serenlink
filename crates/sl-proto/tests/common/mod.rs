@@ -1,13 +1,13 @@
 #![allow(dead_code)]
 use sl_proto::auth::{KeySigner, Signer as _};
+use sl_proto::block::Block;
 use sl_proto::compress::Compression;
+use sl_proto::device_cert::DeviceCert;
+use sl_proto::frame::{self, FrameHeader, SealedBlock};
+use sl_proto::identity::IdentityCert;
 use sl_proto::ids::Class;
-use sl_proto::v2::block::Block;
-use sl_proto::v2::device_cert::DeviceCert;
-use sl_proto::v2::frame::{self, FrameHeader, SealedBlock};
-use sl_proto::v2::identity::IdentityCert;
-use sl_proto::v2::release::{ReleaseSecret, Roles};
-use sl_proto::v2::trust::{Thresholds, TrustStore};
+use sl_proto::release::{ReleaseSecret, Roles};
+use sl_proto::trust::{Thresholds, TrustStore};
 use sl_proto::value::Value;
 
 /// A release key from fixed seeds, distinct per `n`.
@@ -117,9 +117,9 @@ pub fn signed_frame(w: &World, first_seq: u64, n: u64) -> Vec<u8> {
     frame::seal(&header, &sealed_blocks(n, first_seq), &w.device).unwrap()
 }
 
-fn cbor(v: &sl_proto::v2::coset::cbor::value::Value) -> Vec<u8> {
+fn cbor(v: &sl_proto::coset::cbor::value::Value) -> Vec<u8> {
     let mut out = Vec::new();
-    sl_proto::v2::coset::cbor::ser::into_writer(v, &mut out).unwrap();
+    sl_proto::coset::cbor::ser::into_writer(v, &mut out).unwrap();
     out
 }
 
@@ -143,7 +143,7 @@ pub fn under_1000(value: &[u8]) -> Vec<u8> {
 /// another, `levels` deep. coset decodes each level's header on its own, with a fresh
 /// recursion limit, so the bstrs nest where no depth limit sees them.
 pub fn countersigned(levels: usize) -> Vec<u8> {
-    use sl_proto::v2::coset::cbor::value::Value;
+    use sl_proto::coset::cbor::value::Value;
     let mut h = vec![0xa0];
     for _ in 0..levels {
         let mut next = vec![0xa1, 0x07, 0x83];
@@ -157,8 +157,8 @@ pub fn countersigned(levels: usize) -> Vec<u8> {
 /// A tagged COSE_Sign1 or COSE_Sign with its body's unprotected header replaced by `header`,
 /// given as raw CBOR.
 pub fn with_unprotected(object: &[u8], header: &[u8]) -> Vec<u8> {
-    use sl_proto::v2::coset::cbor::value::Value;
-    let Value::Tag(tag, inner) = sl_proto::v2::coset::cbor::de::from_reader(object).unwrap() else {
+    use sl_proto::coset::cbor::value::Value;
+    let Value::Tag(tag, inner) = sl_proto::coset::cbor::de::from_reader(object).unwrap() else {
         panic!("not a tagged object")
     };
     let Value::Array(items) = *inner else {

@@ -5,13 +5,13 @@ use alloc::vec::Vec;
 
 use sl_proto::artifact::ArtifactKind;
 use sl_proto::auth::{Signer, auth_message};
+use sl_proto::block::{BLOCK_VERSION, Leap, TimeAnchor};
 use sl_proto::compress::Compression;
+use sl_proto::frame::ChainHash;
+use sl_proto::identity::{Challenged, verify_identity};
 use sl_proto::ids::Class;
 use sl_proto::record::AnchorSource;
-use sl_proto::v2::block::{BLOCK_VERSION, Leap, TimeAnchor};
-use sl_proto::v2::frame::ChainHash;
-use sl_proto::v2::identity::{Challenged, verify_identity};
-use sl_proto::v2::trust::TrustStore;
+use sl_proto::trust::TrustStore;
 use sl_proto::wire::{
     Auth, Body, Capabilities, Cursor, DeviceState, Envelope, Frame, Hello, PROTOCOL_VERSION,
     Resync, frame_charge,

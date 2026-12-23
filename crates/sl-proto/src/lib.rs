@@ -31,11 +31,3 @@ pub mod trust;
 pub mod value;
 pub mod varint;
 pub mod wire;
-
-/// The modules' old path, until the next commit moves every use of it.
-pub mod v2 {
-    pub use crate::{
-        alg, bitpack, block, cbor, coset, device_cert, frame, identity, manifest, merkle, receipt,
-        refusal, release, signed, trust,
-    };
-}

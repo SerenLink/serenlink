@@ -5,7 +5,7 @@
 //! test.
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
-use sl_proto::v2::frame::MAX_FRAME_BYTES;
+use sl_proto::frame::MAX_FRAME_BYTES;
 use sl_proto::wire::MIN_FRAME_CHARGE;
 
 /// Direction of a link queue.

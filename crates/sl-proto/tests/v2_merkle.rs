@@ -1,4 +1,4 @@
-use sl_proto::v2::merkle::{
+use sl_proto::merkle::{
     Hash, MAX_PROOF_HASHES, MemTree, empty_root, leaf_hash, node_hash, root_from_inclusion,
     verify_consistency, verify_inclusion,
 };

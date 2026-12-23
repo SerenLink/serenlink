@@ -8,11 +8,11 @@ use common::{
     welcome_of,
 };
 use sl_proto::auth::Signer as _;
+use sl_proto::block::Block;
+use sl_proto::frame::{ChainHash, MAX_FRAME_BYTES};
 use sl_proto::ids::Class;
-use sl_proto::v2::block::Block;
-use sl_proto::v2::frame::{ChainHash, MAX_FRAME_BYTES};
-use sl_proto::v2::refusal::Refusal;
-use sl_proto::v2::signed::{Kind, open_one, seal_one};
+use sl_proto::refusal::Refusal;
+use sl_proto::signed::{Kind, open_one, seal_one};
 use sl_proto::value::Value;
 use sl_proto::wire::{Body, DeviceState, Envelope, Frame};
 use sl_server_core::check::QuarantineReason;

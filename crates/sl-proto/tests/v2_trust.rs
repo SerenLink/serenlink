@@ -4,10 +4,10 @@ use common::secret;
 use coset::cbor::value::Value;
 use proptest::prelude::*;
 use sha2::{Digest, Sha256};
-use sl_proto::v2::cbor::{self, bytes, map, uint};
-use sl_proto::v2::refusal::Refusal;
-use sl_proto::v2::release::{ReleaseKey, ReleaseSecret, Roles};
-use sl_proto::v2::trust::{
+use sl_proto::cbor::{self, bytes, map, uint};
+use sl_proto::refusal::Refusal;
+use sl_proto::release::{ReleaseKey, ReleaseSecret, Roles};
+use sl_proto::trust::{
     DeviceRevocation, FloorStep, IdentityRevocation, MAX_FLOOR_STEPS, MAX_IDENTITY_FLOOR_STEPS,
     MAX_REVOKED_DEVICES, MAX_REVOKED_IDENTITIES, MAX_TLS_ROOT_BYTES, MAX_TRUST_STORE_BYTES,
     Thresholds, TrustStore,

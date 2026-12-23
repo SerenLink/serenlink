@@ -62,7 +62,7 @@ pub enum Body {
 /// **Floor** (spec 5.1): frozen from M6; an old device must always be able to read it.
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct Offer {
-    /// Signed release manifests (`v2::manifest`), as their COSE bytes.
+    /// Signed release manifests (`crate::manifest`), as their COSE bytes.
     #[prost(bytes = "vec", repeated, tag = "2")]
     pub signed: Vec<Vec<u8>>,
 }
@@ -97,7 +97,7 @@ pub struct Chunk {
 }
 
 /// Device → server: what became of an artifact: an `Outcome`, and why unless applied. `reason`
-/// is a `v2::refusal::Refusal` code when refused, and an `artifact::Reason` when failed.
+/// is a `crate::refusal::Refusal` code when refused, and an `artifact::Reason` when failed.
 ///
 /// **Floor** (spec 5.1): frozen from M6; an old device must always be able to read it.
 #[derive(Clone, PartialEq, prost::Message)]
@@ -161,7 +161,7 @@ pub struct Cursor {
     pub next_seq: u64,
 }
 
-/// Carries no check: the signature covers everything the device acts on (spec 3.1).
+/// Carries no check: the signature covers everything the device acts on (spec 5.1).
 /// Tag 2 (`server_identity_proof`, never filled) is retired and must not be reused.
 ///
 /// **Floor** (spec 5.1): frozen from M6; an old device must always be able to read it.
@@ -398,7 +398,7 @@ pub fn frame_charge(signed_len: usize) -> u64 {
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct Resync {}
 
-/// Device → server: one signed frame (`v2::frame`). Fields 1 to 3 and 5 repeat its signed
+/// Device → server: one signed frame (`crate::frame`). Fields 1 to 3 and 5 repeat its signed
 /// header, so that the server can place a frame it cannot open.
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct Frame {

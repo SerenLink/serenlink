@@ -7,14 +7,14 @@ use prost::Message;
 use sha2::{Digest, Sha256};
 use sl_core::session::Phase;
 use sl_proto::artifact::{ArtifactKind, MAX_CHUNK};
+use sl_proto::block::Block;
+use sl_proto::cbor;
+use sl_proto::frame::{self, SealedBlock};
 use sl_proto::ids::Class;
+use sl_proto::manifest::Manifest;
 use sl_proto::record::Gap;
-use sl_proto::v2::block::Block;
-use sl_proto::v2::cbor;
-use sl_proto::v2::frame::{self, SealedBlock};
-use sl_proto::v2::manifest::Manifest;
-use sl_proto::v2::refusal::Refusal;
-use sl_proto::v2::signed::{Kind, payload_one_unverified};
+use sl_proto::refusal::Refusal;
+use sl_proto::signed::{Kind, payload_one_unverified};
 use sl_proto::wire::{
     Body, Challenge, Chunk, DeviceState, Envelope, Mark, PROTOCOL_VERSION, Welcome,
 };

@@ -2,9 +2,9 @@
 //! here: the reference server keeps its own logic and constants, so the two stay independent
 //! statements of the protocol.
 use sl_proto::artifact::{ArtifactKind, Outcome};
+use sl_proto::block::Block;
+use sl_proto::frame::ChainHash;
 use sl_proto::ids::Class;
-use sl_proto::v2::block::Block;
-use sl_proto::v2::frame::ChainHash;
 use sl_proto::wire::Envelope;
 
 use crate::check::QuarantineReason;

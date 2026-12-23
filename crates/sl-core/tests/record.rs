@@ -2,7 +2,7 @@ use proptest::prelude::*;
 use sl_core::record::{
     HEADER_LEN, Header, MAX_RECORD_BLOCK, OVERHEAD, TRAILER_LEN, Trailer, build, last_trailer,
 };
-use sl_proto::v2::frame::{block_hash, chain_hash};
+use sl_proto::frame::{block_hash, chain_hash};
 
 fn rec(first_seq: u64, count: u32, block: &[u8]) -> (Header, Vec<u8>) {
     build(

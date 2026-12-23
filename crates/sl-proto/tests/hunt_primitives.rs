@@ -1,11 +1,11 @@
 //! Tests written to kill cargo-mutants survivors in `sl-proto`: every enum tag decodes to
 //! its own variant, the block size limit, and the build without zstd.
 
+use sl_proto::block::{Block, Define, Leap, MAX_BLOCK_BYTES, TimeAnchor};
 use sl_proto::compress::{Compression, compress, decompress};
 use sl_proto::error::DecodeError;
 use sl_proto::ids::Class;
 use sl_proto::record::{AnchorSource, Gap, GapReason, Kind};
-use sl_proto::v2::block::{Block, Define, Leap, MAX_BLOCK_BYTES, TimeAnchor};
 use sl_proto::value::ValueType;
 
 #[test]

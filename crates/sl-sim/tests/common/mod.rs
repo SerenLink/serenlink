@@ -1,9 +1,9 @@
 //! A device's side of a session against either server, written out by hand.
 #![allow(dead_code)]
 use sl_proto::auth::{KeySigner, Signer, auth_message};
+use sl_proto::block::Block;
+use sl_proto::frame::ChainHash;
 use sl_proto::ids::Class;
-use sl_proto::v2::block::Block;
-use sl_proto::v2::frame::ChainHash;
 use sl_proto::value::Value;
 use sl_proto::wire::{
     Auth, Body, Cursor, DeviceState, Envelope, Frame, Hello, PROTOCOL_VERSION, Welcome,

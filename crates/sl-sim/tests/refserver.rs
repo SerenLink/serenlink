@@ -6,9 +6,9 @@ use common::{
     DEVICE, HOST, START, ack_of, block_of, chain_of, credited_classes, credits, first_epoch,
     handshake, hello, junk, seal, send, server_with, welcome_of,
 };
+use sl_proto::block::Block;
+use sl_proto::frame::ChainHash;
 use sl_proto::ids::Class;
-use sl_proto::v2::block::Block;
-use sl_proto::v2::frame::ChainHash;
 use sl_proto::value::Value;
 use sl_proto::wire::{Auth, Body, Cursor, DeviceState, Envelope, Frame, Hello, Resync};
 use sl_sim::refserver::{Alert, SessionId};

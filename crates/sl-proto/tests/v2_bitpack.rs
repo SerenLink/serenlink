@@ -1,5 +1,5 @@
+use sl_proto::bitpack::{pack, unpack, unzigzag, zigzag};
 use sl_proto::error::DecodeError;
-use sl_proto::v2::bitpack::{pack, unpack, unzigzag, zigzag};
 
 fn round_trip(values: &[u64]) -> Vec<u8> {
     let mut buf = Vec::new();

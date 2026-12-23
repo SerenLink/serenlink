@@ -7,9 +7,9 @@ use sl_hunt::driver::{Driver, Sent, Target, run_on};
 use sl_hunt::op::{Dir, GenOptions, Op, Op::*, Profile, Scenario, generate};
 use sl_hunt::oracle::{DeviceView, Event, Invariant, Oracle, Snapshot};
 use sl_proto::artifact::{ArtifactKind, Outcome, Reason};
-use sl_proto::v2::manifest::Manifest;
-use sl_proto::v2::refusal::Refusal;
-use sl_proto::v2::trust::TrustStore;
+use sl_proto::manifest::Manifest;
+use sl_proto::refusal::Refusal;
+use sl_proto::trust::TrustStore;
 use sl_proto::wire::{Body, Envelope};
 use sl_server_core::test_identity::{self, RELEASE_SEED, ROGUE_SEED};
 

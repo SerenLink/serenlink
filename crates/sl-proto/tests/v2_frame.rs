@@ -3,21 +3,21 @@ mod common;
 use common::secret;
 use proptest::prelude::*;
 use sl_proto::auth::{KeySigner, Signer as _};
+use sl_proto::block::{Block, Leap, TimeAnchor};
+use sl_proto::cbor::{self, bytes, map, uint};
 use sl_proto::compress::Compression;
-use sl_proto::ids::Class;
-use sl_proto::record::AnchorSource;
-use sl_proto::v2::block::{Block, Leap, TimeAnchor};
-use sl_proto::v2::cbor::{self, bytes, map, uint};
-use sl_proto::v2::device_cert::DeviceCert;
-use sl_proto::v2::frame::{
+use sl_proto::device_cert::DeviceCert;
+use sl_proto::frame::{
     Frame, FrameHeader, MAX_FRAME_RECORDS, SealedBlock, Summary, block_hash, chain_hash, open,
     seal, verify_chain, verify_chain_at,
 };
-use sl_proto::v2::identity::IdentityCert;
-use sl_proto::v2::refusal::Refusal;
-use sl_proto::v2::release::Roles;
-use sl_proto::v2::signed::{Kind, seal_one};
-use sl_proto::v2::trust::{DeviceRevocation, FloorStep, Thresholds, TrustStore};
+use sl_proto::identity::IdentityCert;
+use sl_proto::ids::Class;
+use sl_proto::record::AnchorSource;
+use sl_proto::refusal::Refusal;
+use sl_proto::release::Roles;
+use sl_proto::signed::{Kind, seal_one};
+use sl_proto::trust::{DeviceRevocation, FloorStep, Thresholds, TrustStore};
 use sl_proto::value::Value;
 
 fn blocks(n: u64, first_seq: u64) -> Vec<SealedBlock> {
@@ -115,10 +115,7 @@ fn a_frame_whose_chain_does_not_match_is_refused() {
         (6, bytes(&[0; 32])),
         (7, bytes(&[9; 32])),
         (8, uint(0)),
-        (
-            9,
-            sl_proto::v2::coset::cbor::value::Value::Array(vec![uint(1)]),
-        ),
+        (9, sl_proto::coset::cbor::value::Value::Array(vec![uint(1)])),
         (10, bytes(&body)),
     ]));
     let signed = seal_one(Kind::Frame, payload, &device);
@@ -486,7 +483,7 @@ fn hand_sealed_packed(
         (8, uint(compression as u64)),
         (
             9,
-            sl_proto::v2::coset::cbor::value::Value::Array(
+            sl_proto::coset::cbor::value::Value::Array(
                 boot_ids.iter().map(|b| uint(u64::from(*b))).collect(),
             ),
         ),
@@ -501,7 +498,7 @@ fn hand_sealed_packed(
 #[test]
 fn compressed_blocks_are_exactly_one_zstd_frame() {
     use sl_proto::compress::compress;
-    use sl_proto::v2::frame::MAX_FRAME_BLOCKS_BYTES;
+    use sl_proto::frame::MAX_FRAME_BLOCKS_BYTES;
 
     let device = KeySigner::from_seed([5; 32]);
     let bs = blocks(2, 100);
@@ -641,7 +638,7 @@ fn a_zstd_window_is_at_most_8_mib() {
 #[cfg(feature = "zstd")]
 #[test]
 fn a_stated_content_size_over_the_cap_is_too_large() {
-    use sl_proto::v2::frame::MAX_FRAME_BLOCKS_BYTES;
+    use sl_proto::frame::MAX_FRAME_BLOCKS_BYTES;
 
     const SINGLE_SEGMENT: u8 = 1 << 5;
     let device = KeySigner::from_seed([5; 32]);

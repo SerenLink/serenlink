@@ -3,9 +3,9 @@
 use alloc::vec::Vec;
 
 use sha2::{Digest, Sha256};
-use sl_proto::v2::refusal::Refusal;
-use sl_proto::v2::signed::{self, Kind};
-use sl_proto::v2::trust::{MAX_TRUST_STORE_BYTES, TrustStore};
+use sl_proto::refusal::Refusal;
+use sl_proto::signed::{self, Kind};
+use sl_proto::trust::{MAX_TRUST_STORE_BYTES, TrustStore};
 
 use crate::storage::{Storage, StorageError};
 

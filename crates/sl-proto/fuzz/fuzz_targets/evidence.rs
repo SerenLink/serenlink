@@ -2,8 +2,8 @@
 use std::sync::LazyLock;
 
 use libfuzzer_sys::fuzz_target;
-use sl_proto::v2::receipt::{Checkpoint, verify_evidence};
-use sl_proto::v2::trust::TrustStore;
+use sl_proto::receipt::{Checkpoint, verify_evidence};
+use sl_proto::trust::TrustStore;
 
 // The committed vectors give the fuzzer a real store, certificates and evidence to mutate.
 const STORE: &[u8] = include_bytes!("../../vectors/trust-store.cose");

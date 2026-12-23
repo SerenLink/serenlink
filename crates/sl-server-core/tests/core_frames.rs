@@ -2,9 +2,9 @@ mod common;
 
 use common::*;
 use sl_proto::auth::Signer as _;
+use sl_proto::frame::MAX_FRAME_BYTES;
 use sl_proto::ids::Class;
-use sl_proto::v2::frame::MAX_FRAME_BYTES;
-use sl_proto::v2::refusal::Refusal;
+use sl_proto::refusal::Refusal;
 use sl_proto::wire::{DeviceState, Frame, MIN_FRAME_CHARGE};
 use sl_server_core::check::{QuarantineReason, check_frame};
 use sl_server_core::machine::{Config, Core, Output};

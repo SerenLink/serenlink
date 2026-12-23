@@ -7,7 +7,7 @@ use prost::Message as _;
 use sl_proto::artifact::{ArtifactKind, Outcome};
 use sl_proto::auth::{KeySigner, Signer as _, auth_message};
 use sl_proto::ids::Class;
-use sl_proto::v2::manifest::Manifest;
+use sl_proto::manifest::Manifest;
 use sl_proto::value::Value;
 use sl_proto::wire::{
     Auth, Body, Cursor, DeviceState, Envelope, Fetch, Hello, PROTOCOL_VERSION, Report, Resync,

@@ -2,7 +2,7 @@
 //! block; the trailer repeats what is needed to go on after a record whose header rotted.
 use alloc::vec::Vec;
 
-use sl_proto::v2::frame::{ChainHash, MAX_FRAME_BLOCKS_BYTES, MAX_FRAME_RECORDS, chain_hash};
+use sl_proto::frame::{ChainHash, MAX_FRAME_BLOCKS_BYTES, MAX_FRAME_RECORDS, chain_hash};
 
 /// Not v1's 0xA5, so a v1 log is told apart from a rotted one.
 pub const MAGIC: u8 = 0xA6;

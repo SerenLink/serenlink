@@ -9,8 +9,8 @@ use std::borrow::Cow;
 
 use sl_proto::artifact::ArtifactKind;
 use sl_proto::auth::{Signer, auth_message};
+use sl_proto::frame::MAX_FRAME_BYTES;
 use sl_proto::ids::Class;
-use sl_proto::v2::frame::MAX_FRAME_BYTES;
 use sl_proto::wire::{
     Auth, Body, Cursor, DeviceState, Envelope, Frame, Hello, PROTOCOL_VERSION, Welcome,
 };

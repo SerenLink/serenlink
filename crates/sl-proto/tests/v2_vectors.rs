@@ -7,22 +7,22 @@ use std::sync::OnceLock;
 
 use common::{DEVICE_ID, signed_frame, world};
 use sha2::{Digest, Sha256};
+use sl_proto::alg::Alg;
 use sl_proto::artifact::ArtifactKind;
 use sl_proto::auth::Signer as _;
+use sl_proto::block::{Block, Define, Entry, EntryKind, Leap, TimeAnchor};
 use sl_proto::compress::Compression;
+use sl_proto::coset::cbor::value::Value as Cbor;
+use sl_proto::coset::{CoseSign, CoseSign1, TaggedCborSerializable};
+use sl_proto::device_cert::DeviceCert;
+use sl_proto::frame::MAX_FRAME_RECORDS;
+use sl_proto::identity::IdentityCert;
 use sl_proto::ids::Class;
+use sl_proto::manifest::Manifest;
+use sl_proto::merkle::MemTree;
+use sl_proto::receipt::{Checkpoint, LogEntry, anchor, attach, receipt, verify_evidence};
 use sl_proto::record::{AnchorSource, Gap, GapReason, Kind as SignalKind};
-use sl_proto::v2::alg::Alg;
-use sl_proto::v2::block::{Block, Define, Entry, EntryKind, Leap, TimeAnchor};
-use sl_proto::v2::coset::cbor::value::Value as Cbor;
-use sl_proto::v2::coset::{CoseSign, CoseSign1, TaggedCborSerializable};
-use sl_proto::v2::device_cert::DeviceCert;
-use sl_proto::v2::frame::MAX_FRAME_RECORDS;
-use sl_proto::v2::identity::IdentityCert;
-use sl_proto::v2::manifest::Manifest;
-use sl_proto::v2::merkle::MemTree;
-use sl_proto::v2::receipt::{Checkpoint, LogEntry, anchor, attach, receipt, verify_evidence};
-use sl_proto::v2::trust::TrustStore;
+use sl_proto::trust::TrustStore;
 use sl_proto::value::{Value, ValueType};
 
 const T0: u64 = 1_796_000_000_000;
@@ -160,7 +160,7 @@ fn vectors() -> Vec<(&'static str, Vec<u8>)> {
     let frame = signed_frame(&w, 100, 3);
     let identity = IdentityCert::open(&w.identity_cert, &w.store, None, None).unwrap();
     let cert = DeviceCert::open(&w.device_cert, &identity.public_key).unwrap();
-    let header = sl_proto::v2::frame::open(&frame, &cert.public_key)
+    let header = sl_proto::frame::open(&frame, &cert.public_key)
         .unwrap()
         .header;
     // The log: genesis, the device certificate, the frame.
@@ -189,7 +189,7 @@ fn vectors() -> Vec<(&'static str, Vec<u8>)> {
     // The tokens are placeholders, not real RFC 3161 tokens; spec 3.5 asks for two.
     let mut later = tree.clone();
     let next = signed_frame(&w, 109, 1);
-    let next_header = sl_proto::v2::frame::open(&next, &cert.public_key)
+    let next_header = sl_proto::frame::open(&next, &cert.public_key)
         .unwrap()
         .header;
     later.push(&LogEntry::for_frame(&next, &next_header, T0 + 70_000).to_bytes());
@@ -401,7 +401,7 @@ fn the_frame_vectors_reopen() {
         IdentityCert::open(&read("identity-cert.cose"), &pinned_store(), None, None).unwrap();
     let device = DeviceCert::open(&read("device-cert.cose"), &identity.public_key).unwrap();
     // A frame has no decoder for its payload alone: `open` decodes it after the signature.
-    let frame = sl_proto::v2::frame::open(&read("frame.cose"), &device.public_key).unwrap();
+    let frame = sl_proto::frame::open(&read("frame.cose"), &device.public_key).unwrap();
     // `common::signed_frame(&w, 100, 3)`: three blocks of three records from sequence 100.
     let h = &frame.header;
     assert_eq!(h.device_id, DEVICE_ID);
@@ -423,7 +423,7 @@ fn the_checkpoint_vectors_reopen() {
     // checkpoint's root is the root of genesis and those two files.
     let identity = IdentityCert::open(&read("identity-cert.cose"), &store, None, None).unwrap();
     let device = DeviceCert::open(&read("device-cert.cose"), &identity.public_key).unwrap();
-    let frame = sl_proto::v2::frame::open(&read("frame.cose"), &device.public_key).unwrap();
+    let frame = sl_proto::frame::open(&read("frame.cose"), &device.public_key).unwrap();
     assert_eq!(
         read("log-entry.device-cert.cbor"),
         LogEntry::for_device_cert(&read("device-cert.cose"), &device, T0 + 500).to_bytes()

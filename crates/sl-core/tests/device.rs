@@ -9,13 +9,13 @@ use sl_core::recorder::{EntryError, RecorderConfig, Restart};
 use sl_core::session::{Phase, SessionError};
 use sl_proto::artifact::ArtifactKind;
 use sl_proto::auth::{KeySigner, Signer as _};
+use sl_proto::block::{Block, Define, Entry, EntryKind, Leap, TimeAnchor};
 use sl_proto::compress::Compression;
 use sl_proto::ids::Class;
+use sl_proto::manifest::Manifest;
 use sl_proto::record::{AnchorSource, GapReason, Kind};
-use sl_proto::v2::block::{Block, Define, Entry, EntryKind, Leap, TimeAnchor};
-use sl_proto::v2::manifest::Manifest;
-use sl_proto::v2::refusal::Refusal;
-use sl_proto::v2::trust::TrustStore;
+use sl_proto::refusal::Refusal;
+use sl_proto::trust::TrustStore;
 use sl_proto::value::{Value, ValueType};
 use sl_proto::wire::{
     Body, Challenge, DeviceState, Envelope, Offer, PROTOCOL_VERSION, UpdateRequired, Welcome,

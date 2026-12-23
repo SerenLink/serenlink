@@ -65,7 +65,7 @@ impl DeviceCert {
     }
 
     /// What a certificate says, its signature not checked: for the registry that issued and
-    /// holds it (spec 6). A verifier uses [`DeviceCert::open`].
+    /// holds it (section 6 of the device engine spec). A verifier uses [`DeviceCert::open`].
     pub fn read_unverified(signed_cert: &[u8]) -> Result<DeviceCert, Refusal> {
         let payload =
             signed::payload_one_unverified(signed_cert, Kind::DeviceCert, MAX_DEVICE_CERT_BYTES)?;

@@ -10,10 +10,10 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use sl_proto::artifact::{self, ArtifactKind, MAX_CHUNK};
 use sl_proto::auth::{auth_message, verify};
+use sl_proto::device_cert::DeviceCert;
+use sl_proto::frame::{ChainHash, MAX_FRAME_BYTES};
+use sl_proto::identity::ServerIdentity;
 use sl_proto::ids::Class;
-use sl_proto::v2::device_cert::DeviceCert;
-use sl_proto::v2::frame::{ChainHash, MAX_FRAME_BYTES};
-use sl_proto::v2::identity::ServerIdentity;
 use sl_proto::wire::{
     Ack, Body, Challenge, Chunk, Credit, DeviceState, Envelope, Fetch, Hello, Mark, Offer,
     PROTOCOL_VERSION, Report, UpdateRequired, Welcome, frame_charge,

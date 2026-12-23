@@ -1,13 +1,13 @@
 use std::collections::BTreeMap;
 
 use proptest::prelude::*;
-use sl_proto::error::DecodeError;
-use sl_proto::record::{AnchorSource, Gap, GapReason, Kind};
-use sl_proto::v2::bitpack::{pack, zigzag};
-use sl_proto::v2::block::{
+use sl_proto::bitpack::{pack, zigzag};
+use sl_proto::block::{
     Block, Column, Define, Entry, EntryKind, Leap, MAX_ATTACHMENTS, MAX_BLOB, MAX_ENTRY_TEXT,
     MAX_SCALE, TimeAnchor,
 };
+use sl_proto::error::DecodeError;
+use sl_proto::record::{AnchorSource, Gap, GapReason, Kind};
 use sl_proto::value::{Value, ValueType};
 use sl_proto::varint::put_u64;
 
