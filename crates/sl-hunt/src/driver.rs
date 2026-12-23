@@ -550,9 +550,10 @@ impl<S: ProtocolServer> Driver<S> {
                 let state = DeviceState::try_from(state).unwrap_or(DeviceState::Active);
                 let device_id = self.devices[dev].device_id;
                 self.server.set_state(&device_id, state);
-                if state == DeviceState::Revoked {
-                    self.events.push(Event::Revoked { device_id });
-                }
+                self.events.push(Event::State {
+                    device_id,
+                    revoked: state == DeviceState::Revoked,
+                });
             }
             Op::CloneDevice { dev } if valid(dev, self) && self.devices.len() < MAX_DEVICES => {
                 let index = self.devices.len();
@@ -1287,6 +1288,10 @@ impl<S: ProtocolServer> Driver<S> {
         let ids: BTreeSet<DevKey> = self.devices.iter().map(|d| d.device_id).collect();
         for id in &ids {
             self.server.set_state(id, DeviceState::Active);
+            self.events.push(Event::State {
+                device_id: *id,
+                revoked: false,
+            });
         }
         for i in 0..self.devices.len() {
             self.cut(i);

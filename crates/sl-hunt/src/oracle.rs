@@ -83,8 +83,9 @@ pub enum Event {
     /// Something happened that may make this device id report a refusal or failure, which
     /// the server alerts.
     Expect { device_id: DevKey, why: Expected },
-    /// The registry revoked this device id: its next proof of itself is refused with an alert.
-    Revoked { device_id: DevKey },
+    /// The registry changed this device's state. While it is revoked, each proof of itself is
+    /// refused with an alert.
+    State { device_id: DevKey, revoked: bool },
 }
 
 /// What may explain an `Alert::Artifact` (control profile).
@@ -228,8 +229,10 @@ pub struct Oracle {
     pub artifact_alerts: bool,
     /// What may explain an artifact alert, per device id.
     expected: BTreeSet<(DevKey, Expected)>,
-    /// The device ids the scenario revoked, each of which may be refused with an alert.
+    /// The device ids that are revoked now, each of which may be refused with an alert.
     revoked: BTreeSet<DevKey>,
+    /// How much of the alert log has been checked against `revoked`.
+    alerts_seen: usize,
     /// Per device, how many of its applies have been checked, and the trust store it held at
     /// the last snapshot.
     control: Vec<(usize, Option<TrustStore>)>,
@@ -238,6 +241,20 @@ pub struct Oracle {
 impl Oracle {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The first alert since the last look that says a device was refused as revoked while it
+    /// was not.
+    fn refused_unrevoked(&mut self, snap: &Snapshot) -> Option<String> {
+        let new = snap.alert_log.get(self.alerts_seen..).unwrap_or_default();
+        self.alerts_seen = snap.alert_log.len();
+        new.iter().find_map(|alert| match alert {
+            Alert::RevokedDevice(device) if !self.revoked.contains(device) => Some(format!(
+                "device {:02x?} was refused as revoked, and it was not",
+                &device[..4]
+            )),
+            _ => None,
+        })
     }
 
     /// Check the invariants that must hold after every op.
@@ -254,6 +271,7 @@ impl Oracle {
             op_kind,
             detail,
         };
+        let mut reinstated = Vec::new();
         for event in events {
             match event {
                 Event::Backup => {
@@ -298,13 +316,25 @@ impl Oracle {
                         self.trust_stores.insert(store.clone());
                     }
                 }
-                Event::Revoked { device_id } => {
-                    self.revoked.insert(*device_id);
+                Event::State { device_id, revoked } => {
+                    if *revoked {
+                        self.revoked.insert(*device_id);
+                    } else {
+                        reinstated.push(*device_id);
+                    }
                 }
                 Event::Expect { device_id, why } => {
                     self.expected.insert((*device_id, *why));
                 }
             }
+        }
+
+        // A device reinstated in this step may have been refused earlier in it.
+        if let Some(detail) = self.refused_unrevoked(snap) {
+            return Err(fail(Invariant::UnexpectedAlert, detail));
+        }
+        for device_id in reinstated {
+            self.revoked.remove(&device_id);
         }
 
         // C1.
@@ -613,22 +643,15 @@ impl Oracle {
                 }
             }
         }
-        let mut alerts = snap.alerts;
-        for alert in &snap.alert_log {
-            let Alert::RevokedDevice(device) = alert else {
-                continue;
-            };
-            alerts -= 1;
-            if !self.revoked.contains(device) {
-                return Err(heal(
-                    Invariant::UnexpectedAlert,
-                    format!(
-                        "device {:02x?} was refused as revoked, and no op revoked it",
-                        &device[..4]
-                    ),
-                ));
-            }
+        if let Some(detail) = self.refused_unrevoked(snap) {
+            return Err(heal(Invariant::UnexpectedAlert, detail));
         }
+        let refused = snap
+            .alert_log
+            .iter()
+            .filter(|a| matches!(a, Alert::RevokedDevice(_)))
+            .count();
+        let mut alerts = snap.alerts - refused;
         if self.artifact_alerts {
             for alert in &snap.alert_log {
                 let Alert::Artifact {
