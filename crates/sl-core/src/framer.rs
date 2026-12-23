@@ -12,8 +12,8 @@ use sl_proto::v2::frame::{
     ChainHash, FrameHeader, MAX_FRAME_BLOCKS_BYTES, MAX_FRAME_RECORDS, seal,
 };
 
-use super::log::DurableLog;
-use super::record::Header;
+use crate::log::DurableLog;
+use crate::record::Header;
 use crate::storage::{Storage, StorageError};
 
 /// The boots one frame may list.

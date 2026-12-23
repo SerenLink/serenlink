@@ -1,6 +1,6 @@
 //! Gaps keep the boot they end in, and merging them never says less.
 use proptest::prelude::*;
-use sl_core::v2::gaps::{Dated, MAX_LOSS_GAPS, MAX_OUTAGES, by_block, merge};
+use sl_core::gaps::{Dated, MAX_LOSS_GAPS, MAX_OUTAGES, by_block, merge};
 use sl_proto::record::{Gap, GapReason};
 
 fn loss(class: u8, first: u64, n: u64) -> Dated {

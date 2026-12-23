@@ -1,6 +1,6 @@
 //! Record on change (spec 4.2): what is recorded is enough to rebuild every sample.
 use proptest::prelude::*;
-use sl_core::v2::changes::{Changes, UNSEALED};
+use sl_core::changes::{Changes, UNSEALED};
 use sl_proto::value::Value;
 
 #[test]
