@@ -1,8 +1,9 @@
-; SerenLink format v2: the payloads of signed objects and the transparency log's
-; structures (spec docs/specs/2026-12-04-format-and-trust-v2-design.md
-; sections 1.5, 3.3 and 3.5). Encoded as deterministic CBOR (RFC 8949 section 4.2.1).
-; In every map, keys below 1000 must be understood; keys from 1000 are optional and
-; ignored when unknown (the `extensions` group).
+; SerenLink format v2: the signed objects, their headers and payloads, and the transparency
+; log's structures (spec docs/specs/2026-12-04-format-and-trust-v2-design.md sections 1.1 to
+; 1.5, 3.3 and 3.5). Encoded as deterministic CBOR (RFC 8949 section 4.2.1), which CDDL cannot
+; state and no check of this schema shows.
+; In every payload map, keys below 1000 must be understood; keys from 1000 are optional and
+; ignored when unknown (the `extensions` group). Headers have no such range: see below.
 ; Payloads and the anchor nest at most 16 levels of arrays, maps and tags, the outer
 ; map counted, map keys included; a bignum (tag 2 or 3 over a byte string of at most
 ; 16 bytes) is an integer, not a level (spec section 1.2). CDDL cannot state the bound,
@@ -17,7 +18,10 @@
 ; ascending, so in order and without repeats: numbers by value, text bytewise over its UTF-8,
 ; never length first (spec section 1.5). CDDL cannot state it.
 
-serenlink-v2 = trust-store / release-manifest / identity-cert / device-cert /
+serenlink-v2 = signed-trust-store / signed-release-manifest / signed-identity-cert /
+               signed-device-cert / signed-frame / checkpoint / receipt /
+               device-cert-evidence / frame-evidence /
+               trust-store / release-manifest / identity-cert / device-cert /
                frame / log-entry / inclusion-proof / checkpoint-protected / anchor
 
 extensions = ( * (uint .ge 1000) => any )
@@ -170,25 +174,160 @@ inclusion-proof = [                 ; RFC 9942 section 5.2
   inclusion-path: [1*64 bstr .size 32],
 ]
 
-; A checkpoint's protected header (RFC 9942 section 5.2.1, plus SerenLink's labels).
-; Labels in the order coset writes them, which is deterministic CBOR order.
-checkpoint-protected = {
-  1 => -19 / -65537,                ; alg: Ed25519, SLH-DSA-SHA2-128s
-  2 => [-65538, -65539, -65540],    ; crit: format, tree size, checkpoint time
-  3 => "application/x.serenlink.receipt+cbor",
-  4 => bstr .size 16,               ; kid
-  395 => 1,                         ; vds: RFC9162_SHA256
-  -65538 => 2,                      ; format
-  -65539 => uint,                   ; tree size
-  -65540 => uint,                   ; checkpoint time, UTC ms
-}
-
 ; The daily anchor (spec 3.5): the checkpoint signed by both halves of one log key,
 ; a consistency proof from an evidence checkpoint to it, and RFC 3161 tokens over
 ; SHA-256 of [tree-size, checkpoint-ms, root].
 anchor = {
-  1 => [2*2 bstr],                  ; COSE_Sign1 checkpoints, root attached: Ed25519, then SLH-DSA
+  1 => [bstr .cbor checkpoint-ed25519, bstr .cbor checkpoint-slh-dsa],
   2 => [0*65 bstr .size 32],        ; consistency path: one hash more than an inclusion path
   3 => [2*4 bstr],                  ; RFC 3161 time-stamp tokens, DER: two authorities at least
   extensions
 }
+
+; ---------------------------------------------------------------------------------------
+; Headers and COSE envelopes (spec 1.1 to 1.3 and 3.5; RFC 9052, RFC 9942).
+;
+; A protected header is a byte string holding one CBOR map: `.cbor` looks inside it, and
+; inside a payload, a receipt and a proof. A body's protected header holds the labels below
+; and no other, critical or not, from 1000 or not; a signer's holds alg and kid only.
+;
+; CDDL cannot state, and the decoders check (spec 1.1, 1.2, 1.4, 3.5 and 7):
+; - deterministic encoding, of the object and of each byte string's content: shortest forms,
+;   the order of a map's labels, a label given twice;
+; - that `format` is checked before the other labels, so that an object of another format is
+;   refused for its format;
+; - the signatures of a COSE_Sign in strictly ascending order by kid, then alg;
+; - what a signature or a kid is worth: that the signature verifies, that kid is the hash of
+;   the key, that both halves of enough release keys signed;
+; - that two receipts, or an anchor's two checkpoints, are of one log key and one
+;   checkpoint, and that a receipt's proof is of the tree size its header names;
+; - the nesting bound, for each object, header and proof, and the caps on a whole object.
+;
+; Integers in a header are written `uint .eq 2`, not `2`: the same rule, but the pinned tool
+; lets a float of that value (2.0) match a bare integer.
+
+alg-ed25519 = nint .eq -19
+alg-slh-dsa = nint .eq -65537       ; SLH-DSA-SHA2-128s, a private-use id
+format-label = nint .eq -65538
+tree-size-label = nint .eq -65539
+checkpoint-ms-label = nint .eq -65540
+
+; The first 16 bytes of SHA-256 over the key's public bytes; for a release key or a log key,
+; over the pair, so both halves carry the same.
+kid = bstr .size 16
+
+ed25519-signature = bstr .size 64
+slh-dsa-signature = bstr .size 7856
+
+; Every body but a checkpoint's. `crit` is exact: a label it does not know, a verifier
+; refuses, and it must list `format`.
+body-labels = (
+  2 => [format-label],              ; crit
+  -65538 => uint .eq 2,             ; format
+)
+
+; What a COSE_Sign1 body carries besides, its one signer's: an Ed25519 key's in each case.
+signer-labels = (
+  1 => alg-ed25519,
+  4 => kid,
+)
+
+trust-store-protected = {
+  body-labels,
+  3 => "application/x.serenlink.trust-store+cbor",
+}
+release-manifest-protected = {
+  body-labels,
+  3 => "application/x.serenlink.release-manifest+cbor",
+}
+identity-cert-protected = {
+  body-labels,
+  3 => "application/x.serenlink.identity-cert+cbor",
+}
+device-cert-protected = {
+  signer-labels,
+  body-labels,
+  3 => "application/x.serenlink.device-cert+cbor",
+}
+frame-protected = {
+  signer-labels,
+  body-labels,
+  3 => "application/x.serenlink.frame+cbor",
+}
+
+; A checkpoint's protected header (RFC 9942 section 5.2.1, plus SerenLink's labels), which
+; its receipts carry unchanged.
+checkpoint-labels = (
+  2 => [format-label, tree-size-label, checkpoint-ms-label], ; crit, in this order
+  3 => "application/x.serenlink.receipt+cbor",
+  4 => kid,
+  395 => uint .eq 1,                ; vds: RFC9162_SHA256
+  -65538 => uint .eq 2,             ; format
+  -65539 => uint,                   ; tree size
+  -65540 => uint,                   ; checkpoint time, UTC ms
+)
+checkpoint-protected = checkpoint-header<alg-ed25519> / checkpoint-header<alg-slh-dsa>
+checkpoint-header<alg> = { 1 => alg, checkpoint-labels }
+
+; Objects a release key signs: COSE_Sign, tag 98, at least one signer.
+cose-sign<protected-header, content> = #6.98([
+  protected: bstr .cbor protected-header,
+  unprotected: {},
+  payload: bstr .cbor content,
+  signatures: [1* signer],
+])
+
+; A signer whose key the verifier does not know is ignored once its headers are checked, so
+; the signature's length is not a rule here: a known key's, of a wrong length, fails to verify.
+signer = [
+  protected: bstr .cbor signer-protected,
+  unprotected: {},
+  signature: bstr,
+]
+signer-protected = { 1 => alg-ed25519 / alg-slh-dsa, 4 => kid }
+
+signed-trust-store = cose-sign<trust-store-protected, trust-store>
+signed-release-manifest = cose-sign<release-manifest-protected, release-manifest>
+signed-identity-cert = cose-sign<identity-cert-protected, identity-cert>
+
+; Objects one Ed25519 key signs: COSE_Sign1, tag 18.
+cose-sign1<protected-header, unprotected-header, content> = #6.18([
+  protected: bstr .cbor protected-header,
+  unprotected: unprotected-header,
+  payload: bstr .cbor content,
+  signature: ed25519-signature,
+])
+
+signed-device-cert = cose-sign1<device-cert-protected, {}, device-cert>
+signed-frame = cose-sign1<frame-protected, {}, frame>
+
+; The same two presented as evidence, the only objects whose unprotected header is filled in
+; after signing: with the receipts of both halves of one log key, and the registration time.
+device-cert-evidence = cose-sign1<device-cert-protected, evidence-unprotected, device-cert>
+frame-evidence = cose-sign1<frame-protected, evidence-unprotected, frame>
+evidence-unprotected = {
+  394 => [bstr .cbor receipt-ed25519, bstr .cbor receipt-slh-dsa],
+  -65541 => uint,                   ; registered_ms, UTC ms
+}
+
+; The log's root at a size, signed by one half of a log key.
+checkpoint = checkpoint-ed25519 / checkpoint-slh-dsa
+checkpoint-ed25519 = signed-root<alg-ed25519, {}, merkle-root, ed25519-signature>
+checkpoint-slh-dsa = signed-root<alg-slh-dsa, {}, merkle-root, slh-dsa-signature>
+merkle-root = bstr .size 32
+
+; A COSE Receipt of inclusion (RFC 9942 section 5.2.1): the checkpoint with its root detached
+; and one inclusion proof added.
+receipt = receipt-ed25519 / receipt-slh-dsa
+receipt-ed25519 = signed-root<alg-ed25519, receipt-unprotected, nil, ed25519-signature>
+receipt-slh-dsa = signed-root<alg-slh-dsa, receipt-unprotected, nil, slh-dsa-signature>
+receipt-unprotected = {
+  396 => { -1 => [bstr .cbor inclusion-proof] }, ; vdp: inclusion proofs
+}
+
+signed-root<alg, unprotected-header, content, sig> = #6.18([
+  protected: bstr .cbor checkpoint-header<alg>,
+  unprotected: unprotected-header,
+  payload: content,
+  signature: sig,
+])
