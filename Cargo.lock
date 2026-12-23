@@ -845,6 +845,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "sl-hunt"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "prost",
+ "rand 0.8.8",
+ "sha2 0.10.9",
+ "sl-core",
+ "sl-proto",
+ "sl-server-core",
+ "sl-sim",
+]
+
+[[package]]
 name = "sl-proto"
 version = "0.1.0"
 dependencies = [

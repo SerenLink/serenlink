@@ -1,0 +1,855 @@
+//! A device built from the real device engine, wired like `sl_sim::boat::Boat`, with the
+//! introspection and fault entry points the hunt needs.
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
+
+use sha2::{Digest, Sha256};
+use sl_core::device::{Device, DeviceConfig};
+use sl_core::log::DurableLog;
+use sl_core::mem_sink::MemSink;
+use sl_core::mem_storage::MemStorage;
+use sl_core::recorder::{RecorderConfig, Sealed};
+use sl_core::session::Phase;
+use sl_core::sink::{ApplyResult, ArtifactSink, SinkError};
+use sl_core::storage::Storage;
+use sl_proto::artifact::{ArtifactKind, Manifest, Outcome, Reason, verify_manifest};
+use sl_proto::compress::Compression;
+use sl_proto::ids::Class;
+use sl_proto::record::{AnchorSource, Define, Kind, TimeAnchor};
+use sl_proto::trust::{SignedTrustStore, TrustStore};
+use sl_proto::value::{Value, ValueType};
+use sl_proto::wire::{Body, Envelope, Fetch, Offer, Report};
+
+pub const HOSTNAME: &str = "ingest.sim";
+
+/// UTC at monotonic zero on a device that anchors: 2027-01-15.
+pub const UTC_BASE_MS: u64 = 1_800_000_000_000;
+/// Seconds between a device's anchors after the first of each boot.
+pub const ANCHOR_EVERY: u64 = 60;
+
+/// What a device with the control lane runs before the server gives it anything, indexed
+/// by `ArtifactKind::index`, that is `[Configuration, Tables, Firmware, Trust]`: the factory
+/// configuration, version 0, and tables and firmware 1, as `sl_sim::boat::Boat`. Trust's
+/// entry is unused: the version of the trust store the anchor holds is what runs.
+pub const RUNNING: [u32; 4] = [0, 1, 1, 0];
+/// What every other device says it runs, in the same order: configuration 1, as before the
+/// control lane, and Trust's entry unused as in `RUNNING`. Its
+/// Hello keeps its bytes, so a bit flip or a replay of one lands where it always did.
+const RUNNING_WITHOUT_LANE: [u32; 4] = [1, 1, 1, 0];
+
+/// The test trust store, signed: every hunt device's compiled-in baseline. Signed once.
+pub fn baseline() -> &'static SignedTrustStore {
+    static BASELINE: OnceLock<SignedTrustStore> = OnceLock::new();
+    BASELINE.get_or_init(sl_server_core::test_identity::trust_store)
+}
+
+/// `MemSink`, noting each apply it deferred, since `Control` does not say which those are.
+#[derive(Clone, Debug, Default)]
+pub struct HuntSink {
+    pub mem: MemSink,
+    /// Applies deferred and not yet finished, oldest first: exactly `Control`'s own list.
+    pub deferred: Vec<Manifest>,
+}
+
+impl ArtifactSink for HuntSink {
+    fn progress(&self, kind: ArtifactKind) -> Option<(u32, u64)> {
+        self.mem.progress(kind)
+    }
+
+    fn begin(&mut self, m: &Manifest) -> Result<(), SinkError> {
+        self.mem.begin(m)
+    }
+
+    fn write(&mut self, kind: ArtifactKind, offset: u64, bytes: &[u8]) -> Result<(), SinkError> {
+        self.mem.write(kind, offset, bytes)
+    }
+
+    fn read(&self, kind: ArtifactKind, offset: u64, buf: &mut [u8]) -> Result<usize, SinkError> {
+        self.mem.read(kind, offset, buf)
+    }
+
+    fn apply(&mut self, m: &Manifest) -> ApplyResult {
+        let result = self.mem.apply(m);
+        if result == ApplyResult::Deferred {
+            self.deferred.push(m.clone());
+        }
+        result
+    }
+}
+
+/// One block the device made durable: from a `Sealed` report, or seen in its log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SealRec {
+    pub class: usize,
+    pub first_seq: u64,
+    pub count: u32,
+    pub hash: [u8; 16],
+}
+
+impl SealRec {
+    pub fn end_seq(&self) -> u64 {
+        self.first_seq + u64::from(self.count)
+    }
+}
+
+pub struct HuntDevice {
+    /// Position in the driver's device list.
+    pub index: usize,
+    pub device_id: [u8; 16],
+    /// The device this one was cloned from, if any.
+    pub clone_of: Option<usize>,
+    pub mono_ms: u64,
+    pub boot_id: u32,
+    /// Every block this device made durable, in the order it learned of them. The truth the
+    /// oracle checks the server against.
+    pub ledger: Vec<SealRec>,
+    /// How many Server time anchors it took from Welcomes.
+    pub server_anchors: u64,
+    seed: [u8; 32],
+    compression: Compression,
+    /// The log, the recorder, the session, the control lane, the trust anchor and the sink.
+    /// `None` only inside `reboot` and `enable_control`, while the parts are taken apart.
+    device: Option<Device<MemStorage, HuntSink>>,
+    /// The compiled-in trust store the trust anchor opens over.
+    baseline: SignedTrustStore,
+    defs: [Define; 4],
+    step: u64,
+    /// Storage offsets of the bytes `corrupt` has hit, per class. Flash does not heal, and
+    /// `MemStorage::corrupt` toggles, so no byte is hit twice. Offsets are absolute: they
+    /// keep naming the same byte while the log trims from the front.
+    rotted: [BTreeSet<u64>; 3],
+    /// Whether it records time anchors and keeps `truth`, for a harness that checks what a
+    /// decoder makes of the records. Off in every profile here.
+    pub anchoring: bool,
+    /// Every value recorded while anchoring, by boot, local id and monotonic time.
+    pub truth: BTreeMap<(u32, u32, u64), Value>,
+    /// The boot whose first anchor has been recorded.
+    anchored_boot: Option<u32>,
+    /// Whether Offers and Chunks reach the control lane (`enable_control`): the control
+    /// profile only. Elsewhere the session ignores them, as it always did, so a bit flip that
+    /// makes one changes nothing in a scenario that never had a control lane.
+    control_lane: bool,
+    /// The last Fetch the control lane sent, for a forged Chunk to answer.
+    pub last_fetch: Option<Fetch>,
+    /// What the sink applied, each with its body's sha256, oldest first.
+    applied: Vec<(Manifest, [u8; 32])>,
+    /// The last Offer the control lane took this connection, and the trust stores it offered
+    /// that the device reported failed or refused: what `note_refusable` judges by.
+    last_offer: Option<Offer>,
+    trust_failed: BTreeSet<u32>,
+    /// Trust store versions withdrawn by an empty Chunk since the last Offer: no longer
+    /// pending, as the control lane's `gone`.
+    trust_withdrawn: BTreeSet<u32>,
+    /// What the device may rightly refuse as `Signature` as things stand, though no forger
+    /// offered it: signed by a key its store lacks, with no newer store in the offer that may
+    /// still bring the key. An entry goes once the store verifies its manifest.
+    refusable: BTreeMap<(ArtifactKind, u32), Manifest>,
+    /// What of `refusable` the last connection had not yet sent a refusal for, until the
+    /// first active poll of the next: refusals queued before a disconnect are sent then. A
+    /// reboot discards the queue, and this with it.
+    refusable_before: BTreeMap<(ArtifactKind, u32), Manifest>,
+    /// Refusals sent this connection: the control lane reports each once per session.
+    refusals_sent: BTreeSet<(ArtifactKind, u32)>,
+    /// The (kind, version) of the Fetch sent and not yet answered this connection.
+    fetch_in_flight: Option<(u32, u32)>,
+    /// Refusals the device sent while `refusable` held them: the driver expects each.
+    pub explained: Vec<(ArtifactKind, u32)>,
+}
+
+fn recorder(compression: Compression) -> RecorderConfig {
+    RecorderConfig {
+        compression,
+        table_version: 1,
+        ..RecorderConfig::default()
+    }
+}
+
+/// The device's configuration. Its session starts on the active store of the trust anchor: the
+/// test trust store, which every simulated server's test identity verifies under, until the
+/// control lane brings another.
+fn config(
+    device_id: [u8; 16],
+    seed: [u8; 32],
+    boot_id: u32,
+    compression: Compression,
+    running: [u32; 4],
+    control_lane: bool,
+) -> DeviceConfig {
+    DeviceConfig {
+        device_id,
+        seed,
+        hostname: HOSTNAME.into(),
+        boot_id,
+        running,
+        recorder: recorder(compression),
+        max_batches_per_poll: 32,
+        control_lane,
+    }
+}
+
+fn open(
+    cfg: DeviceConfig,
+    storage: MemStorage,
+    sink: HuntSink,
+    baseline: &SignedTrustStore,
+) -> Device<MemStorage, HuntSink> {
+    // Every caller's storage has opened before, or is fresh, and the baseline is the test store.
+    let (device, _) = Device::open(cfg, storage, sink, baseline)
+        .expect("storage opens and the baseline verifies");
+    device
+}
+
+/// Where `receive` routed a message to the control lane.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lane {
+    Offer,
+    Chunk,
+}
+
+fn defs() -> [Define; 4] {
+    let def = |local_id: u32, path: &str, value_type, unit: &str, kind| Define {
+        local_id,
+        stable_key: u64::from(local_id),
+        path: path.into(),
+        source: 0xc078_af00_8ff6_7ca1,
+        value_type,
+        unit: unit.into(),
+        kind,
+    };
+    [
+        def(
+            1,
+            "navigation.position",
+            ValueType::Position,
+            "deg",
+            Kind::Linear,
+        ),
+        def(
+            2,
+            "environment.depth.belowTransducer",
+            ValueType::F64,
+            "m",
+            Kind::Linear,
+        ),
+        def(
+            3,
+            "navigation.headingMagnetic",
+            ValueType::F32,
+            "rad",
+            Kind::WrappingAngle,
+        ),
+        def(4, "raw.pgn.130916", ValueType::Blob, "", Kind::Linear),
+    ]
+}
+
+impl HuntDevice {
+    pub fn new(index: usize, capacity: u64, zstd: bool) -> Self {
+        let mut device_id = [0u8; 16];
+        device_id[..4].copy_from_slice(&(index as u32).to_le_bytes());
+        let mut seed = [7u8; 32];
+        seed[..4].copy_from_slice(&(index as u32).to_le_bytes());
+        let compression = if zstd {
+            Compression::Zstd
+        } else {
+            Compression::None
+        };
+        let cfg = config(device_id, seed, 1, compression, RUNNING_WITHOUT_LANE, false);
+        let device = open(
+            cfg,
+            MemStorage::new(capacity),
+            HuntSink::default(),
+            baseline(),
+        );
+        Self {
+            index,
+            device_id,
+            clone_of: None,
+            mono_ms: 0,
+            boot_id: 1,
+            ledger: Vec::new(),
+            server_anchors: 0,
+            seed,
+            compression,
+            device: Some(device),
+            baseline: baseline().clone(),
+            defs: defs(),
+            step: 0,
+            rotted: Default::default(),
+            anchoring: false,
+            truth: BTreeMap::new(),
+            anchored_boot: None,
+            control_lane: false,
+            last_fetch: None,
+            applied: Vec::new(),
+            last_offer: None,
+            trust_failed: BTreeSet::new(),
+            trust_withdrawn: BTreeSet::new(),
+            refusable: BTreeMap::new(),
+            refusable_before: BTreeMap::new(),
+            refusals_sent: BTreeSet::new(),
+            fetch_in_flight: None,
+            explained: Vec::new(),
+        }
+    }
+
+    fn dev(&self) -> &Device<MemStorage, HuntSink> {
+        self.device.as_ref().expect("device is present")
+    }
+
+    fn dev_mut(&mut self) -> &mut Device<MemStorage, HuntSink> {
+        self.device.as_mut().expect("device is present")
+    }
+
+    pub fn public_key(&self) -> [u8; 32] {
+        self.dev().public_key()
+    }
+
+    pub fn log(&self) -> &DurableLog<MemStorage> {
+        self.dev().log()
+    }
+
+    fn log_mut(&mut self) -> &mut DurableLog<MemStorage> {
+        self.dev_mut().log_mut()
+    }
+
+    /// Record `seconds` seconds of the standard signal mix. A storage failure is a power cut.
+    /// While anchoring, each boot's first second carries an anchor, and so does every
+    /// `ANCHOR_EVERY`th.
+    pub fn record(&mut self, seconds: u32) {
+        for _ in 0..seconds {
+            self.mono_ms += 1_000;
+            self.step += 1;
+            let (t, s) = (self.mono_ms, self.step);
+            if self.anchoring && (self.anchored_boot != Some(self.boot_id) || s % ANCHOR_EVERY == 0)
+            {
+                self.dev_mut().anchor(TimeAnchor {
+                    mono_ms: t,
+                    utc_ms: UTC_BASE_MS + t,
+                    source: AnchorSource::Gnss,
+                    quality: 1,
+                });
+                self.anchored_boot = Some(self.boot_id);
+            }
+            let position = Value::Position {
+                lat_e7: 515_000_000 + (s as i32).wrapping_mul(7),
+                lon_e7: -1_000_000 - (s as i32).wrapping_mul(3),
+            };
+            self.sample(Class::P0, 0, t, position);
+            self.sample(Class::P1, 1, t, Value::F64(4.0 + (s % 17) as f64 * 0.1));
+            self.sample(Class::P1, 2, t, Value::F32((s % 360) as f32));
+            if s % 10 == 0 {
+                self.sample(Class::P2, 3, t, Value::Blob(s.to_le_bytes().to_vec()));
+            }
+            let mut sealed = Vec::new();
+            let result = self.dev_mut().tick(t, &mut sealed);
+            self.note(sealed);
+            if result.is_err() {
+                self.reboot();
+            }
+        }
+    }
+
+    /// Record one value of `self.defs[def]`, and keep it while anchoring.
+    fn sample(&mut self, class: Class, def: usize, mono_ms: u64, value: Value) {
+        if self.anchoring {
+            self.truth.insert(
+                (self.boot_id, self.defs[def].local_id, mono_ms),
+                value.clone(),
+            );
+        }
+        let device = self.device.as_mut().expect("device is present");
+        device.sample(class, &self.defs[def], mono_ms, value);
+    }
+
+    /// Seal every open block, as a clean stop does.
+    pub fn flush(&mut self) {
+        let mut sealed = Vec::new();
+        let now = self.mono_ms;
+        let result = self.dev_mut().flush(now, &mut sealed);
+        self.note(sealed);
+        if result.is_err() {
+            self.reboot();
+        }
+    }
+
+    fn note(&mut self, sealed: Vec<Sealed>) {
+        for s in sealed {
+            self.learn(SealRec {
+                class: s.class.index(),
+                first_seq: s.first_seq,
+                count: s.count,
+                hash: s.hash,
+            });
+        }
+    }
+
+    fn learn(&mut self, rec: SealRec) {
+        if !self
+            .ledger
+            .iter()
+            .any(|r| r.hash == rec.hash && r.class == rec.class)
+        {
+            self.ledger.push(rec);
+        }
+    }
+
+    /// Frames held in the log per class, oldest first, or `None` if the log cannot be read.
+    /// Every frame seen is added to the ledger: a block can be durable without a `Sealed`
+    /// report, when its append landed and a later write in the same seal failed.
+    pub fn observe(&mut self) -> Option<[Vec<SealRec>; 3]> {
+        let mut held: [Vec<SealRec>; 3] = Default::default();
+        for class in Class::ALL {
+            let frames = self.log().read_all(class).ok()?;
+            for f in frames {
+                held[class.index()].push(SealRec {
+                    class: class.index(),
+                    first_seq: f.header.first_seq,
+                    count: f.header.count,
+                    hash: f.header.hash,
+                });
+            }
+        }
+        for rec in held.iter().flatten() {
+            self.learn(*rec);
+        }
+        Some(held)
+    }
+
+    /// Lose power once `bytes` more bytes have reached storage.
+    pub fn cut_power_after(&mut self, bytes: u64) {
+        self.log_mut().storage_mut().cut_power_after(bytes);
+    }
+
+    /// Flip a bit in the stored byte at `at`, taken modulo the bytes the class holds. A byte
+    /// that has rotted already stays rotted: the hit moves to the next byte that has not,
+    /// wrapping round the class, and does nothing once every byte held has.
+    pub fn corrupt(&mut self, class: Class, at: u64) {
+        self.forget_gone();
+        let (start, end) = (
+            self.log().storage().start(class),
+            self.log().storage().end(class),
+        );
+        let len = end - start;
+        if len == 0 {
+            return;
+        }
+        let rotted = &self.rotted[class.index()];
+        let fresh = (0..len)
+            .map(|step| start + (at % len + step) % len)
+            .find(|offset| !rotted.contains(offset));
+        if let Some(offset) = fresh {
+            self.log_mut().storage_mut().corrupt(class, offset);
+            self.rotted[class.index()].insert(offset);
+        }
+    }
+
+    /// Stop tracking rotted bytes the storage no longer holds: trimmed from the front, or
+    /// truncated from the end. Only `DurableLog::open` truncates, so calling this after every
+    /// open, before anything is appended, keeps an offset from outliving its byte.
+    fn forget_gone(&mut self) {
+        for class in Class::ALL {
+            let (start, end) = (
+                self.log().storage().start(class),
+                self.log().storage().end(class),
+            );
+            self.rotted[class.index()].retain(|offset| (start..end).contains(offset));
+        }
+    }
+
+    /// The monotonic clock jumps forward, as after a suspend.
+    pub fn jump_clock(&mut self, ms: u64) {
+        self.mono_ms = self.mono_ms.saturating_add(ms);
+    }
+
+    /// Power comes back, or the device restarts: reopen the log, start a new boot, drop the
+    /// connection. Open blocks are lost, as in any restart.
+    pub fn reboot(&mut self) {
+        let (mut storage, mut sink) = self.device.take().expect("device is present").into_parts();
+        storage.power_on();
+        sink.mem.power_cut();
+        // `SinkLoss` arms one power cut.
+        sink.mem.set_lose_on_power_cut(false);
+        // The list of deferred applies was RAM, as was the control lane's state: a real shell
+        // starts it again from what its sink says runs.
+        sink.deferred.clear();
+        self.boot_id += 1;
+        let running = self.running_from_sink(&sink);
+        let cfg = config(
+            self.device_id,
+            self.seed,
+            self.boot_id,
+            self.compression,
+            running,
+            self.control_lane,
+        );
+        let (device, recovery) = Device::open(cfg, storage, sink, &self.baseline)
+            .expect("storage reopens and the baseline verifies");
+        self.device = Some(device);
+        self.forget_gone();
+        // If this fails the losses stay undeclared in the log, and the next tick declares them.
+        let mut sealed = Vec::new();
+        let now = self.mono_ms;
+        let _ = self.dev_mut().report_recovery(&recovery, now, &mut sealed);
+        self.note(sealed);
+        // The new device starts disconnected: only the hunt's view of the link is left to drop.
+        self.forget_link();
+        // The queued reports were RAM: nothing from before the reboot is sent.
+        self.refusable_before.clear();
+    }
+
+    /// What the device runs of each kind, by `ArtifactKind::index`, as its shell knows it after
+    /// a reboot: the newest `sink` applied, else the factory's. Trust's entry is unused.
+    fn running_from_sink(&self, sink: &HuntSink) -> [u32; 4] {
+        let factory = if self.control_lane {
+            RUNNING
+        } else {
+            RUNNING_WITHOUT_LANE
+        };
+        ArtifactKind::ALL.map(|kind| {
+            sink.mem
+                .applied()
+                .iter()
+                .filter(|(m, _)| m.kind() == Some(kind))
+                .map(|(m, _)| m.version)
+                .fold(factory[kind.index()], u32::max)
+        })
+    }
+
+    /// Route Offers and Chunks to the control lane, and run the factory configuration,
+    /// version 0. Call before the first connection: the device is opened again over the same
+    /// storage and sink with the lane on, and nothing it held in RAM is in use yet.
+    pub fn enable_control(&mut self) {
+        self.control_lane = true;
+        let (storage, sink) = self.device.take().expect("device is present").into_parts();
+        let cfg = config(
+            self.device_id,
+            self.seed,
+            self.boot_id,
+            self.compression,
+            RUNNING,
+            true,
+        );
+        // No power cycle happened, so no recovery is reported.
+        self.device = Some(open(cfg, storage, sink, &self.baseline));
+    }
+
+    /// The connection is gone, for the session and the control lane alike.
+    fn drop_link(&mut self) {
+        self.dev_mut().disconnect();
+        self.forget_link();
+    }
+
+    /// The hunt's view of a connection that is gone: the device has dropped it already.
+    fn forget_link(&mut self) {
+        self.last_offer = None;
+        self.trust_failed.clear();
+        self.trust_withdrawn.clear();
+        self.fetch_in_flight = None;
+        // What may be refused is judged afresh each connection; a refusal queued and not yet
+        // sent at this drop goes at the next connection's first poll, judged by what held here.
+        let sent = std::mem::take(&mut self.refusals_sent);
+        let before = std::mem::take(&mut self.refusable);
+        self.refusable_before
+            .extend(before.into_iter().filter(|(key, _)| !sent.contains(key)));
+    }
+
+    /// Note what of the last Offer the device may refuse as `Signature` as things stand: a manifest
+    /// of a kind other than Trust, signed by a key its store lacks, while the offer holds no newer
+    /// store that verifies and has not failed this connection; and forget what the store now
+    /// verifies. That is the control lane's rule, stated from outside it: a device that refuses
+    /// such a manifest while a store that may carry its key is on its way raises an alert nothing
+    /// explains.
+    fn note_refusable(&mut self) {
+        let trust = self.device.as_ref().expect("device is present").trust();
+        let id = self.device_id;
+        self.refusable.retain(|_, m| {
+            verify_manifest(m, trust, &id).is_err_and(|e| e.reason() == Reason::Signature)
+        });
+        let Some(offer) = &self.last_offer else {
+            return;
+        };
+        let pending = offer.manifests.iter().any(|m| {
+            m.kind == ArtifactKind::Trust as u32
+                && m.version > trust.version
+                && !self.trust_failed.contains(&m.version)
+                && !self.trust_withdrawn.contains(&m.version)
+                && verify_manifest(m, trust, &id).is_ok()
+        });
+        if pending {
+            return;
+        }
+        for m in &offer.manifests {
+            let Some(kind) = m.kind().filter(|k| *k != ArtifactKind::Trust) else {
+                continue;
+            };
+            if verify_manifest(m, trust, &id).is_err_and(|e| e.reason() == Reason::Signature) {
+                self.refusable.insert((kind, m.version), m.clone());
+            }
+        }
+    }
+
+    pub fn control_lane(&self) -> bool {
+        self.control_lane
+    }
+
+    /// The version of `kind` the device runs: the control lane's, or its trust store's.
+    pub fn running(&self, kind: ArtifactKind) -> u32 {
+        self.dev().running(kind)
+    }
+
+    /// The trust store the device's anchor holds.
+    pub fn trust_store(&self) -> &TrustStore {
+        self.dev().trust()
+    }
+
+    pub fn sink(&self) -> &HuntSink {
+        self.dev().sink()
+    }
+
+    pub fn sink_mut(&mut self) -> &mut HuntSink {
+        self.dev_mut().sink_mut()
+    }
+
+    /// The device's gates open on every deferred apply: each is made active if the sink still
+    /// holds its body, and fails otherwise. The reports go with the next active `poll`.
+    /// Returns the (kind, version) of each that failed.
+    pub fn finish_deferred(&mut self) -> Vec<(ArtifactKind, u32)> {
+        let mut failed = Vec::new();
+        for m in std::mem::take(&mut self.sink_mut().deferred) {
+            let Some(kind) = m.kind() else { continue };
+            let held = self.sink().mem.partial(kind) == Some(&m);
+            let (outcome, reason) = if held {
+                (Outcome::Applied, Reason::None)
+            } else {
+                (Outcome::Failed, Reason::Apply)
+            };
+            // Only what the control lane deferred: nothing else is made active, or reported.
+            if !self.dev_mut().finish(kind, m.version, outcome, reason) {
+                continue;
+            }
+            if held {
+                self.sink_mut().mem.apply_now(&m);
+                self.dev_mut().set_running(kind, m.version);
+            } else {
+                failed.push((kind, m.version));
+            }
+        }
+        failed
+    }
+
+    /// Everything the sink applied, oldest first, with each body's sha256.
+    pub fn applied(&mut self) -> &[(Manifest, [u8; 32])] {
+        let all = self
+            .device
+            .as_ref()
+            .expect("device is present")
+            .sink()
+            .mem
+            .applied();
+        for (m, body) in &all[self.applied.len()..] {
+            self.applied.push((m.clone(), Sha256::digest(body).into()));
+        }
+        &self.applied
+    }
+
+    /// Clear a pending power cut that has not fired, or reboot a device whose storage died.
+    pub fn power_steady(&mut self) {
+        if self.log().storage().is_dead() {
+            self.reboot();
+        } else {
+            self.log_mut().storage_mut().power_on();
+        }
+    }
+
+    pub fn phase(&self) -> Phase {
+        self.dev().phase()
+    }
+
+    pub fn connected(&self) -> bool {
+        self.dev().connected()
+    }
+
+    /// Start a connection whose channel binding is `binding`. Returns the Hello to send.
+    pub fn connect(&mut self, binding: [u8; 32]) -> Option<Envelope> {
+        let now = self.mono_ms;
+        self.dev_mut().connect(binding, now)
+    }
+
+    pub fn disconnect(&mut self) {
+        self.drop_link();
+    }
+
+    /// The shell's routing, which the device does: with the control lane on, an Offer or a
+    /// Chunk in an active session goes to it, everything else to the session. The hunt notes
+    /// what goes to the lane, and a storage death reboots. The predicate reads the device's own
+    /// configuration, so it cannot drift from the routing it mirrors.
+    pub fn receive(&mut self, msg: Envelope) -> Vec<Envelope> {
+        let lane = self.dev().config().control_lane && self.dev().phase() == Phase::Active;
+        let to_lane = match &msg.body {
+            Some(Body::Offer(offer)) if lane => {
+                self.last_offer = Some(offer.clone());
+                self.trust_withdrawn.clear();
+                Some(Lane::Offer)
+            }
+            Some(Body::Chunk(chunk)) if lane => {
+                // Any Chunk of the (kind, version) in flight answers its Fetch; an empty one for a
+                // trust store withdraws it, as the control lane's `gone`.
+                if self.fetch_in_flight == Some((chunk.kind, chunk.version)) {
+                    self.fetch_in_flight = None;
+                    if chunk.bytes.is_empty() && chunk.kind == ArtifactKind::Trust as u32 {
+                        self.trust_withdrawn.insert(chunk.version);
+                    }
+                }
+                Some(Lane::Chunk)
+            }
+            _ => None,
+        };
+        let now = self.mono_ms;
+        let before = self.dev().server_anchors();
+        let result = self.dev_mut().receive(msg, now);
+        // The server's clock, from the Welcome of an authenticated session.
+        self.server_anchors += self.dev().server_anchors() - before;
+        if let Some(lane) = to_lane {
+            self.note_refusable();
+            // Writing a trust store may have met a power cut.
+            if lane == Lane::Chunk && self.log().storage().is_dead() {
+                self.reboot();
+            }
+            return Vec::new();
+        }
+        match result {
+            Ok(out) => out,
+            Err(_) => {
+                // `Device::receive` has dropped the link already.
+                if self.log().storage().is_dead() {
+                    self.reboot();
+                } else {
+                    self.forget_link();
+                }
+                Vec::new()
+            }
+        }
+    }
+
+    /// Batches first, then, with the control lane on and the session active, its reports and
+    /// its one Fetch. A storage death reading batches reboots, and nothing is sent.
+    pub fn poll(&mut self) -> Vec<Envelope> {
+        // A dead storage fails the batches, but the device still polls its control lane, which
+        // may begin a download in the sink; a device whose storage died sends nothing and
+        // reboots, so the sink is kept as it was before the poll. Reads never kill storage, so
+        // only one dead already can be.
+        let before = self.log().storage().is_dead().then(|| self.sink().clone());
+        let out = self.dev_mut().poll();
+        if self.dev_mut().take_storage_fault().is_some()
+            && let Some(sink) = before
+        {
+            *self.sink_mut() = sink;
+            self.reboot();
+            return Vec::new();
+        }
+        if self.control_lane && self.dev().phase() == Phase::Active {
+            let reports: Vec<&Report> = out
+                .iter()
+                .filter_map(|msg| match &msg.body {
+                    Some(Body::Report(r)) => Some(r),
+                    _ => None,
+                })
+                .collect();
+            // A trust store that failed frees the refusals held for it, sent in the same poll.
+            let ended: Vec<u32> = reports
+                .iter()
+                .filter(|r| {
+                    r.kind == ArtifactKind::Trust as u32
+                        && [Outcome::Failed as u32, Outcome::Refused as u32].contains(&r.outcome)
+                })
+                .map(|r| r.version)
+                .collect();
+            if !ended.is_empty() {
+                self.trust_failed.extend(ended);
+                self.note_refusable();
+            }
+            for r in &reports {
+                let Some(kind) = ArtifactKind::from_u32(r.kind) else {
+                    continue;
+                };
+                if r.outcome == Outcome::Refused as u32 {
+                    self.refusals_sent.insert((kind, r.version));
+                }
+                if r.outcome == Outcome::Refused as u32
+                    && r.reason == Reason::Signature as u32
+                    && (self.refusable.contains_key(&(kind, r.version))
+                        || self.refusable_before.contains_key(&(kind, r.version)))
+                {
+                    self.explained.push((kind, r.version));
+                }
+            }
+            // The first active poll sends everything queued before the last drop.
+            self.refusable_before.clear();
+            for msg in &out {
+                if let Some(Body::Fetch(f)) = &msg.body {
+                    self.last_fetch = Some(f.clone());
+                    self.fetch_in_flight = Some((f.kind, f.version));
+                }
+            }
+        }
+        out
+    }
+
+    /// A second device made from an image of this one's storage, with the same key. It
+    /// starts with this device's ledger of what the image holds, and records differently.
+    pub fn clone_device(&mut self, index: usize) -> HuntDevice {
+        let held = self.observe();
+        let boot_id = self.boot_id + 100;
+        let running = ArtifactKind::ALL.map(|kind| self.dev().running(kind));
+        let cfg = config(
+            self.device_id,
+            self.seed,
+            boot_id,
+            self.compression,
+            running,
+            self.control_lane,
+        );
+        // The image holds the sink's slots, but not what was deferred: RAM only. It carries the
+        // trust slots too, so the clone's store is the one they hold.
+        let sink = HuntSink {
+            mem: self.sink().mem.clone(),
+            deferred: Vec::new(),
+        };
+        let device = open(cfg, self.log().storage().clone(), sink, &self.baseline);
+        // The image carries the original's rot, at the same offsets.
+        let mut twin = HuntDevice {
+            index,
+            device_id: self.device_id,
+            clone_of: Some(self.index),
+            mono_ms: self.mono_ms,
+            boot_id,
+            ledger: held
+                .map(|h| h.into_iter().flatten().collect())
+                .unwrap_or_default(),
+            server_anchors: 0,
+            seed: self.seed,
+            compression: self.compression,
+            device: Some(device),
+            baseline: self.baseline.clone(),
+            defs: defs(),
+            step: self.step + 1_000_000 * (index as u64 + 1),
+            rotted: self.rotted.clone(),
+            anchoring: self.anchoring,
+            truth: self.truth.clone(),
+            anchored_boot: None,
+            control_lane: self.control_lane,
+            last_fetch: None,
+            applied: self.applied.clone(),
+            last_offer: None,
+            trust_failed: BTreeSet::new(),
+            trust_withdrawn: BTreeSet::new(),
+            refusable: BTreeMap::new(),
+            refusable_before: BTreeMap::new(),
+            refusals_sent: BTreeSet::new(),
+            fetch_in_flight: None,
+            explained: Vec::new(),
+        };
+        twin.forget_gone();
+        twin
+    }
+}

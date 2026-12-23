@@ -1,6 +1,12 @@
 [workspace]
 resolver = "3"
-members = ["crates/sl-proto", "crates/sl-core", "crates/sl-server-core", "crates/sl-sim"]
+members = [
+    "crates/sl-proto",
+    "crates/sl-core",
+    "crates/sl-server-core",
+    "crates/sl-sim",
+    "crates/sl-hunt",
+]
 exclude = ["crates/sl-proto/fuzz"]
 
 [workspace.package]
@@ -31,4 +37,24 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.curve25519-dalek]
+opt-level = 3
+
+# The hunt's tests run millions of ops through the simulator: at opt-level 0 they take twice the
+# CPU time. Debug assertions and overflow checks stay on.
+[profile.dev.package.sl-proto]
+opt-level = 1
+
+[profile.dev.package.sl-core]
+opt-level = 1
+
+[profile.dev.package.sl-server-core]
+opt-level = 1
+
+[profile.dev.package.sl-sim]
+opt-level = 1
+
+[profile.dev.package.sl-hunt]
+opt-level = 1
+
+[profile.dev.package.crc32fast]
 opt-level = 3

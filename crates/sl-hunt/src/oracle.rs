@@ -1,0 +1,663 @@
+//! The invariants. The oracle sees only snapshots and events, never the engine, so it can
+//! be tested on hand-built bad snapshots.
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::fmt;
+
+use prost::Message;
+use sl_core::session::Phase;
+use sl_proto::artifact::{ArtifactKind, Manifest, Outcome, Reason, verify_manifest};
+use sl_proto::trust::TrustStore;
+use sl_sim::refserver::Alert;
+
+use crate::device::SealRec;
+
+pub type DevKey = [u8; 16];
+pub type Hash = [u8; 16];
+
+/// What the world looked like after one op.
+#[derive(Clone, Debug, Default)]
+pub struct Snapshot {
+    /// Server's stored block hashes per device id and class, in arrival order.
+    pub stored: BTreeMap<DevKey, [Vec<Hash>; 3]>,
+    /// Sequence ranges `[first, end)` per device id and class that stored gap records
+    /// declare lost.
+    pub declared: BTreeMap<DevKey, [Vec<(u64, u64)>; 3]>,
+    /// Server's `committed_next` per device id and class.
+    pub committed: BTreeMap<DevKey, [u64; 3]>,
+    /// Server's current epoch per device id. A device's marks belong to its epoch, and a
+    /// server with a commit pipeline can commit an epoch whose Welcome never went out (the
+    /// session waiting for it was cut or evicted while the commit was on its way). See the
+    /// mark check in `Oracle::observe` for what that relies on.
+    pub epochs: BTreeMap<DevKey, Option<[u8; 16]>>,
+    pub alerts: usize,
+    /// The server's alerts, in order: what the differential compares.
+    pub alert_log: Vec<Alert>,
+    pub devices: Vec<DeviceView>,
+}
+
+#[derive(Clone, Debug)]
+pub struct DeviceView {
+    pub device_id: DevKey,
+    /// Every block the device made durable, in the order it learned of them.
+    pub ledger: Vec<SealRec>,
+    /// Frames its log holds per class, or `None` if the log could not be read.
+    pub held: Option<[Vec<SealRec>; 3]>,
+    /// The phase of its session.
+    pub phase: Phase,
+    /// Its current connection is an impostor's (`Relay`, `ForgedServer`).
+    pub impostor: bool,
+    /// Server time anchors it took on impostors' connections, over the run.
+    pub impostor_anchors: u64,
+    /// Everything its sink applied, oldest first, with each body's sha256.
+    pub applied: Vec<(Manifest, [u8; 32])>,
+    /// The trust store its anchor holds.
+    pub trust: TrustStore,
+}
+
+/// Things that happened during an op that the snapshot cannot show.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Event {
+    /// The server took a backup.
+    Backup,
+    /// The server was restored from its last backup.
+    Restore,
+    /// The server sent a Welcome naming this epoch to this device id.
+    Welcome { device_id: DevKey, epoch: Vec<u8> },
+    /// The server closed device `device`'s session in answer to a batch.
+    ClosedOnBatch { device: usize },
+    /// The server published an artifact: `device_id` is empty for a release kind. A trust
+    /// store's `store` is its `TrustStore` encoded, the body its signature covers.
+    Published {
+        kind: ArtifactKind,
+        version: u32,
+        device_id: Vec<u8>,
+        sha256: [u8; 32],
+        store: Option<Vec<u8>>,
+    },
+    /// Something happened that may make this device id report a refusal or failure, which
+    /// the server alerts.
+    Expect { device_id: DevKey, why: Expected },
+}
+
+/// What may explain an `Alert::Artifact` (control profile).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Expected {
+    /// A refusal of this kind and version for this reason: a forged manifest offered, or a
+    /// genuine one the device could not verify (signed by a key its store lacks, with no
+    /// newer store in the same offer that may carry it).
+    Refused(ArtifactKind, u32, Reason),
+    /// A forged chunk of this kind and version was sent: a failed hash.
+    Hash(ArtifactKind, u32),
+    /// A deferred apply of this kind and version failed when the gates opened.
+    Apply(ArtifactKind, u32),
+    /// The power was cut: a write that met it fails `Storage`, of any kind.
+    Storage,
+}
+
+impl Expected {
+    /// What would explain an alert of this outcome and reason; `None` if nothing may.
+    pub fn of(
+        kind: ArtifactKind,
+        version: u32,
+        outcome: Outcome,
+        reason: Reason,
+    ) -> Option<Expected> {
+        match (outcome, reason) {
+            (Outcome::Refused, reason) => Some(Expected::Refused(kind, version, reason)),
+            (Outcome::Failed, Reason::Hash) => Some(Expected::Hash(kind, version)),
+            (Outcome::Failed, Reason::Apply) => Some(Expected::Apply(kind, version)),
+            (Outcome::Failed, Reason::Storage) => Some(Expected::Storage),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Invariant {
+    /// I1: the server stores a block no device made.
+    Phantom,
+    /// I1: the server stores a device's blocks out of the order it made them (identities
+    /// without clones only).
+    OutOfOrder,
+    /// I2: the server stores a block twice.
+    Duplicate,
+    /// I4: the server's stored blocks shrank without a restore.
+    StoreShrank,
+    /// I4: `committed_next` went down within one epoch, without a restore.
+    MarkRegressed,
+    /// I3: a block left a device's log before it was in a server backup, and was never
+    /// declared lost.
+    PrematureTrim,
+    /// L2: a block is gone from the server and every device, and was never declared lost.
+    SilentLoss,
+    /// L1: after the heal a block is still on a device and not on the server.
+    Undelivered,
+    /// L3: alerts in a scenario with nothing that should cause one.
+    UnexpectedAlert,
+    /// I5: something panicked.
+    Panic,
+    /// A pump that never went quiet.
+    Livelock,
+    /// S1: a device whose current connection is an impostor's (a relay, or a server whose
+    /// identity no trusted release key certifies) got past `AwaitChallenge`, or took a Server time
+    /// anchor on one: it signed for, or believed, a server that never proved its identity on
+    /// that channel.
+    ImpostorAccepted,
+    /// L4: in a scenario where every batch an honest device sends must be taken
+    /// (`driver::honest`), the server closed a session in answer to one: it lost count of the
+    /// device's credit.
+    CreditClose,
+    /// C1: a device applied something (or its trust anchor holds a store) that is not validly
+    /// signed under the trust store it held, is not newer than what it ran before, is another
+    /// device's configuration, or whose body is not the one published.
+    BadApply,
+    /// C2: after the heal, a connected device does not run, of some kind, the version its
+    /// server's last Offer holds, and has not deferred it.
+    OfferStuck,
+}
+
+impl fmt::Display for Invariant {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self, f)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Failure {
+    pub invariant: Invariant,
+    /// Index of the op after which it was detected; the op count for the heal.
+    pub op_index: usize,
+    /// Kind of that op (`Heal` for the heal), or of the op where a trimmed block vanished.
+    pub op_kind: &'static str,
+    pub detail: String,
+}
+
+impl Failure {
+    /// What `hunt run --skip` matches.
+    pub fn signature(&self) -> String {
+        format!("{}:{}", self.invariant, self.op_kind)
+    }
+}
+
+impl fmt::Display for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} after op {} ({}): {}",
+            self.invariant, self.op_index, self.op_kind, self.detail
+        )
+    }
+}
+
+pub fn hex(h: &Hash) -> String {
+    h[..4].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A block that left a device's log while not in the last backup.
+#[derive(Clone, Debug)]
+struct Vanished {
+    device: usize,
+    rec: SealRec,
+    op_index: usize,
+    op_kind: &'static str,
+}
+
+#[derive(Default)]
+pub struct Oracle {
+    prev_stored: Option<BTreeMap<DevKey, [Vec<Hash>; 3]>>,
+    /// `committed_next` a device id may not go below, until its epoch changes or a restore.
+    mark_floor: BTreeMap<DevKey, [u64; 3]>,
+    epoch: BTreeMap<DevKey, Vec<u8>>,
+    /// The server's epoch per device id at the last snapshot.
+    server_epoch: BTreeMap<DevKey, Option<[u8; 16]>>,
+    backed_up: BTreeMap<DevKey, [HashSet<Hash>; 3]>,
+    prev_held: Vec<Option<[HashSet<Hash>; 3]>>,
+    vanished: Vec<Vanished>,
+    /// Every batch must be taken: a session closed in answer to one is `CreditClose`.
+    pub batches_taken: bool,
+    /// Every artifact published, by kind, version and (configuration) device: its sha256.
+    published: BTreeMap<(ArtifactKind, u32, Vec<u8>), [u8; 32]>,
+    /// The encoded bodies of every trust store published, and of the baseline.
+    trust_stores: HashSet<Vec<u8>>,
+    baseline_known: bool,
+    /// Check each `Alert::Artifact` against `expected`, and leave those alerts out of the
+    /// quiet count: the control profile.
+    pub artifact_alerts: bool,
+    /// What may explain an artifact alert, per device id.
+    expected: BTreeSet<(DevKey, Expected)>,
+    /// Per device, how many of its applies have been checked, and the trust store it held at
+    /// the last snapshot.
+    control: Vec<(usize, Option<TrustStore>)>,
+}
+
+impl Oracle {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Check the invariants that must hold after every op.
+    pub fn observe(
+        &mut self,
+        op_index: usize,
+        op_kind: &'static str,
+        snap: &Snapshot,
+        events: &[Event],
+    ) -> Result<(), Failure> {
+        let fail = |invariant, detail: String| Failure {
+            invariant,
+            op_index,
+            op_kind,
+            detail,
+        };
+        for event in events {
+            match event {
+                Event::Backup => {
+                    self.backed_up = snap
+                        .stored
+                        .iter()
+                        .map(|(k, classes)| (*k, classes.clone().map(|c| c.into_iter().collect())))
+                        .collect();
+                }
+                Event::Restore => {
+                    self.prev_stored = None;
+                    self.mark_floor.clear();
+                    self.epoch.clear();
+                    self.server_epoch.clear();
+                }
+                Event::Welcome { device_id, epoch } => {
+                    if self.epoch.get(device_id) != Some(epoch) {
+                        self.epoch.insert(*device_id, epoch.clone());
+                        self.mark_floor.remove(device_id);
+                    }
+                }
+                Event::ClosedOnBatch { device } => {
+                    if self.batches_taken {
+                        return Err(fail(
+                            Invariant::CreditClose,
+                            format!(
+                                "the server closed device {device}'s session in answer to a batch it had to take"
+                            ),
+                        ));
+                    }
+                }
+                Event::Published {
+                    kind,
+                    version,
+                    device_id,
+                    sha256,
+                    store,
+                } => {
+                    self.published
+                        .insert((*kind, *version, device_id.clone()), *sha256);
+                    if let Some(store) = store {
+                        self.trust_stores.insert(store.clone());
+                    }
+                }
+                Event::Expect { device_id, why } => {
+                    self.expected.insert((*device_id, *why));
+                }
+            }
+        }
+
+        // C1.
+        self.check_applied(snap)
+            .map_err(|detail| fail(Invariant::BadApply, detail))?;
+
+        // S1.
+        for (i, d) in snap.devices.iter().enumerate() {
+            if d.impostor && !matches!(d.phase, Phase::Disconnected | Phase::AwaitChallenge) {
+                return Err(fail(
+                    Invariant::ImpostorAccepted,
+                    format!("device {i} is {:?} on an impostor's connection", d.phase),
+                ));
+            }
+            if d.impostor_anchors > 0 {
+                return Err(fail(
+                    Invariant::ImpostorAccepted,
+                    format!(
+                        "device {i} took {} Server time anchor(s) on an impostor's connection",
+                        d.impostor_anchors
+                    ),
+                ));
+            }
+        }
+
+        // I1 and I2.
+        for (key, classes) in &snap.stored {
+            let owners: Vec<&DeviceView> = snap
+                .devices
+                .iter()
+                .filter(|d| &d.device_id == key)
+                .collect();
+            for (c, stored) in classes.iter().enumerate() {
+                let mut seen = HashSet::new();
+                for h in stored {
+                    if !seen.insert(*h) {
+                        return Err(fail(
+                            Invariant::Duplicate,
+                            format!("class {c}: block {} twice", hex(h)),
+                        ));
+                    }
+                    if !owners
+                        .iter()
+                        .any(|d| d.ledger.iter().any(|r| r.class == c && r.hash == *h))
+                    {
+                        return Err(fail(
+                            Invariant::Phantom,
+                            format!("class {c}: block {} made by no device", hex(h)),
+                        ));
+                    }
+                }
+                // Order is only meaningful for an identity with one device: with clones,
+                // one copy may deliver a block the other could not.
+                for d in owners.iter().filter(|_| owners.len() == 1) {
+                    let order: Vec<usize> = stored
+                        .iter()
+                        .filter_map(|h| d.ledger.iter().position(|r| r.class == c && r.hash == *h))
+                        .collect();
+                    if let Some(w) = order.windows(2).find(|w| w[0] > w[1]) {
+                        return Err(fail(
+                            Invariant::OutOfOrder,
+                            format!(
+                                "class {c}: block {} stored before {}",
+                                hex(&d.ledger[w[0]].hash),
+                                hex(&d.ledger[w[1]].hash)
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+
+        // I4.
+        if let Some(prev) = &self.prev_stored {
+            for (key, classes) in prev {
+                let now = snap.stored.get(key);
+                for (c, before) in classes.iter().enumerate() {
+                    let after = now.map(|n| n[c].as_slice()).unwrap_or(&[]);
+                    if !after.starts_with(before) {
+                        return Err(fail(
+                            Invariant::StoreShrank,
+                            format!(
+                                "class {c}: {} stored blocks became {}",
+                                before.len(),
+                                after.len()
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+        self.prev_stored = Some(snap.stored.clone());
+        // A new epoch starts its marks at zero, whether or not a Welcome named it. The gateway
+        // can commit one that no Welcome names: the session that asked for it is gone (cut,
+        // or evicted when a newer session of the same id authenticates) before it lands.
+        // Accepting the fall rests on the gateway's own guarantees that no session goes on
+        // under the replaced epoch's marks: it evicts the older session at the newer one's
+        // auth, and holds a session in `Quiescing`, unwelcomed, while any commit of its device
+        // is in flight. A change to either one changes what this rule may let through.
+        for (key, epoch) in &snap.epochs {
+            if self
+                .server_epoch
+                .insert(*key, *epoch)
+                .is_some_and(|before| before != *epoch)
+            {
+                self.mark_floor.remove(key);
+            }
+        }
+        for (key, committed) in &snap.committed {
+            let floor = self.mark_floor.entry(*key).or_insert(*committed);
+            for c in 0..3 {
+                if committed[c] < floor[c] {
+                    return Err(fail(
+                        Invariant::MarkRegressed,
+                        format!(
+                            "class {c}: committed_next {} fell to {}",
+                            floor[c], committed[c]
+                        ),
+                    ));
+                }
+                floor[c] = committed[c];
+            }
+        }
+
+        // I3, recorded now and judged after the heal: a declaration may still be on its way.
+        if self.prev_held.len() < snap.devices.len() {
+            self.prev_held.resize(snap.devices.len(), None);
+        }
+        for (i, d) in snap.devices.iter().enumerate() {
+            let Some(held) = &d.held else { continue };
+            let now: [HashSet<Hash>; 3] = held.clone().map(|c| c.iter().map(|r| r.hash).collect());
+            if let Some(prev) = &self.prev_held[i] {
+                for c in 0..3 {
+                    for h in prev[c].difference(&now[c]) {
+                        let backed = self
+                            .backed_up
+                            .get(&d.device_id)
+                            .is_some_and(|b| b[c].contains(h));
+                        if !backed
+                            && let Some(rec) =
+                                d.ledger.iter().find(|r| r.class == c && r.hash == *h)
+                        {
+                            self.vanished.push(Vanished {
+                                device: i,
+                                rec: *rec,
+                                op_index,
+                                op_kind,
+                            });
+                        }
+                    }
+                }
+            }
+            self.prev_held[i] = Some(now);
+        }
+        Ok(())
+    }
+
+    /// C1 on each device: its trust store is the baseline or one published, and never older
+    /// than the last; each apply since the last snapshot verifies under the store held before
+    /// or after it, for this device, is newer than the last of its kind, and has the body
+    /// published under its manifest.
+    fn check_applied(&mut self, snap: &Snapshot) -> Result<(), String> {
+        if !self.baseline_known {
+            self.trust_stores
+                .insert(sl_server_core::test_identity::trust().encode_to_vec());
+            self.baseline_known = true;
+        }
+        if self.control.len() < snap.devices.len() {
+            self.control.resize(snap.devices.len(), (0, None));
+        }
+        for (i, d) in snap.devices.iter().enumerate() {
+            let (checked, before) = &mut self.control[i];
+            if !self.trust_stores.contains(&d.trust.encode_to_vec()) {
+                return Err(format!(
+                    "device {i} holds trust store version {} that was never published",
+                    d.trust.version
+                ));
+            }
+            if let Some(b) = before.as_ref()
+                && d.trust.version < b.version
+            {
+                return Err(format!(
+                    "device {i}'s trust store went from version {} to {}",
+                    b.version, d.trust.version
+                ));
+            }
+            for at in *checked..d.applied.len() {
+                let (m, sha) = &d.applied[at];
+                let what = format!(
+                    "device {i}'s apply {at} (kind {} version {})",
+                    m.kind, m.version
+                );
+                let verifies = |store: &TrustStore| verify_manifest(m, store, &d.device_id);
+                let kind = match before.as_ref().map(verifies) {
+                    Some(Ok(kind)) => kind,
+                    _ => {
+                        verifies(&d.trust).map_err(|e| format!("{what} does not verify: {e:?}"))?
+                    }
+                };
+                if let Some((prev, _)) = d.applied[..at]
+                    .iter()
+                    .rev()
+                    .find(|(p, _)| p.kind() == Some(kind))
+                    && prev.version >= m.version
+                {
+                    return Err(format!(
+                        "{what} is not newer than version {} before it",
+                        prev.version
+                    ));
+                }
+                let key = (kind, m.version, m.device_id.clone());
+                match self.published.get(&key) {
+                    Some(published) if published == sha => {}
+                    Some(_) => {
+                        return Err(format!("{what} has a body other than the one published"));
+                    }
+                    None => return Err(format!("{what} was never published")),
+                }
+            }
+            *checked = d.applied.len();
+            *before = Some(d.trust.clone());
+        }
+        Ok(())
+    }
+
+    /// Check what must hold once the world has healed. `quiet` says nothing in the scenario
+    /// should have raised an alert.
+    pub fn finish(&mut self, op_index: usize, snap: &Snapshot, quiet: bool) -> Result<(), Failure> {
+        let heal = |invariant, detail: String| Failure {
+            invariant,
+            op_index,
+            op_kind: "Heal",
+            detail,
+        };
+        let mut keys: Vec<DevKey> = snap.devices.iter().map(|d| d.device_id).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        for key in keys {
+            let owners: Vec<(usize, &DeviceView)> = snap
+                .devices
+                .iter()
+                .enumerate()
+                .filter(|(_, d)| d.device_id == key)
+                .collect();
+            for c in 0..3 {
+                let stored: HashSet<Hash> = snap
+                    .stored
+                    .get(&key)
+                    .map(|s| s[c].iter().copied().collect())
+                    .unwrap_or_default();
+                let declared = merged(
+                    snap.declared
+                        .get(&key)
+                        .map(|d| d[c].as_slice())
+                        .unwrap_or(&[]),
+                );
+                let mut checked = HashSet::new();
+                for (i, d) in &owners {
+                    for rec in d.ledger.iter().filter(|r| r.class == c) {
+                        if stored.contains(&rec.hash) || !checked.insert(rec.hash) {
+                            continue;
+                        }
+                        if covers(&declared, rec.first_seq, rec.end_seq()) {
+                            continue;
+                        }
+                        let what = format!(
+                            "class {c}: block {} (seq {}..{}) made by device {i}",
+                            hex(&rec.hash),
+                            rec.first_seq,
+                            rec.end_seq()
+                        );
+                        let held = owners.iter().any(|(_, o)| {
+                            o.held
+                                .as_ref()
+                                .is_some_and(|h| h[c].iter().any(|r| r.hash == rec.hash))
+                        });
+                        if held {
+                            return Err(heal(
+                                Invariant::Undelivered,
+                                format!("{what} is held but never stored"),
+                            ));
+                        }
+                        if let Some(v) = self
+                            .vanished
+                            .iter()
+                            .find(|v| v.rec.hash == rec.hash && v.rec.class == c)
+                        {
+                            return Err(Failure {
+                                invariant: Invariant::PrematureTrim,
+                                op_index: v.op_index,
+                                op_kind: v.op_kind,
+                                detail: format!(
+                                    "{what} left device {}'s readable log before any backup held it, and \
+                                     no gap declares it",
+                                    v.device
+                                ),
+                            });
+                        }
+                        return Err(heal(
+                            Invariant::SilentLoss,
+                            format!(
+                                "{what} is on neither the server nor any device, and no gap declares it"
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+        let mut alerts = snap.alerts;
+        if self.artifact_alerts {
+            for alert in &snap.alert_log {
+                let Alert::Artifact {
+                    device,
+                    kind,
+                    version,
+                    outcome,
+                    reason,
+                } = alert
+                else {
+                    continue;
+                };
+                alerts -= 1;
+                let explained = Expected::of(*kind, *version, *outcome, *reason)
+                    .is_some_and(|why| self.expected.contains(&(*device, why)));
+                if !explained {
+                    return Err(heal(
+                        Invariant::UnexpectedAlert,
+                        format!(
+                            "device {:02x?} reported {kind:?} version {version} {outcome:?} ({reason:?}), \
+                             which no forged op, unverifiable offer, power cut or failed deferred \
+                             apply explains",
+                            &device[..4]
+                        ),
+                    ));
+                }
+            }
+        }
+        if quiet && alerts > 0 {
+            return Err(heal(
+                Invariant::UnexpectedAlert,
+                format!("{alerts} alerts with no clone, corruption, restore or byzantine op"),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Sort and merge `[first, end)` ranges.
+fn merged(ranges: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let mut v: Vec<(u64, u64)> = ranges.iter().copied().filter(|(a, b)| a < b).collect();
+    v.sort_unstable();
+    let mut out: Vec<(u64, u64)> = Vec::new();
+    for (a, b) in v {
+        match out.last_mut() {
+            Some(last) if a <= last.1 => last.1 = last.1.max(b),
+            _ => out.push((a, b)),
+        }
+    }
+    out
+}
+
+fn covers(merged: &[(u64, u64)], first: u64, end: u64) -> bool {
+    merged.iter().any(|(a, b)| *a <= first && end <= *b)
+}

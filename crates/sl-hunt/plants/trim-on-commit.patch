@@ -1,0 +1,13 @@
+--- a/crates/sl-core/src/log.rs
++++ b/crates/sl-core/src/log.rs
+@@ -621,9 +621,7 @@
+         let reference = undeclared.map_or(backed_up_next, |seq| seq.min(backed_up_next));
+         self.meta.backed_up_next[i] = self.meta.backed_up_next[i].max(reference);
+         // A loss found below a mark already kept still holds the trim.
+-        let limit = undeclared.map_or(self.meta.backed_up_next[i], |seq| {
+-            seq.min(self.meta.backed_up_next[i])
+-        });
++        let limit = undeclared.map_or(committed_next, |seq| seq.min(committed_next));
+ 
+         // Bytes after the last frame are kept: at run time they can only be a frame whose
+         // header rotted, and nothing declares it yet.

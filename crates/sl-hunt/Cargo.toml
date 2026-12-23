@@ -1,0 +1,22 @@
+[package]
+name = "sl-hunt"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "SerenLink fault-finding harness: seeded scenarios, an oracle, shrinking"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+sl-proto = { workspace = true, features = ["std", "zstd"] }
+sl-core = { path = "../sl-core", features = ["zstd"] }
+sl-sim = { path = "../sl-sim" }
+# The test trust store its devices hold; the differential's mutation tests also wrap the
+# gateway and name its types.
+sl-server-core = { workspace = true }
+prost = "0.13"
+sha2 = "0.10"
+rand = { version = "0.8", features = ["small_rng"] }
+
+[dev-dependencies]
+proptest = "1"
