@@ -11,7 +11,7 @@ use sl_hunt::oracle::Snapshot;
 use sl_proto::artifact::ArtifactKind;
 use sl_proto::ids::Class;
 use sl_proto::wire::{Ack, Body, Credit, DeviceState, Envelope};
-use sl_server_core::store::{ArtifactReport, Registration};
+use sl_server_core::store::{ArtifactReport, FrameRow, Registration};
 use sl_server_core::types::Deferred;
 use sl_sim::gateway::SimGateway;
 use sl_sim::refserver::{Alert, DeviceKey, Reply, SessionId, StoredBlock};
@@ -58,7 +58,7 @@ fn snapshots_differ_on_marks_blocks_and_shared_alerts_only() {
     let mut blocks = Snapshot::default();
     blocks
         .stored
-        .insert(id, [vec![[7; 16]], Vec::new(), Vec::new()]);
+        .insert(id, [vec![(0, [7; 32])], Vec::new(), Vec::new()]);
     assert!(compare_snapshots(0, "Pump", &base, &blocks).is_some());
 
     let own = Snapshot {
@@ -211,6 +211,16 @@ impl ProtocolServer for Mutant {
     }
     fn quarantined(&self, device: &DeviceKey, class: Class) -> usize {
         ProtocolServer::quarantined(&self.inner, device, class)
+    }
+    fn frames(&self, device: &DeviceKey, class: Class) -> Vec<FrameRow> {
+        ProtocolServer::frames(&self.inner, device, class)
+    }
+    fn release_quarantined(
+        &mut self,
+        device: &DeviceKey,
+        class: Class,
+    ) -> Vec<(SessionId, Envelope)> {
+        ProtocolServer::release_quarantined(&mut self.inner, device, class)
     }
     fn committed_next(&self, device: &DeviceKey, class: Class) -> u64 {
         ProtocolServer::committed_next(&self.inner, device, class)

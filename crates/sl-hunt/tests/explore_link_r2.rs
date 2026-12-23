@@ -132,7 +132,7 @@ fn liveness(ops: &[Op], capacity: u64, grant: Option<u64>) -> Option<String> {
     for class in Class::ALL {
         let stored = &snap.stored[&id][class.index()];
         for rec in &held[class.index()] {
-            if !stored.contains(&rec.hash) {
+            if !stored.contains(&rec.key()) {
                 return Some(format!(
                     "class {} seq {}+{} held but not stored after connect and pump",
                     class.index(),

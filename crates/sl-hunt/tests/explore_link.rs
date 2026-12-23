@@ -1,6 +1,6 @@
 //! Link hunter: hand-built scenarios that pass, kept as a record of the ground covered.
 //!
-//! The loops cut a handshake plus a multi-batch upload at every message boundary, in both
+//! The loops cut a handshake plus an upload of several frames at every message boundary, in both
 //! directions, and drop a server or device event into each gap. Each scenario is checked by
 //! the oracle (`run`) and, separately, for liveness: once the faults stop, one connect and
 //! pump must deliver everything the device holds, without the heal's eight rounds.
@@ -11,7 +11,7 @@ use sl_hunt::driver::{Driver, run};
 use sl_hunt::op::{Dir, Op, Profile, Scenario};
 use sl_hunt::oracle::Oracle;
 use sl_proto::ids::Class;
-use sl_proto::wire::DeviceState;
+use sl_proto::wire::{DeviceState, MIN_FRAME_CHARGE, frame_charge};
 use sl_sim::refserver::RefServer;
 
 const UP: fn(u32) -> Op = |n| Op::Deliver {
@@ -80,7 +80,7 @@ fn schedule(pattern: usize, len: usize) -> Vec<Op> {
     out
 }
 
-/// Enough recorded data to need several batches in each class.
+/// Enough recorded data for several blocks in each class.
 fn prelude() -> Vec<Op> {
     vec![
         Op::Record {
@@ -115,7 +115,7 @@ fn liveness(ops: &[Op], capacity: u64) -> Option<String> {
     for class in Class::ALL {
         let stored = &snap.stored[&id][class.index()];
         for rec in &held[class.index()] {
-            if !stored.contains(&rec.hash) {
+            if !stored.contains(&rec.key()) {
                 return Some(format!(
                     "class {} seq {}+{} held but not stored after one connect and pump",
                     class.index(),
@@ -208,7 +208,7 @@ fn two_interrupts_across_two_sessions() {
     check_all(cases.into_iter(), 64 << 20);
 }
 
-/// Backups landing at every boundary while Acks and Batches are in flight, followed by a
+/// Backups landing at every boundary while Acks and Frames are in flight, followed by a
 /// cut and a restore at every later boundary: the device must never trim what the restored
 /// server lacks.
 #[test]
@@ -235,8 +235,7 @@ fn backup_then_restore_at_every_pair_of_boundaries() {
 
 /// Long recordings without a connection, so the backlog is many times the 64 KiB grant and
 /// the session lives on credit handed back, then a cut, backup or restore at every boundary.
-/// (The recorder seals every 1–5 s of samples, so a single frame never reaches the grant
-/// here; `every_grant_size_*` covers frames larger than the grant.)
+/// (`every_grant_size_*` covers grants smaller than any frame.)
 #[test]
 fn a_backlog_many_times_the_grant() {
     const LEN: usize = 30;
@@ -317,14 +316,25 @@ fn driver_with_grant(grant: u64, devices: usize) -> Driver {
     d
 }
 
-/// Grants from one byte (every frame is larger) up past several frames, with a cut, backup or
+/// Grants from one byte (every frame is charged more) up past several frames, and either side of
+/// the least a frame is charged, with a cut, backup or
 /// restore at every boundary of the first session. A grant below one frame must still let one
 /// frame through at a time, and the credit handed back must keep the session moving.
 #[test]
 fn every_grant_size_with_an_interrupt_at_every_boundary() {
     const LEN: usize = 30;
     let sched = schedule(0, LEN);
-    for grant in [1u64, 2, 63, 64, 100, 200, 300, 500, 1_000, 4_096, 65_536] {
+    for grant in [
+        1u64,
+        100,
+        500,
+        1_000,
+        MIN_FRAME_CHARGE - 1,
+        MIN_FRAME_CHARGE,
+        MIN_FRAME_CHARGE + 1,
+        2 * MIN_FRAME_CHARGE,
+        65_536,
+    ] {
         for k in (0..=LEN).step_by(stride()) {
             for x in [
                 vec![],
@@ -346,18 +356,20 @@ fn every_grant_size_with_an_interrupt_at_every_boundary() {
     }
 }
 
-/// A grant equal to exactly one frame's payload, and one byte either side, for every frame
-/// size the recorder produced. After the faults stop one connect and pump must drain the log.
+/// A grant equal to exactly what one frame is charged, and to its length, and one byte either
+/// side, for every frame the device sent. After the faults stop one connect and pump must drain the log.
 #[test]
 fn a_grant_of_exactly_one_frame() {
     let mut probe = Driver::new(1, 64 << 20, true);
     for op in prelude() {
         probe.apply(&op);
     }
+    probe.apply(&Op::Pump { dev: 0 });
+    let id = probe.devices[0].device_id;
     let mut sizes: Vec<u64> = Class::ALL
         .iter()
-        .flat_map(|c| probe.devices[0].log().read_all(*c).unwrap())
-        .map(|f| f.payload.len() as u64)
+        .flat_map(|c| probe.server.frames(&id, *c))
+        .flat_map(|row| [row.frame.len() as u64, frame_charge(row.frame.len())])
         .collect();
     sizes.sort_unstable();
     sizes.dedup();
@@ -386,7 +398,7 @@ fn a_grant_of_exactly_one_frame() {
         for class in Class::ALL {
             for rec in &held[class.index()] {
                 assert!(
-                    snap.stored[&id][class.index()].contains(&rec.hash),
+                    snap.stored[&id][class.index()].contains(&rec.key()),
                     "grant {grant}: class {} seq {} held, not stored",
                     class.index(),
                     rec.first_seq

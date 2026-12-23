@@ -8,7 +8,7 @@
 //! block, sealed after it.
 use std::collections::HashSet;
 
-use sl_hunt::device::SealRec;
+use sl_hunt::device::{BlockKey, SealRec};
 use sl_hunt::driver::{Driver, HEAL_ROUNDS, run};
 use sl_hunt::op::{GenOptions, Op, Profile, Scenario, generate};
 use sl_proto::ids::Class;
@@ -57,18 +57,19 @@ pub fn losses_except(d: &mut Driver, mode: u8, dead: &[usize]) -> Vec<(usize, Se
     let mut out = Vec::new();
     for (di, dev) in snap.devices.iter().enumerate() {
         let id = dev.device_id;
-        let held: HashSet<[u8; 16]> = snap
+        let held: HashSet<BlockKey> = snap
             .devices
             .iter()
             .enumerate()
             .filter(|(i, v)| !dead.contains(i) && v.device_id == id)
             .map(|(_, v)| v)
             .filter_map(|v| v.held.as_ref())
-            .flat_map(|h| h.iter().flatten().map(|r| r.hash))
+            .flat_map(|h| h.iter().flatten().map(|r| r.key()))
             .collect();
         for r in &dev.ledger {
             let class = Class::ALL[r.class];
-            if d.server.stored_hashes(&id, class).contains(&r.hash) || held.contains(&r.hash) {
+            let stored = d.server.stored(&id, class);
+            if stored.iter().any(|b| (b.first_seq, b.hash) == r.key()) || held.contains(&r.key()) {
                 continue;
             }
             let covers = |b: &StoredBlock| {
@@ -81,10 +82,10 @@ pub fn losses_except(d: &mut Driver, mode: u8, dead: &[usize]) -> Vec<(usize, Se
             let attributed = |b: &StoredBlock, carrier: Class| {
                 mode == 0
                     || snap.devices.iter().filter(|e| e.device_id == id).any(|e| {
-                        let pos = |h: [u8; 16], c: usize| {
-                            e.ledger.iter().position(|x| x.hash == h && x.class == c)
+                        let pos = |k: BlockKey, c: usize| {
+                            e.ledger.iter().position(|x| x.key() == k && x.class == c)
                         };
-                        match (pos(r.hash, r.class), pos(b.hash, carrier.index())) {
+                        match (pos(r.key(), r.class), pos((b.first_seq, b.hash), carrier.index())) {
                             (Some(ri), Some(ci)) => mode == 1 || ci > ri,
                             _ => false,
                         }
