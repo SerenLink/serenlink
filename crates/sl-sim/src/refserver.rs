@@ -720,6 +720,7 @@ impl RefServer {
             epoch: dev.epoch.unwrap_or_default().to_vec(),
             marks,
             check: Vec::new(),
+            ..Default::default()
         }
         .with_check();
         let mut out = vec![Envelope::of(Body::Welcome(welcome))];
@@ -910,6 +911,7 @@ fn hello_versions(hello: &Hello) -> [u32; 4] {
 fn offer(set: &ArtifactSet) -> Envelope {
     Envelope::of(Body::Offer(Offer {
         manifests: set.values().cloned().collect(),
+        ..Default::default()
     }))
 }
 

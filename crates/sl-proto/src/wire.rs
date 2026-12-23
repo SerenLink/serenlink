@@ -1,4 +1,5 @@
 //! Protobuf messages. Field tags are the contract: never reuse or renumber one.
+use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::artifact::Manifest;
@@ -8,7 +9,10 @@ pub const PROTOCOL_VERSION: u32 = 1;
 
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct Envelope {
-    #[prost(oneof = "Body", tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13")]
+    #[prost(
+        oneof = "Body",
+        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15"
+    )]
     pub body: Option<Body>,
 }
 
@@ -46,17 +50,28 @@ pub enum Body {
     Chunk(Chunk),
     #[prost(message, tag = "13")]
     Report(Report),
+    #[prost(message, tag = "14")]
+    Frame(Frame),
+    #[prost(message, tag = "15")]
+    UpdateRequired(UpdateRequired),
 }
 
 /// Server → device: the artifacts the device should have, each newer than what its Hello
 /// said it runs. A later `Offer` replaces this one; an empty one means stop.
+///
+/// **Floor** (spec 5.1): frozen from M6; an old device must always be able to read it.
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct Offer {
     #[prost(message, repeated, tag = "1")]
     pub manifests: Vec<Manifest>,
+    /// Signed release manifests (`v2::manifest`), as their COSE bytes.
+    #[prost(bytes = "vec", repeated, tag = "2")]
+    pub signed: Vec<Vec<u8>>,
 }
 
 /// Device → server: the next chunk of an offered artifact, from `offset`.
+///
+/// **Floor** (spec 5.1): frozen from M6; an old device must always be able to read it.
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct Fetch {
     #[prost(uint32, tag = "1")]
@@ -69,6 +84,8 @@ pub struct Fetch {
 
 /// Server → device: up to `MAX_CHUNK` bytes of the body at `offset`. Empty `bytes` means the
 /// artifact asked for is no longer offered.
+///
+/// **Floor** (spec 5.1): frozen from M6; an old device must always be able to read it.
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct Chunk {
     #[prost(uint32, tag = "1")]
@@ -82,6 +99,8 @@ pub struct Chunk {
 }
 
 /// Device → server: what became of an artifact (`Outcome`, and a `Reason` unless applied).
+///
+/// **Floor** (spec 5.1): frozen from M6; an old device must always be able to read it.
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct Report {
     #[prost(uint32, tag = "1")]
@@ -95,6 +114,8 @@ pub struct Report {
 }
 
 /// Device → server, first message of a session.
+///
+/// **Floor** (spec 5.1): frozen from M6; an old device must always be able to read it.
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct Hello {
     #[prost(uint32, repeated, tag = "1")]
@@ -114,6 +135,20 @@ pub struct Hello {
     pub table_version: u32,
     #[prost(uint32, tag = "8")]
     pub trust_version: u32,
+    /// 1 to 64 bytes; what the device certificate and every manifest name.
+    #[prost(string, tag = "9")]
+    pub hardware_id: String,
+    #[prost(message, optional, tag = "10")]
+    pub capabilities: Option<Capabilities>,
+}
+
+/// What a device can read. The server sends nothing a device did not declare.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct Capabilities {
+    #[prost(uint32, repeated, tag = "1")]
+    pub compressions: Vec<u32>,
+    #[prost(uint32, repeated, tag = "2")]
+    pub block_versions: Vec<u32>,
 }
 
 /// What the device still holds for one class.
@@ -129,6 +164,8 @@ pub struct Cursor {
 
 /// Carries no check: the signature covers everything the device acts on (spec 3.1).
 /// Tag 2 (`server_identity_proof`, never filled) is retired and must not be reused.
+///
+/// **Floor** (spec 5.1): frozen from M6; an old device must always be able to read it.
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct Challenge {
     #[prost(bytes = "vec", tag = "1")]
@@ -141,6 +178,7 @@ pub struct Challenge {
     pub identity_sig: Vec<u8>,
 }
 
+/// **Floor** (spec 5.1): frozen from M6; an old device must always be able to read it.
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct Auth {
     #[prost(bytes = "vec", tag = "1")]
@@ -179,12 +217,36 @@ pub struct Welcome {
     /// frame no backup holds. A Welcome without it is malformed.
     #[prost(bytes = "vec", tag = "6")]
     pub check: Vec<u8>,
+    /// Every protocol version the server speaks.
+    #[prost(uint32, repeated, tag = "7")]
+    pub protocol_versions: Vec<u32>,
 }
 
 impl Welcome {
-    /// First 8 bytes of SHA-256 over every field except `check`, the marks included, under a
-    /// context of its own. Like every check on a message, it guards against damage on the
-    /// way and not against the sender, who can take it over whatever it likes to claim.
+    /// The protocol 2 check: tags 1 to 5, then 7.
+    pub fn check_v2(&self) -> [u8; 8] {
+        checked(b"serenlink-p2-welcome", |h| {
+            h.update(self.protocol_version.to_le_bytes());
+            h.update(self.state.to_le_bytes());
+            h.update(self.server_time_ms.to_le_bytes());
+            update_bytes(h, &self.epoch);
+            h.update((self.marks.len() as u32).to_le_bytes());
+            for mark in &self.marks {
+                h.update(mark.class.to_le_bytes());
+                h.update(mark.committed_next.to_le_bytes());
+                h.update(mark.backed_up_next.to_le_bytes());
+                update_bytes(h, &mark.chain);
+            }
+            h.update((self.protocol_versions.len() as u32).to_le_bytes());
+            for v in &self.protocol_versions {
+                h.update(v.to_le_bytes());
+            }
+        })
+    }
+
+    /// The protocol 1 check: first 8 bytes of SHA-256 over tags 1 to 5, the marks included,
+    /// under a context of its own. Like every check on a message, it guards against damage on
+    /// the way and not against the sender, who can take it over whatever it likes to claim.
     pub fn fields_check(&self) -> [u8; 8] {
         checked(b"serenlink-welcome-v1", |hasher| {
             hasher.update(self.protocol_version.to_le_bytes());
@@ -329,6 +391,15 @@ pub struct Ack {
 }
 
 impl Ack {
+    /// The protocol 2 check: tags 1 to 3. Tags 5 and 6 (M5) are outside it.
+    pub fn check_v2(&self) -> [u8; 8] {
+        checked(b"serenlink-p2-ack", |h| {
+            h.update(self.class.to_le_bytes());
+            h.update(self.committed_next.to_le_bytes());
+            h.update(self.backed_up_next.to_le_bytes());
+        })
+    }
+
     /// First 8 bytes of SHA-256 over every field except `check`, under a context of its own.
     /// Integrity against damage on the way, not authentication.
     pub fn fields_check(&self) -> [u8; 8] {
@@ -365,6 +436,14 @@ pub struct Rewind {
 }
 
 impl Rewind {
+    /// The protocol 2 check: tags 1 and 2.
+    pub fn check_v2(&self) -> [u8; 8] {
+        checked(b"serenlink-p2-rewind", |h| {
+            h.update(self.class.to_le_bytes());
+            h.update(self.from_seq.to_le_bytes());
+        })
+    }
+
     /// First 8 bytes of SHA-256 over every field except `check`, under a context of its own.
     /// Integrity against damage on the way, not authentication.
     pub fn fields_check(&self) -> [u8; 8] {
@@ -403,3 +482,60 @@ pub struct Credit {
 /// a fresh epoch and sends a new Welcome.
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct Resync {}
+
+/// Device → server: one signed frame (`v2::frame`). Fields 1 to 3 and 5 repeat its signed
+/// header, so that the server can place a frame it cannot open.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct Frame {
+    #[prost(uint32, tag = "1")]
+    pub class: u32,
+    #[prost(uint64, tag = "2")]
+    pub first_seq: u64,
+    /// Exclusive.
+    #[prost(uint64, tag = "3")]
+    pub end_seq: u64,
+    /// Where the upload cursor of the class stood just before this frame. Required.
+    #[prost(uint64, optional, tag = "4")]
+    pub cursor_seq: Option<u64>,
+    /// 32 bytes.
+    #[prost(bytes = "vec", tag = "5")]
+    pub chain_after: Vec<u8>,
+    #[prost(bytes = "vec", tag = "6")]
+    pub frame: Vec<u8>,
+    #[prost(bytes = "vec", tag = "7")]
+    pub check: Vec<u8>,
+}
+
+impl Frame {
+    /// The check over tags 1 to 6. A frame without a cursor is malformed whatever its check;
+    /// it is hashed here as 0.
+    pub fn check_v2(&self) -> [u8; 8] {
+        checked(b"serenlink-p2-frame", |h| {
+            h.update(self.class.to_le_bytes());
+            h.update(self.first_seq.to_le_bytes());
+            h.update(self.end_seq.to_le_bytes());
+            h.update(self.cursor_seq.unwrap_or(0).to_le_bytes());
+            update_bytes(h, &self.chain_after);
+            update_bytes(h, &self.frame);
+        })
+    }
+
+    pub fn with_check(mut self) -> Self {
+        self.check = self.check_v2().to_vec();
+        self
+    }
+
+    pub fn is_intact(&self) -> bool {
+        self.check == self.check_v2()
+    }
+}
+
+/// Server → device: no protocol version in common, or only ones the trust store has retired
+/// (`min_full_version`). An `Offer` follows.
+///
+/// **Floor** (spec 5.1): frozen from M6; an old device must always be able to read it.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct UpdateRequired {
+    #[prost(uint32, repeated, tag = "1")]
+    pub protocol_versions: Vec<u32>,
+}

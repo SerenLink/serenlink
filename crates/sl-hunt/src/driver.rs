@@ -783,7 +783,10 @@ impl<S: ProtocolServer> Driver<S> {
             .unwrap_or_default();
         manifests.push(manifest.clone());
         self.links[i].forged.push((manifest, body));
-        let msg = Envelope::of(Body::Offer(Offer { manifests }));
+        let msg = Envelope::of(Body::Offer(Offer {
+            manifests,
+            ..Default::default()
+        }));
         self.send_forged(i, msg.encode_to_vec());
     }
 
@@ -1041,6 +1044,7 @@ impl<S: ProtocolServer> Driver<S> {
                 })
                 .to_vec(),
             check: vec![],
+            ..Default::default()
         }
         .with_check();
         if self.trace {

@@ -186,6 +186,7 @@ impl World {
                 epoch,
                 marks,
                 check: Vec::new(),
+                ..Default::default()
             }
             .with_check(),
         ));
@@ -199,6 +200,7 @@ impl World {
                     epoch: vec![self.epochs; 16],
                     marks: Vec::new(),
                     check: Vec::new(),
+                    ..Default::default()
                 }
                 .with_check(),
             ));
