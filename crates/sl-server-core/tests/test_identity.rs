@@ -103,6 +103,9 @@ fn the_test_objects_verify() {
     let cert = DeviceCert::open(&device_cert(&device, &[7; 32]), &id.public_key()).unwrap();
     assert_eq!((cert.device_id, cert.public_key), (device, [7; 32]));
     assert_eq!(cert.hardware_id, HARDWARE_ID);
+    let other = device_cert(&[0xd2; 16], &[7; 32]);
+    let other = DeviceCert::open(&other, &id.public_key()).unwrap();
+    assert_ne!(cert.serial, other.serial, "serials are unique");
     for kind in ArtifactKind::ALL {
         let open = |signed: &[u8]| Manifest::open(signed, &store, HARDWARE_ID, Some(1), Some(9));
         let m = manifest_for(kind, 2, b"body");
