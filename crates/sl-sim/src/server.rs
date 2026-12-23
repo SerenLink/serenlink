@@ -102,6 +102,9 @@ pub trait NewServer: ProtocolServer + Sized {
         protocol_versions: Vec<u32>,
         min_full_version: u32,
     ) -> Self;
+    /// One that keeps `quota` bytes of quarantined frames per device and class: a small one is
+    /// filled by a few frames, so a test meets a full quarantine.
+    fn with_quarantine_quota(hostname: &str, grant: [u64; 3], quota: u64) -> Self;
     /// Whether `set_clock` decides the time a Welcome carries. Not for a server that keeps
     /// its own clock.
     fn settable_clock() -> bool {
