@@ -235,6 +235,13 @@ fn alerts_fail_only_a_quiet_scenario() {
     assert!(Oracle::new().finish(0, &s, false).is_ok());
 }
 
+fn state(revoked: bool) -> Event {
+    Event::State {
+        device_id: DEV,
+        revoked,
+    }
+}
+
 #[test]
 fn a_device_refused_as_revoked_is_one_the_scenario_revoked() {
     let mut s = snap(&[], &[], &[]);
@@ -246,15 +253,26 @@ fn a_device_refused_as_revoked_is_one_the_scenario_revoked() {
             Invariant::UnexpectedAlert
         );
         let mut oracle = Oracle::new();
-        let revoked = [Event::Revoked { device_id: DEV }];
+        let revoked = [state(true)];
         oracle.observe(0, "SetState", &s, &revoked).unwrap();
         assert!(oracle.finish(1, &s, quiet).is_ok());
     }
+    // Once it is reinstated, no more: the step that reinstates it is the last to explain one.
+    let mut oracle = Oracle::new();
+    oracle.observe(0, "SetState", &s, &[state(true)]).unwrap();
+    s.alert_log.push(Alert::RevokedDevice(DEV));
+    s.alerts = 2;
+    oracle.observe(1, "SetState", &s, &[state(false)]).unwrap();
+    s.alert_log.push(Alert::RevokedDevice(DEV));
+    s.alerts = 3;
+    let failure = oracle.observe(2, "Connect", &s, &[]).unwrap_err();
+    assert_eq!(failure.invariant, Invariant::UnexpectedAlert);
+    s.alert_log.truncate(1);
     // It explains no other alert.
     s.alert_log.push(Alert::WrongHardware(DEV));
     s.alerts = 2;
     let mut oracle = Oracle::new();
-    let revoked = [Event::Revoked { device_id: DEV }];
+    let revoked = [state(true)];
     oracle.observe(0, "SetState", &s, &revoked).unwrap();
     assert!(oracle.finish(1, &s, true).is_err());
 }
