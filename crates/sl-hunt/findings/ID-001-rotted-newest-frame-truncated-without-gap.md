@@ -4,7 +4,7 @@
 - **Severity:** data-loss
 - **Signature:** `PrematureTrim:Corrupt` (collides with the storage lead of the same signature; the cause is different, see below)
 - **Found with:** hand-built scenarios (playbook item "rotted newest frame"); the identity profile cannot show it because `PrematureTrim:Corrupt` is skipped there
-- **Test:** `tests/findings_identity.rs::id_001_rotted_newest_frame_is_truncated_without_a_gap`, `tests/findings_identity.rs::id_001_rotted_newest_frame_after_upload_then_restore`
+- **Test:** `tests/findings_identity.rs::id_001_rotted_newest_record_is_truncated_without_a_gap`, `tests/findings_identity.rs::id_001_rotted_newest_record_after_upload_then_restore`
 - **Fixed:** declare before destroy (`README.md`, "Declare before destroy")
 
 ## Reproduction

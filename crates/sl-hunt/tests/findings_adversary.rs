@@ -334,7 +334,8 @@ fn adv_002_a_lying_record_count_lets_a_small_frame_allocate_40x_its_blocks() {
         "the count mismatch is caught: {:?}",
         server.alerts
     );
-    let limit = 4 * MAX_FRAME_BLOCKS_BYTES;
+    // What a sample decodes to is under 128 bytes; the block as a whole would take far more.
+    let limit = 4 * MAX_FRAME_BLOCKS_BYTES + 128 * 16_384;
     assert!(
         peak <= limit,
         "a {wire_len}-byte frame claiming 16384 records (holding {MAX_FRAME_RECORDS}) made the \

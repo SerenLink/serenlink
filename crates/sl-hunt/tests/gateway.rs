@@ -1,7 +1,7 @@
 //! The hunt on the gateway: the same scenarios, the gateway's own faults, and the reference
 //! server untouched by them.
 use sl_hunt::driver::{Driver, Target, run, run_on};
-use sl_hunt::op::{GenOptions, Op, Profile, Scenario, generate};
+use sl_hunt::op::{Dir, GenOptions, Op, Profile, Scenario, generate};
 use sl_proto::ids::Class;
 use sl_sim::server::{Fault, ProtocolServer};
 
@@ -95,7 +95,7 @@ fn held_commits_are_not_committed_until_released() {
         Op::Pump { dev: 0 },
         Op::Record {
             dev: 0,
-            seconds: 10,
+            seconds: 70,
         },
         Op::Flush { dev: 0 },
         Op::CommitDelay { ops: 3 },
@@ -128,7 +128,7 @@ fn a_failed_commit_and_a_crash_lose_nothing() {
         Op::Pump { dev: 0 },
         Op::Record {
             dev: 0,
-            seconds: 10,
+            seconds: 70,
         },
         Op::Flush { dev: 0 },
     ];
@@ -228,23 +228,37 @@ fn the_credit_profile_puts_credit_in_flight_and_is_honest() {
 
 #[test]
 fn a_device_reading_slowly_behind_held_commits_keeps_its_session() {
-    // A long offline stretch, then the upload with Credits queued on the link and commits
-    // landing in bursts: every batch is taken, on both servers.
+    // A long offline stretch is one frame a class, and then each minute is another. The device
+    // reads nothing for four minutes, so the credit for two frames runs out, and then its
+    // Credits come one at a time behind commits that land in bursts: every frame is taken, on
+    // both servers.
     let mut ops: Vec<Op> = (0..20)
         .map(|_| Op::Record {
             dev: 0,
             seconds: 29,
         })
         .collect();
-    ops.extend([
-        Op::Flush { dev: 0 },
-        Op::Connect { dev: 0 },
-        Op::SlowRead {
+    ops.extend([Op::Flush { dev: 0 }, Op::Connect { dev: 0 }]);
+    for _ in 0..10 {
+        for _ in 0..4 {
+            ops.extend([
+                Op::Record {
+                    dev: 0,
+                    seconds: 66,
+                },
+                Op::Deliver {
+                    dev: 0,
+                    dir: Dir::Up,
+                    n: 2,
+                },
+            ]);
+        }
+        ops.push(Op::SlowRead {
             dev: 0,
-            rounds: 2_000,
+            rounds: 50,
             release: 16,
-        },
-    ]);
+        });
+    }
     let s = Scenario {
         profile: Profile::Credit,
         ..scenario(ops)

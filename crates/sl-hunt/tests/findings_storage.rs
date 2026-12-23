@@ -3,6 +3,7 @@
 //! backup mark at the first undeclared loss, residual 2 by keeping the declared gaps in metadata,
 //! and HARNESS-001 in the harness. Their tests guard against them coming back. The `#[ignore]`d
 //! tests are the two findings accepted as they are; see `findings/STOR-*.md`.
+use sl_core::storage::Storage;
 use sl_hunt::op::{Op, Profile, Scenario};
 
 fn one_device(capacity: u64, zstd: bool, ops: Vec<Op>) -> Scenario {
@@ -15,8 +16,14 @@ fn one_device(capacity: u64, zstd: bool, ops: Vec<Op>) -> Scenario {
     }
 }
 
-/// A frame whose payload rots while the device runs is skipped by the upload scan, the
-/// server's mark passes it, and the backup trim removes it. No `Gap` is ever written.
+/// P0 of the first 29 seconds: records of 0..7, 7..13, 13..19 and 19..25. This is the start of
+/// the second one's header.
+const SECOND_P0: u64 = 235;
+/// And of the last one's.
+const LAST_P0: u64 = 621;
+
+/// A record whose block rots while the device runs is skipped by the upload scan, the
+/// server's mark passes it, and the backup trim removes it. No `Gap` was ever written.
 #[test]
 fn stor_001_prematuretrim() {
     use sl_hunt::op::Op::*;
@@ -24,12 +31,15 @@ fn stor_001_prematuretrim() {
         65536,
         true,
         vec![
-            Record { dev: 0, seconds: 4 },
-            // Byte 70 is in the payload of the oldest P0 frame; its header stays sound.
+            Record {
+                dev: 0,
+                seconds: 11,
+            },
+            // Byte 110 is in the block of the oldest P0 record; its header stays sound.
             Corrupt {
                 dev: 0,
                 class: 0,
-                at: 70,
+                at: 110,
             },
         ],
     );
@@ -45,7 +55,7 @@ fn stor_002_prematuretrim() {
         65536,
         true,
         vec![
-            // Fifteen seconds make exactly one P2 frame, sealed and durable.
+            // Fifteen seconds make exactly one P2 record, sealed and durable.
             Record {
                 dev: 0,
                 seconds: 15,
@@ -63,50 +73,47 @@ fn stor_002_prematuretrim() {
 }
 
 /// A clean stop: `flush`, then restart. Sealing P1 or P2 in the flush evicts, and the gap for
-/// it lands in a fresh P0 block that this flush, having sealed P0 first, leaves open.
+/// it landed in a fresh P0 block that this flush, having sealed P0 first, left open. Every length
+/// from the first eviction on, so that each class is the one that evicts.
 #[test]
 fn stor_003_prematuretrim() {
     use sl_hunt::op::Op::*;
-    let s = one_device(
-        4096,
-        true,
-        vec![
-            Record {
-                dev: 0,
-                seconds: 49,
-            },
-            Flush { dev: 0 },
-            Reboot { dev: 0 },
-        ],
-    );
-    sl_hunt::check(&s);
+    for seconds in 20..90 {
+        sl_hunt::check(&one_device(
+            4096,
+            true,
+            vec![
+                Record { dev: 0, seconds },
+                Flush { dev: 0 },
+                Reboot { dev: 0 },
+            ],
+        ));
+    }
 }
 
 /// The same with a power cut: the eviction in the last tick of the `Record` is durable, its gap
-/// is in the open P0 block, and the next write fails.
+/// was in the open P0 block, and the next write fails.
 #[test]
 fn stor_003_power_cut() {
     use sl_hunt::op::Op::*;
-    let s = one_device(
-        4096,
-        true,
-        vec![
-            Record {
-                dev: 0,
-                seconds: 51,
-            },
-            PowerCut {
-                dev: 0,
-                after_bytes: 0,
-            },
-            Record { dev: 0, seconds: 1 },
-        ],
-    );
-    sl_hunt::check(&s);
+    for seconds in 20..90 {
+        sl_hunt::check(&one_device(
+            4096,
+            true,
+            vec![
+                Record { dev: 0, seconds },
+                PowerCut {
+                    dev: 0,
+                    after_bytes: 0,
+                },
+                Record { dev: 0, seconds: 6 },
+            ],
+        ));
+    }
 }
 
-/// The store stays full, so P0 evicts its own oldest frames, and the gap records those frames
-/// carried (P1 and P2 evictions) go with them. No fault at all is involved.
+/// The store stays full, so P0 evicts its own oldest records, and the gaps those
+/// carried (P1 and P2 evictions) went with them. No fault at all is involved.
 #[test]
 fn stor_004_prematuretrim() {
     use sl_hunt::op::Op::*;
@@ -138,11 +145,11 @@ fn stor_005_prematuretrim() {
                 dev: 0,
                 seconds: 29,
             },
-            // P0 byte 375: the version byte of frame 9..11's header.
+            // The version byte of the second P0 record's header.
             Corrupt {
                 dev: 0,
                 class: 0,
-                at: 423879,
+                at: SECOND_P0 + 4,
             },
             Connect { dev: 0 },
             Pump { dev: 0 },
@@ -154,39 +161,40 @@ fn stor_005_prematuretrim() {
     sl_hunt::check(&s);
 }
 
-/// Seed 319 as shrunk: the restart is a power cut that lets the P1 metadata write land.
+/// Seed 319: the restart is a power cut that lets some of the metadata writes land. Which bytes
+/// those are is the format's business, so it is cut after every one.
 #[test]
 fn stor_005_power_cut() {
     use sl_hunt::op::Op::*;
-    let s = Scenario {
-        profile: Profile::Storage,
-        devices: 2,
-        capacity: 65536,
-        zstd: false,
-        ops: vec![
-            Record {
-                dev: 1,
-                seconds: 29,
-            },
-            Corrupt {
-                dev: 1,
-                class: 0,
-                at: 423879,
-            },
-            Connect { dev: 1 },
-            Pump { dev: 1 },
-            PowerCut {
-                dev: 1,
-                after_bytes: 237,
-            },
-            Backup,
-            Pump { dev: 1 },
-        ],
-    };
-    sl_hunt::check(&s);
+    for after_bytes in 0..900 {
+        sl_hunt::check(&one_device(
+            65536,
+            false,
+            vec![
+                Record {
+                    dev: 0,
+                    seconds: 29,
+                },
+                Corrupt {
+                    dev: 0,
+                    class: 0,
+                    at: SECOND_P0 + 4,
+                },
+                Connect { dev: 0 },
+                Pump { dev: 0 },
+                PowerCut {
+                    dev: 0,
+                    after_bytes,
+                },
+                Backup,
+                Pump { dev: 0 },
+                Record { dev: 0, seconds: 6 },
+            ],
+        ));
+    }
 }
 
-/// The header of the frame that ends at the server's P0 mark rots. At the next Welcome,
+/// The header of the record that ends at the server's P0 mark rots. At the next Welcome,
 /// `lineage` steps over it, takes the hole for a different history, and the device sends a
 /// `Resync`: the server raises `Diverged` and starts a new epoch. The oracle allows alerts
 /// with `Corrupt`, so this test drives the scenario itself and asks for no `Diverged`.
@@ -202,12 +210,12 @@ fn stor_006_no_divergence() {
         },
         Connect { dev: 0 },
         Pump { dev: 0 },
-        Record { dev: 0, seconds: 5 },
-        // P0 byte 1140 is in the header of 27..29, the frame ending at the server's mark (29).
+        Record { dev: 0, seconds: 6 },
+        // In the header of the record that ends at the server's mark.
         Corrupt {
             dev: 0,
             class: 0,
-            at: 1140,
+            at: LAST_P0 + 1,
         },
         Connect { dev: 0 },
         Pump { dev: 0 },
@@ -230,7 +238,7 @@ fn stor_006_no_divergence() {
 }
 
 /// Flash does not heal: a bit that rots stays rotted. `MemStorage::corrupt` toggles, so two
-/// `Corrupt` ops on the same byte used to undo each other, and a frame declared lost read again
+/// `Corrupt` ops on the same byte used to undo each other, and a record declared lost read again
 /// (seed 378). The device now moves a repeat to a byte that has not rotted.
 #[test]
 fn harness_001_corrupt_heals() {
@@ -239,12 +247,12 @@ fn harness_001_corrupt_heals() {
     d.record(29);
     let held = |d: &sl_hunt::device::HuntDevice| d.log().read_all(Class::P0).unwrap().len();
     let before = held(&d);
-    // P0 byte 375: frame 9..11's header. Twice, as two `Corrupt` ops can.
-    d.corrupt(Class::P0, 375);
-    d.corrupt(Class::P0, 375);
+    // The second record's header. Twice, as two `Corrupt` ops can.
+    d.corrupt(Class::P0, SECOND_P0 + 4);
+    d.corrupt(Class::P0, SECOND_P0 + 4);
     assert!(
         held(&d) < before,
-        "two hits on one byte left the frame readable"
+        "two hits on one byte left the record readable"
     );
 }
 
@@ -252,24 +260,23 @@ fn harness_001_corrupt_heals() {
 /// original's rot in its image.
 #[test]
 fn harness_001_rot_survives_reboot_and_clone() {
-    use sl_core::storage::Storage;
     use sl_proto::ids::Class;
     let mut d = sl_hunt::device::HuntDevice::new(0, 65536, false);
     d.record(29);
-    // Whether frame 9..11, the one byte 375 is in, reads.
+    // Whether the second record, the one that is hit, reads.
     let reads = |d: &sl_hunt::device::HuntDevice| {
-        let frames = d.log().read_all(Class::P0).unwrap();
-        frames.iter().any(|f| f.header.first_seq == 9)
+        let records = d.log().read_all(Class::P0).unwrap();
+        records.iter().any(|r| r.header.first_seq == 7)
     };
     assert!(reads(&d));
-    d.corrupt(Class::P0, 375);
+    d.corrupt(Class::P0, SECOND_P0 + 4);
     assert!(!reads(&d));
     d.reboot();
-    d.corrupt(Class::P0, 375);
-    assert!(!reads(&d), "a hit after a reboot healed the frame");
+    d.corrupt(Class::P0, SECOND_P0 + 4);
+    assert!(!reads(&d), "a hit after a reboot healed the record");
     let mut twin = d.clone_device(1);
-    twin.corrupt(Class::P0, 375);
-    assert!(!reads(&twin), "a hit on a clone healed the frame");
+    twin.corrupt(Class::P0, SECOND_P0 + 4);
+    assert!(!reads(&twin), "a hit on a clone healed the record");
     // Every byte of a class can rot once and no more: nothing ever reads again.
     let len = d.log().storage().end(Class::P0) - d.log().storage().start(Class::P0);
     for at in 0..2 * len {
@@ -277,22 +284,26 @@ fn harness_001_rot_survives_reboot_and_clone() {
     }
     assert!(
         d.log().read_all(Class::P0).unwrap().is_empty(),
-        "hitting every byte twice left a frame readable"
+        "hitting every byte twice left a record readable"
     );
 }
 
-/// A store of 600 bytes, the reserve plus one P0 frame, holds only a declaration carrying every
-/// loss of this boot. Its magic byte rots. Eviction cannot see the rotted bytes, and could not
-/// free a declaration's worth anyway, so every later declaration is owed in RAM for good.
+/// A store that holds the reserve and one P0 record, well under the twice the reserve a store
+/// must have, ends up with only a declaration carrying the losses of this boot. Its magic byte
+/// rots. Eviction cannot see the rotted bytes, and could not free a declaration's worth anyway,
+/// so every later declaration is owed in RAM for good.
 #[test]
 #[ignore = "STOR-007"]
 fn stor_007_silentloss() {
     use sl_hunt::op::Op::*;
     let s = one_device(
-        600,
+        1800,
         false,
         vec![
-            Record { dev: 0, seconds: 6 },
+            Record {
+                dev: 0,
+                seconds: 20,
+            },
             Corrupt {
                 dev: 0,
                 class: 0,
@@ -303,118 +314,42 @@ fn stor_007_silentloss() {
     sl_hunt::check(&s);
 }
 
-/// Residual 2 of declare-before-destroy, `everything` seed 203 shrunk: a P2 block is evicted
-/// and declared in a P0 frame (op 26), the device restarts, and that frame rots (the last op).
-/// The recorder's summary of declared gaps was RAM only, so the restarted boot could not
-/// declare them again and the eviction was left undeclared. The summary is now kept in
-/// metadata slots 4 and 5.
+/// Residual 2 of declare-before-destroy, `everything` seed 203: a block is evicted and declared
+/// in a P0 record, the device restarts, and that record rots. The recorder's summary of declared
+/// gaps was RAM only, so the restarted boot could not declare them again and the eviction was
+/// left undeclared. The summary is now kept in the storage's gaps slots. Each P0 record rots in
+/// turn, so the ones that declare do too.
 #[test]
 fn residual_2_declaration_rots_after_a_restart() {
     use sl_hunt::op::Op::*;
-    sl_hunt::check(&Scenario {
-        profile: Profile::Everything,
-        devices: 2,
-        capacity: 16384,
-        zstd: true,
-        ops: vec![
-            Record {
-                dev: 1,
-                seconds: 21,
-            },
-            Reboot { dev: 1 },
-            SetState { dev: 1, state: 2 },
-            Record {
-                dev: 1,
-                seconds: 21,
-            },
-            Flush { dev: 1 },
-            Record {
-                dev: 1,
-                seconds: 15,
-            },
-            Record { dev: 1, seconds: 5 },
-            PowerCut {
-                dev: 1,
-                after_bytes: 161,
-            },
-            Record {
-                dev: 1,
-                seconds: 19,
-            },
-            PowerCut {
-                dev: 1,
-                after_bytes: 370,
-            },
-            Record {
-                dev: 1,
-                seconds: 25,
-            },
-            Record { dev: 1, seconds: 5 },
-            Record {
-                dev: 1,
-                seconds: 10,
-            },
-            Record {
-                dev: 1,
-                seconds: 19,
-            },
-            PowerCut {
-                dev: 1,
-                after_bytes: 388,
-            },
-            Flush { dev: 1 },
+    let before = [
+        Record {
+            dev: 0,
+            seconds: 60,
+        },
+        Reboot { dev: 0 },
+    ];
+    let mut d = sl_hunt::driver::Driver::new(1, 6144, true);
+    for op in &before {
+        d.apply(op);
+    }
+    let class = sl_proto::ids::Class::P0;
+    let start = d.devices[0].log().storage().start(class);
+    let records = d.devices[0].log().read_all(class).unwrap();
+    assert!(!records.is_empty());
+    for record in records {
+        let mut ops = before.to_vec();
+        ops.extend([
             Corrupt {
-                dev: 1,
-                class: 2,
-                at: 830445,
-            },
-            Record { dev: 1, seconds: 8 },
-            Record {
-                dev: 1,
-                seconds: 14,
-            },
-            PowerCut {
-                dev: 1,
-                after_bytes: 370,
+                dev: 0,
+                class: 0,
+                at: record.offset - start + 1,
             },
             Record {
-                dev: 1,
-                seconds: 24,
-            },
-            Record { dev: 1, seconds: 3 },
-            Record { dev: 1, seconds: 3 },
-            Record {
-                dev: 1,
+                dev: 0,
                 seconds: 11,
             },
-            Connect { dev: 1 },
-            Pump { dev: 1 },
-            Record {
-                dev: 1,
-                seconds: 13,
-            },
-            Reboot { dev: 1 },
-            PowerCut {
-                dev: 1,
-                after_bytes: 235,
-            },
-            Record {
-                dev: 1,
-                seconds: 21,
-            },
-            Record {
-                dev: 1,
-                seconds: 19,
-            },
-            Record {
-                dev: 1,
-                seconds: 24,
-            },
-            Corrupt {
-                dev: 1,
-                class: 0,
-                at: 945478,
-            },
-        ],
-    });
+        ]);
+        sl_hunt::check(&one_device(6144, true, ops));
+    }
 }
