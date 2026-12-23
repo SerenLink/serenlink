@@ -172,7 +172,8 @@ full frames, then what is newest, without waiting. The session sends due classes
 A class that is due, out of credit and waiting for an Ack holds back the classes below it. One with
 no credit and nothing in flight does not: the server is taking nothing from it (section 5.3), and
 the other classes must not wait for it. A frame is built
-only when there is credit to send it.
+only when there is credit to send it, which any balance above zero is; it costs what section 5.3
+says, so the balance can go below zero.
 
 Before a clean stop the shell flushes the recorder and may ask the session to send at once
 whatever is unsent.
@@ -223,7 +224,7 @@ Frame ...          ------->
 | 5 | `Batch` | up | **retired** |
 | 6 | `Ack` | down | unchanged; tags 5 and 6 reserved for the leaf index and registration time (M5) |
 | 7 | `Rewind` | down | unchanged |
-| 8 | `Credit` | down | unchanged; bytes of signed frames |
+| 8 | `Credit` | down | unchanged; bytes of signed frames, each charged as section 5.3 says |
 | 9 | `Resync` | up | unchanged |
 | 10 | `Offer` | down | floor; tag 1 retired; tag 2, repeated bytes: signed manifests |
 | 11, 12, 13 | `Fetch`, `Chunk`, `Report` | up, down, up | floor; unchanged |
@@ -333,6 +334,14 @@ The server checks each `Frame` in this order. The first answer applies.
   records.
 - Opening a frame is the costly step. It needs only the device's public key, so the check function
   is pure, and a shell may run it off the core's thread, as v2's does.
+
+**Credit.** A frame costs its class's credit the length of its signed bytes, and no less than 4,096
+bytes: each frame has a fixed cost to handle, however short it is, and credit counts it. The device
+spends that amount when it sends the frame, the server takes it when it accepts the frame, and it
+is what the server gives back once the frame is committed, or withholds. All of them use the same
+function of the length, or credit would be lost. A frame of a live minute is usually under the
+minimum, and a backlog's full frames are far above it. A grant below the minimum still works: any
+balance above zero lets one frame go, and the whole charge comes back.
 
 **Quarantine.** The bytes are kept exactly as received, with the refusal's reason and an alert;
 the mark moves to `end_seq`, and the class's chain to `chain_after`.
