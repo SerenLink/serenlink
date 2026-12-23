@@ -181,6 +181,7 @@ fn messages_round_trip() {
     let bodies = [
         Body::Offer(Offer {
             manifests: vec![release(ArtifactKind::Firmware), config()],
+            ..Default::default()
         }),
         Body::Fetch(Fetch {
             kind: 3,
@@ -225,6 +226,7 @@ enum OldBody {
 fn an_old_peer_skips_the_new_bodies() {
     let bytes = Envelope::of(Body::Offer(Offer {
         manifests: vec![release(ArtifactKind::Tables)],
+        ..Default::default()
     }))
     .encode_to_vec();
     assert_eq!(OldEnvelope::decode(bytes.as_slice()).unwrap().body, None);

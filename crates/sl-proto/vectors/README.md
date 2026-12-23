@@ -37,3 +37,17 @@ Validate against the schema, as CI does, with the `cddl` tool from the flake's p
 `nix shell --inputs-from . nixpkgs#cddl -c crates/sl-proto/cddl/check.sh`. Each `*.cbor` here
 needs a rule in that script's `checks`; one without fails the check.
 Check from Python: `tools/verify_evidence.py crates/sl-proto/vectors $(cat crates/sl-proto/vectors/trust-store.pin)`.
+
+## Protocol 2 messages: `wire/`
+
+One protobuf `Envelope` per message of protocol 2 (tags in 5.1 of
+`docs/specs/2026-12-22-device-engine-and-protocol-2-design.md`), with every field set but the
+retired tag 1 of `Offer`, written by `tests/wire_vectors.rs`. Keys, signatures, certificates, manifests and the signed frame inside them
+are filler bytes: these files pin the tags and the checks, nothing else.
+
+`floor-*` is the update-me floor (`Hello`, `Challenge`, `Auth`, `Offer`, `Fetch`, `Chunk`, `Report`,
+`UpdateRequired`): frozen from M6. The others are `Welcome`, `Ack`, `Rewind` and `Frame`, each with
+its check, `Credit`, and `Resync`, which has no fields.
+
+Regenerate only for an intended change of the protocol:
+`nix develop -c bash -c 'SL_REGEN_VECTORS=1 cargo test -p sl-proto --test wire_vectors'`.

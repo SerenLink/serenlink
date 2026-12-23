@@ -20,6 +20,7 @@ fn every_body() -> Vec<Body> {
             config_version: 4,
             table_version: 5,
             trust_version: 6,
+            ..Default::default()
         }),
         Body::Challenge(Challenge {
             nonce: vec![7; 32],
@@ -41,6 +42,7 @@ fn every_body() -> Vec<Body> {
                 chain: vec![6; 16],
             }],
             check: vec![7; 8],
+            ..Default::default()
         }),
         Body::Batch(Batch {
             class: 2,
@@ -227,6 +229,7 @@ fn sample_welcome() -> Welcome {
             },
         ],
         check: Vec::new(),
+        ..Default::default()
     }
 }
 

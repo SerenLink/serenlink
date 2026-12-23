@@ -9,8 +9,8 @@ use sl_proto::auth::{KeySigner, Signer, auth_message, verify};
 use sl_proto::identity::ServerIdentity;
 use sl_proto::ids::Class;
 use sl_proto::wire::{
-    Ack, Batch, Body, Challenge, Chunk, Credit, DeviceState, Envelope, Mark, Offer, Resync, Rewind,
-    Welcome,
+    Ack, Batch, Body, Challenge, Chunk, Credit, DeviceState, Envelope, Frame, Mark, Offer, Resync,
+    Rewind, UpdateRequired, Welcome,
 };
 
 const DEVICE: [u8; 16] = [0xd1; 16];
@@ -89,6 +89,7 @@ fn welcome(
             epoch: epoch.to_vec(),
             marks,
             check: Vec::new(),
+            ..Default::default()
         }
         .with_check(),
     ))
@@ -603,6 +604,9 @@ fn messages_this_build_does_not_know_are_ignored_once_active() {
         )),
         // What a message kind added later decodes to.
         Envelope::default(),
+        // Protocol 2's, which this session does not speak yet.
+        Envelope::of(Body::Frame(Frame::default())),
+        Envelope::of(Body::UpdateRequired(UpdateRequired::default())),
     ];
     for msg in unknown_class {
         assert_eq!(s.on_message(msg, &mut log), Ok(Vec::new()));
@@ -682,6 +686,7 @@ fn welcome_with_chain(committed_next: u64, backed_up_next: u64, chain: &[u8]) ->
             epoch: EPOCH.to_vec(),
             marks: vec![mark],
             check: Vec::new(),
+            ..Default::default()
         }
         .with_check(),
     ))
@@ -732,7 +737,10 @@ fn a_welcome_that_contradicts_the_log_is_answered_with_a_resync() {
             .is_empty()
     );
     // The server's Offer follows the Welcome it answered with the Resync.
-    let offer = Envelope::of(Body::Offer(Offer { manifests: vec![] }));
+    let offer = Envelope::of(Body::Offer(Offer {
+        manifests: vec![],
+        ..Default::default()
+    }));
     assert_eq!(s.on_message(offer, &mut log), Ok(vec![]));
 
     let fresh_epoch = welcome(&log, [0xe9; 16], ACTIVE, [0; 3], [0; 3]);
@@ -1084,6 +1092,7 @@ fn welcome_at(server_time_ms: u64) -> Envelope {
             epoch: EPOCH.to_vec(),
             marks: Vec::new(),
             check: Vec::new(),
+            ..Default::default()
         }
         .with_check(),
     ))
@@ -1209,7 +1218,12 @@ fn the_hello_names_what_runs() {
 fn the_session_lets_control_messages_pass() {
     let mut s = session();
     let mut log = log_with(0, 0);
-    let offer = || Envelope::of(Body::Offer(Offer { manifests: vec![] }));
+    let offer = || {
+        Envelope::of(Body::Offer(Offer {
+            manifests: vec![],
+            ..Default::default()
+        }))
+    };
     let chunk = || {
         Envelope::of(Body::Chunk(Chunk {
             kind: 1,
