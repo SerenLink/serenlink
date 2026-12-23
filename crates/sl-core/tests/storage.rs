@@ -61,3 +61,20 @@ fn a_write_that_fits_the_remaining_budget_completes() {
     assert!(!s.is_dead());
     assert_eq!(s.append(Class::P0, b"g"), Err(StorageError::Io));
 }
+
+#[test]
+fn corrupting_flips_one_bit_and_corrupting_again_restores_it() {
+    let mut storage = MemStorage::new(100);
+    storage.append(Class::P0, &[0x00, 0xff]).unwrap();
+    let read = |s: &MemStorage| {
+        let mut b = [0u8; 2];
+        s.read(Class::P0, 0, &mut b).unwrap();
+        b
+    };
+    storage.corrupt(Class::P0, 0);
+    storage.corrupt(Class::P0, 1);
+    assert_eq!(read(&storage), [0x40, 0xbf]);
+    storage.corrupt(Class::P0, 0);
+    storage.corrupt(Class::P0, 1);
+    assert_eq!(read(&storage), [0x00, 0xff]);
+}
