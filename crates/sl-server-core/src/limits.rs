@@ -1,5 +1,5 @@
 //! The limits on what a peer can cost that need protocol state: the
-//! quarantine quota, repeated damage to one batch, and epoch fights. Reconnect rates and
+//! quarantine quota, repeated damage to one frame, and epoch fights. Reconnect rates and
 //! decode cost belong to the shell, which also enforces the waits computed here.
 use std::collections::VecDeque;
 
@@ -7,7 +7,8 @@ use sl_proto::ids::Class;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Limits {
-    /// Most undecodable bytes kept per device and class; past it only the alert is kept.
+    /// How many bytes of quarantined frames are kept at once, per device and class. Held by
+    /// credit: a class with less than one whole frame of it left is granted none (spec 5.3).
     pub quarantine_quota: u64,
     /// More fresh epochs than this within `epoch_window_ms` moves an active device to
     /// `Hold`. `None`: no limit.
@@ -19,8 +20,8 @@ pub struct Limits {
     /// The first wait; each further damaged arrival doubles it.
     pub damage_backoff_ms: u64,
     pub damage_backoff_max_ms: u64,
-    /// Damaged batches remembered per device. The oldest is forgotten first: a damaged
-    /// header names a sequence that cannot be believed, so the set must stay bounded.
+    /// Damaged frames remembered per device. The oldest is forgotten first: a damaged
+    /// frame names a sequence that cannot be believed, so the set must stay bounded.
     pub damage_keys: usize,
 }
 
@@ -47,7 +48,7 @@ impl Limits {
     }
 }
 
-/// What one more damaged arrival of a batch costs its device.
+/// What one more damaged arrival of a frame costs its device.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DamageVerdict {
     /// Raise `RepeatedDamage`: this arrival reached the threshold.
@@ -99,7 +100,7 @@ impl DamageLedger {
         }
     }
 
-    /// The batch arrived intact and was taken: forget its damage.
+    /// The frame arrived intact and was taken: forget its damage.
     pub fn clear(&mut self, class: Class, first_seq: u64) {
         self.counts.retain(|(k, _)| *k != (class, first_seq));
     }

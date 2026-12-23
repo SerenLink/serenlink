@@ -4,27 +4,27 @@
 //! in-process and in production.
 //!
 //! The rules are the reference server's (`sl_sim::refserver`), in its order, with what a
-//! pipeline needs: a batch is checked against what has been *accepted* (handed to the
+//! pipeline needs: a frame is checked against what has been *accepted* (handed to the
 //! executor), and acknowledged only once what it covers has *committed*.
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use sl_proto::artifact::{self, ArtifactKind, MAX_CHUNK};
 use sl_proto::auth::{auth_message, verify};
-use sl_proto::block::chain_hash;
 use sl_proto::ids::Class;
+use sl_proto::v2::frame::{ChainHash, MAX_FRAME_BYTES};
 use sl_proto::v2::identity::ServerIdentity;
 use sl_proto::wire::{
     Ack, Body, Challenge, Chunk, Credit, DeviceState, Envelope, Fetch, Hello, Mark, Offer,
-    PROTOCOL_VERSION, Report, Welcome,
+    PROTOCOL_VERSION, Report, Welcome, frame_charge,
 };
 
 use crate::admission::{Admission, AdmitAll};
-use crate::check::{Body as BlockBody, Verdict, check_batch};
+use crate::check::{Place, QuarantineReason, Verdict, check_frame, place};
 use crate::entropy::Entropy;
 use crate::limits::{DamageLedger, EpochLedger, Limits};
 use crate::store::{
-    ArtifactReport, ArtifactSet, BatchRow, BatchStatus, ClassRecord, CommitId, CommitKind,
-    CommitRequest, CommitResult, DeviceRecord, EpochReason, Fleet, Outcome, Published, StoreError,
+    ArtifactReport, ArtifactSet, ClassRecord, CommitId, CommitKind, CommitRequest, CommitResult,
+    DeviceRecord, EpochReason, Fleet, FrameRow, FrameStatus, Outcome, Published, StoreError,
 };
 use crate::types::{Alert, DeviceKey, Epoch, Lsn, SessionId};
 
@@ -147,13 +147,11 @@ pub enum Output {
 struct ClassState {
     committed_next: u64,
     backed_up_next: u64,
-    /// First sequence and hash of the last committed batch.
-    last: Option<(u64, [u8; 16])>,
-    chain: Option<[u8; 16]>,
-    /// The end of the batches accepted, committed or not, and the last of them.
+    /// `chain_after` of the last committed frame.
+    chain: Option<ChainHash>,
+    /// The end of the frames accepted, committed or not, and the chain there.
     accepted_next: u64,
-    accepted_last: Option<(u64, [u8; 16])>,
-    accepted_chain: Option<[u8; 16]>,
+    accepted_chain: Option<ChainHash>,
     /// Committed ends not yet archived, with the position of their commit. Always empty
     /// without a witness (`Config::backups_witnessed`).
     unbacked: VecDeque<(u64, Lsn)>,
@@ -168,10 +166,8 @@ impl ClassState {
         Self {
             committed_next: rec.committed_next,
             backed_up_next: rec.backed_up_next,
-            last: rec.last,
             chain: rec.chain,
             accepted_next: rec.committed_next,
-            accepted_last: rec.last,
             accepted_chain: rec.chain,
             unbacked,
         }
@@ -180,19 +176,17 @@ impl ClassState {
     /// Forget what was accepted and never committed.
     fn rewind(&mut self) {
         self.accepted_next = self.committed_next;
-        self.accepted_last = self.last;
         self.accepted_chain = self.chain;
     }
 }
 
 /// A commit the executor has not answered yet.
 enum InFlight {
-    Batch {
+    Frame {
         class: Class,
-        first_seq: u64,
         end_seq: u64,
-        hash: [u8; 16],
-        chain: [u8; 16],
+        chain: ChainHash,
+        /// The frame's length if it is quarantined, else 0.
         kept_bytes: u64,
     },
     NewEpoch {
@@ -219,6 +213,7 @@ struct Device {
     epoch: Option<Epoch>,
     retired: bool,
     classes: [ClassState; 3],
+    /// Of the quarantined frames the store keeps, and of those on their way to it.
     quarantined_bytes: [u64; 3],
     epochs: EpochLedger,
     damage: DamageLedger,
@@ -256,6 +251,12 @@ impl Device {
             artifacts: rec.artifacts,
         }
     }
+
+    /// Whether the class may be given credit: one more whole frame still fits in what may be
+    /// quarantined (spec 5.3).
+    fn has_room(&self, class: Class, quota: u64) -> bool {
+        self.quarantined_bytes[class.index()].saturating_add(MAX_FRAME_BYTES as u64) <= quota
+    }
 }
 
 struct PendingAck {
@@ -265,10 +266,13 @@ struct PendingAck {
 
 struct ActiveSession {
     device: DeviceKey,
-    /// Upload allowance outstanding per class, as the device counts it: a frame costs its whole
-    /// length, so the balance can fall below zero by less than one frame. It equals the
+    /// Upload allowance outstanding per class, as the device counts it: a frame costs its
+    /// `frame_charge`, so the balance can fall below zero by less than one frame. It equals the
     /// device's balance plus the Credits on their way to it.
     credit: [i64; 3],
+    /// Credit due to the device and held back while its class has no room for another
+    /// quarantined frame: the session's grant, and what frames of it cost.
+    withheld: [u64; 3],
     /// A `Resync` is an answer to the Welcome and to nothing else.
     may_resync: bool,
     /// Acks owed, per class, in arrival order.
@@ -279,6 +283,19 @@ struct ActiveSession {
     offered: ArtifactSet,
     /// The Fetch whose chunk is being read: (kind, version, offset).
     fetching: Option<(ArtifactKind, u32, u64)>,
+}
+
+impl ActiveSession {
+    /// Give the class `bytes` of credit; the message that says so.
+    fn give(&mut self, sid: SessionId, class: Class, bytes: u64) -> Output {
+        let balance = &mut self.credit[class.index()];
+        *balance = balance.saturating_add(i64::try_from(bytes).unwrap_or(i64::MAX));
+        let credit = Credit {
+            class: class as u32,
+            bytes,
+        };
+        Output::Send(sid, Envelope::of(Body::Credit(credit)))
+    }
 }
 
 enum Phase {
@@ -319,7 +336,7 @@ impl Phase {
 
 enum Incoming {
     Message(Envelope),
-    Batch(Verdict),
+    Frame(Verdict),
 }
 
 struct Session {
@@ -348,6 +365,9 @@ pub struct Core {
     /// Pin and configuration changes for devices being loaded, applied over the record as
     /// `loading_states` are.
     loading_artifacts: BTreeMap<DeviceKey, ArtifactSet>,
+    /// Quarantined bytes still kept, for devices being loaded, applied over the record as
+    /// `loading_states` are.
+    loading_kept: BTreeMap<DeviceKey, [u64; 3]>,
     /// Devices registered again while a load was in flight: the record that load returns may
     /// predate the new key, so it is never cached; the waiters get a fresh load.
     loading_reregistered: BTreeSet<DeviceKey>,
@@ -376,6 +396,7 @@ impl Core {
             loading: BTreeMap::new(),
             loading_states: BTreeMap::new(),
             loading_artifacts: BTreeMap::new(),
+            loading_kept: BTreeMap::new(),
             loading_reregistered: BTreeSet::new(),
             loads_in_flight: BTreeSet::new(),
             in_flight: BTreeMap::new(),
@@ -412,6 +433,7 @@ impl Core {
         self.loading.clear();
         self.loading_states.clear();
         self.loading_artifacts.clear();
+        self.loading_kept.clear();
         self.loading_reregistered.clear();
         self.loads_in_flight.clear();
         self.in_flight.clear();
@@ -445,14 +467,22 @@ impl Core {
         self.forget(sid);
     }
 
-    /// A message from the device. A `Batch` is checked here, inline; a shell checks batches
-    /// off this thread and hands them in with `on_checked_batch`.
+    /// The device `sid` proved itself as and its public key: what a shell needs to call
+    /// `check_frame`. `None` until the session's Auth has passed.
+    pub fn session_key(&self, sid: SessionId) -> Option<(DeviceKey, [u8; 32])> {
+        let device = self.sessions.get(&sid)?.device?;
+        let dev = self.devices.get(&device)?;
+        Some((device, dev.public_key))
+    }
+
+    /// A message from the device. A `Frame` is checked here, inline; a shell checks frames off
+    /// this thread and hands them in with `on_checked_frame`.
     pub fn on_message(&mut self, sid: SessionId, msg: Envelope) {
         self.incoming(sid, Incoming::Message(msg));
     }
 
-    pub fn on_checked_batch(&mut self, sid: SessionId, verdict: Verdict) {
-        self.incoming(sid, Incoming::Batch(verdict));
+    pub fn on_checked_frame(&mut self, sid: SessionId, verdict: Verdict) {
+        self.incoming(sid, Incoming::Frame(verdict));
     }
 
     pub fn on_loaded(
@@ -470,6 +500,7 @@ impl Core {
         // with none, everything held for the load goes. A failed load closes its waiters as
         // any failed load does.
         let reregistered = self.loading_reregistered.remove(&device);
+        let kept = self.loading_kept.remove(&device);
         if reregistered && record.is_ok() {
             if self.has_live_waiter(&device) {
                 return self.ensure_load(device);
@@ -488,6 +519,9 @@ impl Core {
             }
             if let Some(artifacts) = artifacts {
                 rec.artifacts = artifacts;
+            }
+            if let Some(kept) = kept {
+                rec.quarantined_bytes = kept;
             }
             let (now_ms, witnessed) = (self.now_ms, self.config.backups_witnessed);
             self.devices
@@ -533,7 +567,7 @@ impl Core {
         let Some(flight) = dev.in_flight.remove(&result.id) else {
             return;
         };
-        // Stale follows routinely after a Failed batch: batches pipelined behind it fail their
+        // Stale follows routinely after a Failed frame: frames pipelined behind it fail their
         // `from_next` check. It also means the store changed underneath (a restore, a second
         // instance). Either way the cached record may not hold.
         if result.outcome == Outcome::Stale {
@@ -543,11 +577,9 @@ impl Core {
         let session = dev.session;
         match (flight, result.outcome) {
             (
-                InFlight::Batch {
+                InFlight::Frame {
                     class,
-                    first_seq,
                     end_seq,
-                    hash,
                     chain,
                     ..
                 },
@@ -557,7 +589,6 @@ impl Core {
                 // Answers come in commit order; an answer out of it never moves a mark back.
                 if end_seq >= st.committed_next {
                     st.committed_next = end_seq;
-                    st.last = Some((first_seq, hash));
                     st.chain = Some(chain);
                 }
                 if self.config.backups_witnessed {
@@ -566,7 +597,7 @@ impl Core {
                 self.flush_acks(device, class);
             }
             (
-                InFlight::Batch {
+                InFlight::Frame {
                     class, kept_bytes, ..
                 },
                 _,
@@ -576,7 +607,7 @@ impl Core {
                 // The device's current session is closed, whatever its phase: also a newer one
                 // only waiting (`Quiescing`) for this answer, which could have been Welcomed
                 // from the committed marks. Closing it is safe (the device connects again)
-                // and keeps one rule for every failed batch.
+                // and keeps one rule for every failed frame.
                 if let Some(sid) = session {
                     self.close(sid);
                 }
@@ -832,6 +863,47 @@ impl Core {
         active.offered = now;
     }
 
+    /// Quarantined frames of the device were released: `kept` bytes per class are what the store
+    /// still keeps. Every class that has room again is sent, in class order, the credit its
+    /// session was not given. A device being loaded takes `kept` over the record the load
+    /// returns; one not cached reads it at its load.
+    pub fn on_quarantine_released(&mut self, device: &DeviceKey, kept: [u64; 3]) {
+        let Some(dev) = self.devices.get_mut(device) else {
+            if self.loads_in_flight.contains(device) {
+                self.loading_kept.insert(*device, kept);
+            }
+            return;
+        };
+        // The store does not know of a frame whose commit it has not answered.
+        dev.quarantined_bytes = kept;
+        for flight in dev.in_flight.values() {
+            if let InFlight::Frame {
+                class, kept_bytes, ..
+            } = flight
+            {
+                let bytes = &mut dev.quarantined_bytes[class.index()];
+                *bytes = bytes.saturating_add(*kept_bytes);
+            }
+        }
+        let quota = self.config.limits.quarantine_quota;
+        let Some(sid) = dev.session else {
+            return;
+        };
+        let Some(Session {
+            phase: Phase::Active(active),
+            ..
+        }) = self.sessions.get_mut(&sid)
+        else {
+            return;
+        };
+        for class in Class::ALL {
+            if active.withheld[class.index()] > 0 && dev.has_room(class, quota) {
+                let bytes = std::mem::take(&mut active.withheld[class.index()]);
+                self.out.push(active.give(sid, class, bytes));
+            }
+        }
+    }
+
     fn incoming(&mut self, sid: SessionId, incoming: Incoming) {
         let Some(session) = self.sessions.get_mut(&sid) else {
             self.out.push(Output::Close(sid));
@@ -874,17 +946,23 @@ impl Core {
             _ => None,
         };
         match (phase, incoming) {
-            (Phase::Active(active), Incoming::Batch(verdict)) => {
-                self.on_batch(sid, active, verdict)
+            (Phase::Active(active), Incoming::Frame(verdict)) => {
+                self.on_frame(sid, active, verdict)
             }
             (
                 Phase::Active(active),
                 Incoming::Message(Envelope {
-                    body: Some(Body::Batch(batch)),
+                    body: Some(Body::Frame(frame)),
                 }),
-            ) => self.on_batch(sid, active, check_batch(batch)),
+            ) => match self.devices.get(&active.device) {
+                Some(dev) => {
+                    let verdict = check_frame(frame, &active.device, &dev.public_key);
+                    self.on_frame(sid, active, verdict)
+                }
+                None => self.close(sid),
+            },
             (phase, Incoming::Message(msg)) => self.on_body(sid, phase, msg.body),
-            (_, Incoming::Batch(_)) => self.close(sid),
+            (_, Incoming::Frame(_)) => self.close(sid),
         }
         if let Some(device) = challenged {
             self.evict_if_quiet(device);
@@ -1197,7 +1275,7 @@ impl Core {
         may_resync: bool,
         versions: [u32; 4],
     ) {
-        let grant = self.config.grant;
+        let (grant, quota) = (self.config.grant, self.config.limits.quarantine_quota);
         let Some(dev) = self.devices.get_mut(&device) else {
             return self.close(sid);
         };
@@ -1229,41 +1307,37 @@ impl Core {
         .with_check();
         self.out
             .push(Output::Send(sid, Envelope::of(Body::Welcome(welcome))));
-        let mut credit = [0i64; 3];
+        let mut active = ActiveSession {
+            device,
+            credit: [0; 3],
+            withheld: [0; 3],
+            may_resync,
+            pending: Default::default(),
+            versions,
+            offered: ArtifactSet::new(),
+            fetching: None,
+        };
         for class in Class::ALL {
             if accepts(state, class) {
                 let bytes = grant[class.index()];
-                credit[class.index()] = i64::try_from(bytes).unwrap_or(i64::MAX);
-                let msg = Credit {
-                    class: class as u32,
-                    bytes,
-                };
-                self.out
-                    .push(Output::Send(sid, Envelope::of(Body::Credit(msg))));
+                if dev.has_room(class, quota) {
+                    self.out.push(active.give(sid, class, bytes));
+                } else {
+                    active.withheld[class.index()] = bytes;
+                }
             }
         }
         // The first Offer only if there is something in it.
-        let offered = wanted(
+        active.offered = wanted(
             &dev.artifacts,
             &self.config.fleet,
             &dev.hardware_id,
             &versions,
         );
-        if !offered.is_empty() {
-            self.out.push(Output::Send(sid, offer(&offered)));
+        if !active.offered.is_empty() {
+            self.out.push(Output::Send(sid, offer(&active.offered)));
         }
-        self.set_phase(
-            sid,
-            Phase::Active(ActiveSession {
-                device,
-                credit,
-                may_resync,
-                pending: Default::default(),
-                versions,
-                offered,
-                fetching: None,
-            }),
-        );
+        self.set_phase(sid, Phase::Active(active));
     }
 
     fn on_resync(&mut self, sid: SessionId, active: ActiveSession) {
@@ -1361,27 +1435,27 @@ impl Core {
         self.set_phase(sid, Phase::Active(active));
     }
 
-    fn on_batch(&mut self, sid: SessionId, mut active: ActiveSession, verdict: Verdict) {
+    fn on_frame(&mut self, sid: SessionId, mut active: ActiveSession, verdict: Verdict) {
         let device = active.device;
         active.may_resync = false;
-        let (header, body, block) = match verdict {
+        let (outer, opened, frame) = match verdict {
             Verdict::Malformed => return self.close(sid),
             Verdict::Damaged { class, first_seq } => {
                 return self.damaged(sid, device, class, first_seq);
             }
             Verdict::Intact {
-                header,
-                body,
-                block,
-            } => (header, body, block),
+                outer,
+                opened,
+                frame,
+            } => (outer, opened, frame),
         };
-        let (class, i) = (header.class, header.class.index());
-        let (now_ms, quota) = (self.now_ms, self.config.limits.quarantine_quota);
+        let (class, i) = (outer.class, outer.class.index());
+        let now_ms = self.now_ms;
         let Some(dev) = self.devices.get_mut(&device) else {
             return self.close(sid);
         };
         dev.last_active_ms = now_ms;
-        // A batch is never dropped without an answer: the device has already moved its
+        // A frame is never dropped without an answer: the device has already moved its
         // cursor past it. One the protocol does not allow closes the session.
         let outstanding = active.credit[i];
         if outstanding <= 0 || !accepts(dev.state, class) {
@@ -1391,122 +1465,104 @@ impl Core {
             return self.close(sid);
         };
         let st = &mut dev.classes[i];
-        // A batch that is not a resend continues from the mark, as the device states it.
-        if header.first_seq >= st.accepted_next
-            && header.end_seq > st.accepted_next
-            && header.cursor_seq != st.accepted_next
-        {
-            self.out.push(Output::Alert(Alert::OutOfOrder(
-                device,
-                class,
-                header.first_seq,
-            )));
-            return self.close(sid);
-        }
-        let conflict = if header.end_seq <= st.accepted_next {
-            // A resend. Only the last batch accepted can be compared by content.
-            matches!(st.accepted_last, Some((first_seq, hash)) if first_seq == header.first_seq && hash != header.hash)
-        } else if header.first_seq < st.accepted_next {
-            true
-        } else if header.first_seq == st.accepted_next {
-            st.accepted_chain.is_some_and(|prev| {
-                chain_hash(&prev, header.first_seq, header.count, &header.hash) != header.chain
-            })
-        } else {
-            // A jump the device says it made: nothing to chain from.
-            false
-        };
-        if conflict {
-            // Memory gives the epoch up when the retirement commits; until then the next
-            // session of the device waits for it (`Quiescing`).
-            self.out.push(Output::Alert(Alert::HashConflict(
-                device,
-                class,
-                header.first_seq,
-            )));
-            self.commit(
-                device,
-                CommitKind::RetireEpoch { epoch },
-                InFlight::Retire { epoch },
-            );
-            return self.close(sid);
-        }
-        // A frame costs its whole length, as the device counts it, and all of it is handed
-        // back when it commits: a frame larger than the allowance overdraws it, and the
-        // allowance never grows.
-        let used = block.len() as u64;
-        active.credit[i] = outstanding.saturating_sub(i64::try_from(used).unwrap_or(i64::MAX));
-        if header.end_seq > st.accepted_next {
-            let (status, alert, boot_id) = match body {
-                BlockBody::Block(decoded) => (BatchStatus::Stored, None, Some(decoded.boot_id)),
-                BlockBody::Unreadable => (
-                    BatchStatus::Quarantined,
-                    Some(Alert::Quarantined(device, class, header.first_seq)),
-                    None,
-                ),
-                BlockBody::UnknownFormat => (
-                    BatchStatus::Quarantined,
-                    Some(Alert::UnknownFormat(device, class, header.first_seq)),
-                    None,
-                ),
-                BlockBody::Damaged => return self.damaged(sid, device, class, header.first_seq),
-            };
-            let len = block.len() as u64;
-            let keep = match status {
-                BatchStatus::Stored => true,
-                BatchStatus::Quarantined => dev.quarantined_bytes[i] + len <= quota,
-            };
-            let kept_bytes = if keep && status == BatchStatus::Quarantined {
-                len
+        let from_next = st.accepted_next;
+        let place = place(from_next, st.accepted_chain.as_ref(), &outer);
+        // A new frame that opened, under the epoch it is sent in, has to go on from the chain at
+        // the mark. One that starts above it says it jumped: there is nothing to chain from.
+        let opened = opened.and_then(|header| {
+            if header.epoch == epoch {
+                Ok(header)
             } else {
-                0
-            };
-            dev.quarantined_bytes[i] += kept_bytes;
-            if let Some(alert) = alert {
-                self.out.push(Output::Alert(alert));
+                Err(QuarantineReason::WrongEpoch)
             }
-            let from_next = st.accepted_next;
-            st.accepted_next = header.end_seq;
-            st.accepted_last = Some((header.first_seq, header.hash));
-            st.accepted_chain = Some(header.chain);
-            dev.damage.clear(class, header.first_seq);
-            let row = BatchRow {
+        });
+        let breaks = outer.first_seq == from_next
+            && opened.as_ref().is_ok_and(|header| {
+                st.accepted_chain
+                    .is_some_and(|chain| chain != header.chain_before)
+            });
+        match place {
+            Place::OutOfOrder => {
+                self.out.push(Output::Alert(Alert::OutOfOrder(
+                    device,
+                    class,
+                    outer.first_seq,
+                )));
+                return self.close(sid);
+            }
+            Place::New if !breaks => {}
+            Place::Resend => {}
+            Place::Conflict | Place::New => {
+                // Memory gives the epoch up when the retirement commits; until then the next
+                // session of the device waits for it (`Quiescing`).
+                self.out.push(Output::Alert(Alert::HashConflict(
+                    device,
+                    class,
+                    outer.first_seq,
+                )));
+                self.commit(
+                    device,
+                    CommitKind::RetireEpoch { epoch },
+                    InFlight::Retire { epoch },
+                );
+                return self.close(sid);
+            }
+        }
+        // All of the charge is handed back when the frame commits, so the allowance never grows,
+        // and never shrinks but by what a full quarantine withholds.
+        let charge = frame_charge(frame.len());
+        active.credit[i] = outstanding.saturating_sub(i64::try_from(charge).unwrap_or(i64::MAX));
+        dev.damage.clear(class, outer.first_seq);
+        if place == Place::New {
+            st.accepted_next = outer.end_seq;
+            st.accepted_chain = Some(outer.chain_after);
+            let (status, boot_ids, kept_bytes) = match opened {
+                Ok(header) => (FrameStatus::Stored, header.boot_ids, 0),
+                Err(reason) => {
+                    self.out.push(Output::Alert(Alert::Quarantined(
+                        device,
+                        class,
+                        outer.first_seq,
+                        reason,
+                    )));
+                    (
+                        FrameStatus::Quarantined(reason),
+                        Vec::new(),
+                        frame.len() as u64,
+                    )
+                }
+            };
+            dev.quarantined_bytes[i] = dev.quarantined_bytes[i].saturating_add(kept_bytes);
+            let row = FrameRow {
                 class,
-                first_seq: header.first_seq,
-                end_seq: header.end_seq,
-                cursor_seq: header.cursor_seq,
-                format_version: header.format_version,
-                compression: header.compression,
-                hash: header.hash,
-                chain: header.chain,
-                boot_id,
+                first_seq: outer.first_seq,
+                end_seq: outer.end_seq,
+                cursor_seq: outer.cursor_seq,
+                chain_after: outer.chain_after,
+                boot_ids,
                 status,
-                block: keep.then_some(block),
+                frame,
                 received_at_ms: now_ms,
             };
-            let flight = InFlight::Batch {
+            let flight = InFlight::Frame {
                 class,
-                first_seq: header.first_seq,
-                end_seq: header.end_seq,
-                hash: header.hash,
-                chain: header.chain,
+                end_seq: outer.end_seq,
+                chain: outer.chain_after,
                 kept_bytes,
             };
             self.commit(
                 device,
-                CommitKind::Batch {
+                CommitKind::Frame {
                     epoch,
                     from_next,
                     row,
                 },
                 flight,
             );
-        } else {
-            dev.damage.clear(class, header.first_seq);
         }
         active.pending[i].push_back(PendingAck {
-            end_seq: header.end_seq,
-            credit: used,
+            end_seq: outer.end_seq,
+            credit: charge,
         });
         self.set_phase(sid, Phase::Active(active));
         self.flush_acks(device, class);
@@ -1534,7 +1590,9 @@ impl Core {
         self.close(sid);
     }
 
-    /// Send the Acks owed to the device's session whose range has committed, in order.
+    /// Send the Acks owed to the device's session whose range has committed, in order, each with
+    /// its frame's credit, which is withheld while the class has no room for another
+    /// quarantined frame.
     fn flush_acks(&mut self, device: DeviceKey, class: Class) {
         let i = class.index();
         let Some(dev) = self.devices.get(&device) else {
@@ -1544,6 +1602,7 @@ impl Core {
             return;
         };
         let st = &dev.classes[i];
+        let room = dev.has_room(class, self.config.limits.quarantine_quota);
         let Some(Session {
             phase: Phase::Active(active),
             ..
@@ -1557,8 +1616,6 @@ impl Core {
             }
             let bytes = front.credit;
             active.pending[i].pop_front();
-            active.credit[i] =
-                active.credit[i].saturating_add(i64::try_from(bytes).unwrap_or(i64::MAX));
             let ack = Ack {
                 class: class as u32,
                 committed_next: st.committed_next,
@@ -1568,12 +1625,11 @@ impl Core {
             .with_check();
             self.out
                 .push(Output::Send(sid, Envelope::of(Body::Ack(ack))));
-            let credit = Credit {
-                class: class as u32,
-                bytes,
-            };
-            self.out
-                .push(Output::Send(sid, Envelope::of(Body::Credit(credit))));
+            if room {
+                self.out.push(active.give(sid, class, bytes));
+            } else {
+                active.withheld[i] = active.withheld[i].saturating_add(bytes);
+            }
         }
     }
 
@@ -1671,6 +1727,7 @@ impl Core {
             if !self.loads_in_flight.contains(&device) {
                 self.loading_states.remove(&device);
                 self.loading_artifacts.remove(&device);
+                self.loading_kept.remove(&device);
                 self.loading_reregistered.remove(&device);
             }
         }

@@ -20,20 +20,20 @@ fn vectors() -> Vec<(&'static str, Body)> {
         check: vec![],
         protocol_versions: vec![2],
     };
-    welcome.check = welcome.check_v2().to_vec();
+    welcome.check = welcome.fields_check().to_vec();
     let mut ack = Ack {
         class: 1,
         committed_next: 300,
         backed_up_next: 200,
         check: vec![],
     };
-    ack.check = ack.check_v2().to_vec();
+    ack.check = ack.fields_check().to_vec();
     let mut rewind = Rewind {
         class: 2,
         from_seq: 77,
         check: vec![],
     };
-    rewind.check = rewind.check_v2().to_vec();
+    rewind.check = rewind.fields_check().to_vec();
     vec![
         (
             "floor-hello",

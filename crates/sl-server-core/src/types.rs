@@ -2,9 +2,12 @@
 //! here: the reference server keeps its own logic and constants, so the two stay independent
 //! statements of the protocol.
 use sl_proto::artifact::{ArtifactKind, Outcome};
-use sl_proto::block::Block;
 use sl_proto::ids::Class;
+use sl_proto::v2::block::Block;
+use sl_proto::v2::frame::ChainHash;
 use sl_proto::wire::Envelope;
+
+use crate::check::QuarantineReason;
 
 pub type SessionId = u64;
 pub type DeviceKey = [u8; 16];
@@ -23,23 +26,21 @@ pub enum Alert {
     CursorBelowMark(DeviceKey),
     /// A device found that the server's marks describe a history other than its own.
     Diverged(DeviceKey),
-    /// A batch contradicts what is already committed: same sequences with other content,
-    /// or a continuation that does not chain from the last commit.
+    /// A frame contradicts what is already accepted: it ends where the last one ended with
+    /// another chain, lies across the mark, or does not chain from it.
     HashConflict(DeviceKey, Class, u64),
-    /// A block could not be decoded and was set aside.
-    Quarantined(DeviceKey, Class, u64),
-    /// A block in a frame format this server does not read was set aside, unverified.
-    UnknownFormat(DeviceKey, Class, u64),
-    /// A batch that is not a resend did not start from the server's mark, by the device's own
-    /// account of where its cursor stood: it overtook another batch, or one before it never
+    /// A frame could not be opened, or its signed header is not what it was sent as. It was
+    /// kept as it came.
+    Quarantined(DeviceKey, Class, u64, QuarantineReason),
+    /// A frame that is not a resend did not start from the server's mark, by the device's own
+    /// account of where its cursor stood: it overtook another frame, or one before it never
     /// arrived. Nothing was kept or acknowledged, and the session was closed.
     OutOfOrder(DeviceKey, Class, u64),
-    /// A batch did not arrive as the device sent it: its header does not match its check, or
-    /// its bytes are not the ones its hash was taken over. Nothing was kept or acknowledged,
-    /// and the session was closed: the device still holds what it sealed.
+    /// A frame did not arrive as the device sent it: it does not match its check. Nothing was
+    /// kept or acknowledged, and the session was closed: the device still holds what it sealed.
     Damaged(DeviceKey, Class, u64),
     BadSignature(DeviceKey),
-    /// The same batch arrived damaged for the third time. The device is
+    /// The same frame arrived damaged for the third time. The device is
     /// asked to wait before its next session.
     RepeatedDamage(DeviceKey, Class, u64),
     /// More fresh epochs than the limit within the window: two copies of the device are
@@ -68,7 +69,7 @@ impl Alert {
 pub struct StoredBlock {
     pub epoch: Epoch,
     pub first_seq: u64,
-    pub hash: [u8; 16],
+    pub hash: ChainHash,
     pub block: Block,
 }
 

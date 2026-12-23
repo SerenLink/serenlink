@@ -3,10 +3,12 @@
 mod common;
 
 use common::keys;
+use sl_core::framer::Limits;
 use sl_core::log::DurableLog;
 use sl_core::mem_storage::MemStorage;
 use sl_core::session::{Phase, Session, SessionConfig};
 use sl_proto::auth::KeySigner;
+use sl_proto::compress::Compression;
 use sl_proto::wire::{Body, Challenge, DeviceState, Envelope, Welcome};
 
 fn session() -> Session<KeySigner> {
@@ -17,7 +19,10 @@ fn session() -> Session<KeySigner> {
         firmware_version: 0,
         config_version: 0,
         table_version: 0,
-        max_batches_per_poll: 8,
+        boot_id: 1,
+        limits: Limits::default(),
+        compression: Compression::None,
+        max_frames_per_poll: 8,
     };
     Session::new(cfg, KeySigner::from_seed([2; 32]), keys::store(1, &[]))
 }

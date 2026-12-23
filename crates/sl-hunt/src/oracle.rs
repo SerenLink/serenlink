@@ -5,20 +5,20 @@ use std::fmt;
 
 use sl_core::session::Phase;
 use sl_proto::artifact::{ArtifactKind, Outcome, Reason};
+use sl_proto::v2::frame::ChainHash;
 use sl_proto::v2::manifest::Manifest;
 use sl_proto::v2::trust::TrustStore;
 use sl_sim::refserver::Alert;
 
-use crate::device::{SealRec, verify_manifest};
+use crate::device::{BlockKey, SealRec, verify_manifest};
 
 pub type DevKey = [u8; 16];
-pub type Hash = [u8; 16];
 
 /// What the world looked like after one op.
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
-    /// Server's stored block hashes per device id and class, in arrival order.
-    pub stored: BTreeMap<DevKey, [Vec<Hash>; 3]>,
+    /// Server's stored blocks per device id and class, in arrival order.
+    pub stored: BTreeMap<DevKey, [Vec<BlockKey>; 3]>,
     /// Sequence ranges `[first, end)` per device id and class that stored gap records
     /// declare lost.
     pub declared: BTreeMap<DevKey, [Vec<(u64, u64)>; 3]>,
@@ -40,7 +40,7 @@ pub struct DeviceView {
     pub device_id: DevKey,
     /// Every block the device made durable, in the order it learned of them.
     pub ledger: Vec<SealRec>,
-    /// Frames its log holds per class, or `None` if the log could not be read.
+    /// Records its log holds per class, or `None` if the log could not be read.
     pub held: Option<[Vec<SealRec>; 3]>,
     /// The phase of its session.
     pub phase: Phase,
@@ -63,8 +63,8 @@ pub enum Event {
     Restore,
     /// The server sent a Welcome naming this epoch to this device id.
     Welcome { device_id: DevKey, epoch: Vec<u8> },
-    /// The server closed device `device`'s session in answer to a batch.
-    ClosedOnBatch { device: usize },
+    /// The server closed device `device`'s session in answer to a frame.
+    ClosedOnFrame { device: usize },
     /// The server published an artifact, under the manifest `signed`. A trust store's
     /// `store` is its payload, which its signatures cover.
     Published {
@@ -138,7 +138,7 @@ pub enum Invariant {
     /// anchor on one: it signed for, or believed, a server that never proved its identity on
     /// that channel.
     ImpostorAccepted,
-    /// L4: in a scenario where every batch an honest device sends must be taken
+    /// L4: in a scenario where every frame an honest device sends must be taken
     /// (`driver::honest`), the server closed a session in answer to one: it lost count of the
     /// device's credit.
     CreditClose,
@@ -184,7 +184,7 @@ impl fmt::Display for Failure {
     }
 }
 
-pub fn hex(h: &Hash) -> String {
+pub fn hex(h: &ChainHash) -> String {
     h[..4].iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -199,17 +199,17 @@ struct Vanished {
 
 #[derive(Default)]
 pub struct Oracle {
-    prev_stored: Option<BTreeMap<DevKey, [Vec<Hash>; 3]>>,
+    prev_stored: Option<BTreeMap<DevKey, [Vec<BlockKey>; 3]>>,
     /// `committed_next` a device id may not go below, until its epoch changes or a restore.
     mark_floor: BTreeMap<DevKey, [u64; 3]>,
     epoch: BTreeMap<DevKey, Vec<u8>>,
     /// The server's epoch per device id at the last snapshot.
     server_epoch: BTreeMap<DevKey, Option<[u8; 16]>>,
-    backed_up: BTreeMap<DevKey, [HashSet<Hash>; 3]>,
-    prev_held: Vec<Option<[HashSet<Hash>; 3]>>,
+    backed_up: BTreeMap<DevKey, [HashSet<BlockKey>; 3]>,
+    prev_held: Vec<Option<[HashSet<BlockKey>; 3]>>,
     vanished: Vec<Vanished>,
-    /// Every batch must be taken: a session closed in answer to one is `CreditClose`.
-    pub batches_taken: bool,
+    /// Every frame must be taken: a session closed in answer to one is `CreditClose`.
+    pub frames_taken: bool,
     /// Every artifact published, by kind and version: its signed manifest and its sha256.
     published: BTreeMap<(ArtifactKind, u32), (Vec<u8>, [u8; 32])>,
     /// The payloads of every trust store published, and of the baseline.
@@ -265,12 +265,12 @@ impl Oracle {
                         self.mark_floor.remove(device_id);
                     }
                 }
-                Event::ClosedOnBatch { device } => {
-                    if self.batches_taken {
+                Event::ClosedOnFrame { device } => {
+                    if self.frames_taken {
                         return Err(fail(
                             Invariant::CreditClose,
                             format!(
-                                "the server closed device {device}'s session in answer to a batch it had to take"
+                                "the server closed device {device}'s session in answer to a frame it had to take"
                             ),
                         ));
                     }
@@ -330,16 +330,16 @@ impl Oracle {
                     if !seen.insert(*h) {
                         return Err(fail(
                             Invariant::Duplicate,
-                            format!("class {c}: block {} twice", hex(h)),
+                            format!("class {c}: block {} twice", hex(&h.1)),
                         ));
                     }
                     if !owners
                         .iter()
-                        .any(|d| d.ledger.iter().any(|r| r.class == c && r.hash == *h))
+                        .any(|d| d.ledger.iter().any(|r| r.class == c && r.key() == *h))
                     {
                         return Err(fail(
                             Invariant::Phantom,
-                            format!("class {c}: block {} made by no device", hex(h)),
+                            format!("class {c}: block {} made by no device", hex(&h.1)),
                         ));
                     }
                 }
@@ -348,7 +348,7 @@ impl Oracle {
                 for d in owners.iter().filter(|_| owners.len() == 1) {
                     let order: Vec<usize> = stored
                         .iter()
-                        .filter_map(|h| d.ledger.iter().position(|r| r.class == c && r.hash == *h))
+                        .filter_map(|h| d.ledger.iter().position(|r| r.class == c && r.key() == *h))
                         .collect();
                     if let Some(w) = order.windows(2).find(|w| w[0] > w[1]) {
                         return Err(fail(
@@ -422,7 +422,8 @@ impl Oracle {
         }
         for (i, d) in snap.devices.iter().enumerate() {
             let Some(held) = &d.held else { continue };
-            let now: [HashSet<Hash>; 3] = held.clone().map(|c| c.iter().map(|r| r.hash).collect());
+            let now: [HashSet<BlockKey>; 3] =
+                held.clone().map(|c| c.iter().map(|r| r.key()).collect());
             if let Some(prev) = &self.prev_held[i] {
                 for c in 0..3 {
                     for h in prev[c].difference(&now[c]) {
@@ -432,7 +433,7 @@ impl Oracle {
                             .is_some_and(|b| b[c].contains(h));
                         if !backed
                             && let Some(rec) =
-                                d.ledger.iter().find(|r| r.class == c && r.hash == *h)
+                                d.ledger.iter().find(|r| r.class == c && r.key() == *h)
                         {
                             self.vanished.push(Vanished {
                                 device: i,
@@ -536,7 +537,7 @@ impl Oracle {
                 .filter(|(_, d)| d.device_id == key)
                 .collect();
             for c in 0..3 {
-                let stored: HashSet<Hash> = snap
+                let stored: HashSet<BlockKey> = snap
                     .stored
                     .get(&key)
                     .map(|s| s[c].iter().copied().collect())
@@ -550,7 +551,7 @@ impl Oracle {
                 let mut checked = HashSet::new();
                 for (i, d) in &owners {
                     for rec in d.ledger.iter().filter(|r| r.class == c) {
-                        if stored.contains(&rec.hash) || !checked.insert(rec.hash) {
+                        if stored.contains(&rec.key()) || !checked.insert(rec.key()) {
                             continue;
                         }
                         if covers(&declared, rec.first_seq, rec.end_seq()) {
@@ -565,7 +566,7 @@ impl Oracle {
                         let held = owners.iter().any(|(_, o)| {
                             o.held
                                 .as_ref()
-                                .is_some_and(|h| h[c].iter().any(|r| r.hash == rec.hash))
+                                .is_some_and(|h| h[c].iter().any(|r| r.key() == rec.key()))
                         });
                         if held {
                             return Err(heal(
@@ -576,7 +577,7 @@ impl Oracle {
                         if let Some(v) = self
                             .vanished
                             .iter()
-                            .find(|v| v.rec.hash == rec.hash && v.rec.class == c)
+                            .find(|v| v.rec.key() == rec.key() && v.rec.class == c)
                         {
                             return Err(Failure {
                                 invariant: Invariant::PrematureTrim,

@@ -123,7 +123,10 @@ fn a_first_epoch_is_durable_before_it_is_announced() {
     let welcome = welcome_in(&out, 1).expect("a Welcome after the commit");
     assert_eq!(welcome.epoch, epoch.to_vec());
     assert!(welcome.is_intact());
-    assert_eq!(credits(&out, 1), [(0, 1_000), (1, 1_000), (2, 1_000)]);
+    assert_eq!(
+        credits(&out, 1),
+        [(0, GRANT[0]), (1, GRANT[1]), (2, GRANT[2])]
+    );
 }
 
 #[test]
@@ -219,7 +222,7 @@ fn a_new_session_evicts_the_old_one() {
     let out = handshake(&mut core, 2, &rec, &[], [0; 3]);
     assert!(evicted(&out, 1));
     assert_eq!(
-        send(&mut core, 1, batch(START, Class::P0, 0, 1)),
+        send(&mut core, 1, frame(START, Class::P0, 0, 1)),
         [Output::Close(1)]
     );
 }
@@ -229,7 +232,7 @@ fn a_welcome_waits_for_the_devices_commits_in_flight() {
     let mut core = reference();
     let rec = record(DeviceState::Active);
     let epoch = connect(&mut core, 1, &rec, &[], [0; 3], 1).epoch;
-    let pending = commits(&send(&mut core, 1, batch(START, Class::P0, 0, 1)));
+    let pending = commits(&send(&mut core, 1, frame(START, Class::P0, 0, 1)));
     let out = handshake(&mut core, 2, &rec, &epoch, [1, 0, 0]);
     assert!(
         welcome_in(&out, 2).is_none(),
@@ -296,7 +299,7 @@ fn a_state_change_evicts_the_session_and_the_next_welcome_carries_it() {
             welcome_in(&out, 2).expect("Welcome").state(),
             DeviceState::Hold
         );
-        assert_eq!(credits(&out, 2), [(0, 1_000)]);
+        assert_eq!(credits(&out, 2), [(0, GRANT[0])]);
     }
 }
 
@@ -331,7 +334,7 @@ fn epoch_fights_put_the_device_on_hold() {
         welcome_in(&out, 3).expect("Welcome").state(),
         DeviceState::Hold
     );
-    assert_eq!(credits(&out, 3), [(0, 1_000)]);
+    assert_eq!(credits(&out, 3), [(0, GRANT[0])]);
 }
 
 #[test]
@@ -577,7 +580,7 @@ fn a_hello_after_a_reregistration_waits_for_the_stale_record_to_go() {
     let mut core = reference();
     let rec = record(DeviceState::Active);
     let epoch = connect(&mut core, 1, &rec, &[], [0; 3], 1).epoch;
-    let pending = commits(&send(&mut core, 1, batch(START, Class::P0, 0, 1)));
+    let pending = commits(&send(&mut core, 1, frame(START, Class::P0, 0, 1)));
     assert_eq!(pending.len(), 1);
     core.on_reregistered(&DEVICE);
     assert!(evicted(&core.take_outputs(), 1));
@@ -631,7 +634,7 @@ fn a_hello_waiting_on_a_stale_record_that_disconnects_strands_nothing() {
     let mut core = reference();
     let rec = record(DeviceState::Active);
     let epoch = connect(&mut core, 1, &rec, &[], [0; 3], 1).epoch;
-    let pending = commits(&send(&mut core, 1, batch(START, Class::P0, 0, 1)));
+    let pending = commits(&send(&mut core, 1, frame(START, Class::P0, 0, 1)));
     core.on_reregistered(&DEVICE);
     core.take_outputs();
     core.on_connect(2, [0xB1; 32]);

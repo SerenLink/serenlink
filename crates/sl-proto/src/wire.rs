@@ -10,7 +10,7 @@ pub const PROTOCOL_VERSION: u32 = 1;
 pub struct Envelope {
     #[prost(
         oneof = "Body",
-        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15"
+        tags = "1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15"
     )]
     pub body: Option<Body>,
 }
@@ -21,6 +21,7 @@ impl Envelope {
     }
 }
 
+/// Tag 5 (`Batch`, protocol 1's unsigned blocks) is retired and must not be reused.
 #[derive(Clone, PartialEq, prost::Oneof)]
 pub enum Body {
     #[prost(message, tag = "1")]
@@ -31,8 +32,6 @@ pub enum Body {
     Auth(Auth),
     #[prost(message, tag = "4")]
     Welcome(Welcome),
-    #[prost(message, tag = "5")]
-    Batch(Batch),
     #[prost(message, tag = "6")]
     Ack(Ack),
     #[prost(message, tag = "7")]
@@ -213,8 +212,8 @@ pub struct Welcome {
     pub marks: Vec<Mark>,
     /// `fields_check` of this Welcome, taken by the server when it sends. The device believes
     /// the marks and the epoch only when it matches: one flipped bit in a mark's
-    /// `backed_up_next` would otherwise stay inside the bounds of Decision 14 and trim a
-    /// frame no backup holds. A Welcome without it is malformed.
+    /// `backed_up_next` would otherwise stay inside the bounds the device checks and trim a
+    /// record no backup holds. A Welcome without it is malformed.
     #[prost(bytes = "vec", tag = "6")]
     pub check: Vec<u8>,
     /// Every protocol version the server speaks.
@@ -223,8 +222,10 @@ pub struct Welcome {
 }
 
 impl Welcome {
-    /// The protocol 2 check: tags 1 to 5, then 7.
-    pub fn check_v2(&self) -> [u8; 8] {
+    /// First 8 bytes of SHA-256 over tags 1 to 5, the marks included, then 7, under a context
+    /// of its own. Like every check on a message, it guards against damage on the way and not
+    /// against the sender, who can take it over whatever it likes to claim.
+    pub fn fields_check(&self) -> [u8; 8] {
         checked(b"serenlink-p2-welcome", |h| {
             h.update(self.protocol_version.to_le_bytes());
             h.update(self.state.to_le_bytes());
@@ -240,25 +241,6 @@ impl Welcome {
             h.update((self.protocol_versions.len() as u32).to_le_bytes());
             for v in &self.protocol_versions {
                 h.update(v.to_le_bytes());
-            }
-        })
-    }
-
-    /// The protocol 1 check: first 8 bytes of SHA-256 over tags 1 to 5, the marks included,
-    /// under a context of its own. Like every check on a message, it guards against damage on
-    /// the way and not against the sender, who can take it over whatever it likes to claim.
-    pub fn fields_check(&self) -> [u8; 8] {
-        checked(b"serenlink-welcome-v1", |hasher| {
-            hasher.update(self.protocol_version.to_le_bytes());
-            hasher.update(self.state.to_le_bytes());
-            hasher.update(self.server_time_ms.to_le_bytes());
-            update_bytes(hasher, &self.epoch);
-            hasher.update((self.marks.len() as u32).to_le_bytes());
-            for mark in &self.marks {
-                hasher.update(mark.class.to_le_bytes());
-                hasher.update(mark.committed_next.to_le_bytes());
-                hasher.update(mark.backed_up_next.to_le_bytes());
-                update_bytes(hasher, &mark.chain);
             }
         })
     }
@@ -285,73 +267,11 @@ pub struct Mark {
     pub committed_next: u64,
     #[prost(uint64, tag = "3")]
     pub backed_up_next: u64,
-    /// Chain value of the last batch committed for this class in this epoch; empty when
-    /// nothing has been committed. The device compares it with its own log.
+    /// 32-byte chain at `committed_next`: what the last frame committed for this class in this
+    /// epoch said its records end in. Empty when nothing has been committed. The device
+    /// compares it with its own log.
     #[prost(bytes = "vec", tag = "4")]
     pub chain: Vec<u8>,
-}
-
-/// One sealed block, as it sits in the device's log.
-#[derive(Clone, PartialEq, prost::Message)]
-pub struct Batch {
-    #[prost(uint32, tag = "1")]
-    pub class: u32,
-    #[prost(uint64, tag = "2")]
-    pub first_seq: u64,
-    #[prost(uint32, tag = "3")]
-    pub count: u32,
-    #[prost(uint32, tag = "4")]
-    pub format_version: u32,
-    #[prost(uint32, tag = "5")]
-    pub compression: u32,
-    /// 16-byte hash of the block before compression.
-    #[prost(bytes = "vec", tag = "6")]
-    pub hash: Vec<u8>,
-    #[prost(bytes = "vec", tag = "7")]
-    pub block: Vec<u8>,
-    /// 16-byte running hash over the class's frames up to and including this one.
-    #[prost(bytes = "vec", tag = "8")]
-    pub chain: Vec<u8>,
-    /// Where the device's upload cursor for this class stood just before this frame was
-    /// sent: the server's mark from the Welcome for the first batch of a session, the end of
-    /// the batch before it otherwise, or where a Rewind put the cursor back to. It equals
-    /// `first_seq` unless the device stepped over sequences it no longer holds (evicted,
-    /// dropped or rotted), and then it is lower. The server takes a batch that is not a
-    /// resend only when this equals its own mark, so a batch that overtook another on the
-    /// way is not mistaken for such a jump. A batch without it is malformed.
-    #[prost(uint64, optional, tag = "9")]
-    pub cursor_seq: Option<u64>,
-    /// `header_check` of this batch, taken by the device when it sends. The block has its
-    /// hash; this covers every other field, so that a field damaged on the way is seen as
-    /// damage and not believed: a changed `first_seq` would otherwise read as a jump the
-    /// device made, and a changed `format_version` as a format the server cannot read. A
-    /// batch without it is malformed.
-    #[prost(bytes = "vec", tag = "10")]
-    pub check: Vec<u8>,
-}
-
-impl Batch {
-    /// First 8 bytes of SHA-256 over every field except `block` and `check`. It guards
-    /// against damage, not against the device, which can state whatever it likes.
-    pub fn header_check(&self) -> [u8; 8] {
-        checked(b"serenlink-batch-v1", |hasher| {
-            hasher.update(self.class.to_le_bytes());
-            hasher.update(self.first_seq.to_le_bytes());
-            hasher.update(self.count.to_le_bytes());
-            hasher.update(self.format_version.to_le_bytes());
-            hasher.update(self.compression.to_le_bytes());
-            for field in [&self.hash, &self.chain] {
-                update_bytes(hasher, field);
-            }
-            match self.cursor_seq {
-                Some(cursor_seq) => {
-                    hasher.update([1]);
-                    hasher.update(cursor_seq.to_le_bytes());
-                }
-                None => hasher.update([0]),
-            }
-        })
-    }
 }
 
 /// The construction every message check shares: the first 8 bytes of SHA-256 over a context
@@ -391,22 +311,13 @@ pub struct Ack {
 }
 
 impl Ack {
-    /// The protocol 2 check: tags 1 to 3. Tags 5 and 6 (M5) are outside it.
-    pub fn check_v2(&self) -> [u8; 8] {
+    /// First 8 bytes of SHA-256 over tags 1 to 3, under a context of its own. Tags 5 and 6
+    /// (M5) are outside it. Integrity against damage on the way, not authentication.
+    pub fn fields_check(&self) -> [u8; 8] {
         checked(b"serenlink-p2-ack", |h| {
             h.update(self.class.to_le_bytes());
             h.update(self.committed_next.to_le_bytes());
             h.update(self.backed_up_next.to_le_bytes());
-        })
-    }
-
-    /// First 8 bytes of SHA-256 over every field except `check`, under a context of its own.
-    /// Integrity against damage on the way, not authentication.
-    pub fn fields_check(&self) -> [u8; 8] {
-        checked(b"serenlink-ack-v1", |hasher| {
-            hasher.update(self.class.to_le_bytes());
-            hasher.update(self.committed_next.to_le_bytes());
-            hasher.update(self.backed_up_next.to_le_bytes());
         })
     }
 
@@ -436,20 +347,12 @@ pub struct Rewind {
 }
 
 impl Rewind {
-    /// The protocol 2 check: tags 1 and 2.
-    pub fn check_v2(&self) -> [u8; 8] {
+    /// First 8 bytes of SHA-256 over tags 1 and 2, under a context of its own. Integrity
+    /// against damage on the way, not authentication.
+    pub fn fields_check(&self) -> [u8; 8] {
         checked(b"serenlink-p2-rewind", |h| {
             h.update(self.class.to_le_bytes());
             h.update(self.from_seq.to_le_bytes());
-        })
-    }
-
-    /// First 8 bytes of SHA-256 over every field except `check`, under a context of its own.
-    /// Integrity against damage on the way, not authentication.
-    pub fn fields_check(&self) -> [u8; 8] {
-        checked(b"serenlink-rewind-v1", |hasher| {
-            hasher.update(self.class.to_le_bytes());
-            hasher.update(self.from_seq.to_le_bytes());
         })
     }
 
@@ -467,14 +370,25 @@ impl Rewind {
 
 /// Adds `bytes` of upload allowance for one class. It carries no check because it only
 /// paces: a damaged one lets the device send more or less than the server meant, and every
-/// batch sent is still checked and acknowledged on its own. Nothing is trimmed or skipped on
-/// its word.
+/// frame sent is still checked and acknowledged on its own. Nothing is trimmed or skipped on
+/// its word. What a frame takes of it is [`frame_charge`].
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct Credit {
     #[prost(uint32, tag = "1")]
     pub class: u32,
     #[prost(uint64, tag = "2")]
     pub bytes: u64,
+}
+
+/// The least credit a frame costs its class.
+pub const MIN_FRAME_CHARGE: u64 = 4_096;
+
+/// What a frame of `signed_len` bytes costs its class's credit: its length, and no less than
+/// `MIN_FRAME_CHARGE`, since each frame has a fixed cost to handle however short it is. The
+/// device spends it, the server takes it, and the server gives it back or withholds it once the
+/// frame is committed. All of them must use the same amount, or credit is lost.
+pub fn frame_charge(signed_len: usize) -> u64 {
+    (signed_len as u64).max(MIN_FRAME_CHARGE)
 }
 
 /// Device → server, in reply to a Welcome whose marks contradict the device's log: the
@@ -509,7 +423,7 @@ pub struct Frame {
 impl Frame {
     /// The check over tags 1 to 6. A frame without a cursor is malformed whatever its check;
     /// it is hashed here as 0.
-    pub fn check_v2(&self) -> [u8; 8] {
+    pub fn fields_check(&self) -> [u8; 8] {
         checked(b"serenlink-p2-frame", |h| {
             h.update(self.class.to_le_bytes());
             h.update(self.first_seq.to_le_bytes());
@@ -521,12 +435,12 @@ impl Frame {
     }
 
     pub fn with_check(mut self) -> Self {
-        self.check = self.check_v2().to_vec();
+        self.check = self.fields_check().to_vec();
         self
     }
 
     pub fn is_intact(&self) -> bool {
-        self.check == self.check_v2()
+        self.check == self.fields_check()
     }
 }
 

@@ -1,153 +1,165 @@
-//! The checks a batch passes before it reaches the core. They need no state, so
-//! the shell runs them in the connection task, off the core's thread, and `SyncGateway` runs
-//! the same function inline. A block is decoded only as far as the record count its batch
-//! claims, so the work a batch buys is bounded by `MAX_RECORDS`.
-use sl_proto::block::{Block, MAX_BLOCK_BYTES, block_hash};
-use sl_proto::compress::{Compression, decompress};
+//! The checks a frame passes before it reaches the core (spec 5.3). They need no state but the
+//! device's public key, which `Core::session_key` gives, so the shell runs them in the
+//! connection task, off the core's thread, and `SyncGateway` runs the same function inline.
+//! Opening a frame (its signature, its blocks and its chain) is the costly step, and it happens
+//! only here.
 use sl_proto::ids::Class;
-use sl_proto::wire::Batch;
+use sl_proto::v2::frame::{ChainHash, FrameHeader, MAX_FRAME_BYTES, MAX_FRAME_RECORDS, open};
+use sl_proto::v2::refusal::Refusal;
+use sl_proto::wire::Frame;
 
-/// Most records one batch may claim.
-pub const MAX_RECORDS: u32 = 1 << 16;
-/// The frame format whose payload is a block this server reads.
-pub const FRAME_FORMAT: u32 = 1;
+use crate::types::DeviceKey;
 
-/// A batch's header, once its check has matched and every field has the size it must.
+/// Length of a message's check (spec 5.1).
+const CHECK_BYTES: usize = 8;
+
+/// What a frame says of itself outside its signature, once its check has matched and every
+/// field has the size it must. It places the frame against the class's mark; the signed header
+/// has to agree with it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Header {
+pub struct Outer {
     pub class: Class,
     pub first_seq: u64,
-    pub count: u32,
-    /// `first_seq + count`.
     pub end_seq: u64,
     pub cursor_seq: u64,
-    pub format_version: u32,
-    pub compression: u32,
-    pub hash: [u8; 16],
-    pub chain: [u8; 16],
+    pub chain_after: ChainHash,
 }
 
-/// What the server makes of the block inside a batch.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Body {
-    /// Decoded to exactly the records its batch claims.
-    Block(Box<Block>),
-    /// Nothing says the bytes are other than what the device sealed, and this server still
-    /// cannot read them: more records than a batch may claim, or a block that matches its
-    /// hash and does not decode to the records claimed. Set aside; the mark moves.
-    Unreadable,
-    /// A frame format this server does not read, set aside without its hash checked: a later
-    /// format may hash differently.
-    UnknownFormat,
-    /// The bytes are not the ones the hash was taken over: they do not decompress, they
-    /// decompress to something else, or the compression is one this server cannot undo and
-    /// so cannot check. Sending again can bring the right ones.
-    Damaged,
+/// Why a frame is kept as it came instead of being stored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuarantineReason {
+    /// It does not open under the device's key.
+    Refused(Refusal),
+    /// Its signed header has another class, range or chain than its outer fields.
+    OuterMismatch,
+    /// Its signed header names another device.
+    WrongDevice,
+    /// Its signed header names an epoch other than the device's current one. Only the core can
+    /// tell, so `check_frame` never returns it.
+    WrongEpoch,
 }
 
+// `Intact` is nearly every verdict, and one is made for each frame and moved on: a box would
+// cost an allocation and save nothing.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq)]
 pub enum Verdict {
-    /// Closes the session without an alert: a class this server does not know, no check, a
-    /// hash or chain of the wrong size, an end that overflows, no stated cursor, no records,
-    /// or a block over `MAX_BLOCK_BYTES`.
+    /// Closes the session without an alert: a class this server does not know, no check or no
+    /// cursor, a check or chain of the wrong size, a frame over `MAX_FRAME_BYTES`, or an end that is not
+    /// 1 to `MAX_FRAME_RECORDS` above the start.
     Malformed,
-    /// The header does not match its check: damaged on the way. Nothing in it is believed
-    /// but the class and first sequence it names, for the alert.
+    /// The frame does not match its check: damaged on the way. Nothing in it is believed but
+    /// the class and first sequence it names, for the alert.
     Damaged { class: Class, first_seq: u64 },
-    /// The header is as the device sent it. The core looks at `body` only if the batch is
-    /// new. `block` holds the bytes as they arrived, which are what is stored.
+    /// The frame is as the device sent it. The core looks at `opened` only if the frame is new.
+    /// `frame` holds the signed bytes as they arrived, which are what is stored.
     Intact {
-        header: Header,
-        body: Body,
-        block: Vec<u8>,
+        outer: Outer,
+        opened: Result<FrameHeader, QuarantineReason>,
+        frame: Vec<u8>,
     },
 }
 
-/// Check one batch, in this order: a class this build knows, a header check present and
-/// matching, hash and chain of 16 bytes and sequence numbers that do not overflow, at least one
-/// record and a block within `MAX_BLOCK_BYTES`; then the block is read against its claim.
+/// Check one frame from `device`, whose key is `public_key`: the rows of spec 5.3 that need no
+/// state, in their order.
 ///
-/// It decompresses and hashes every batch in a format it reads, resends included, though the core ignores the body
-/// of one that ends at or below the class's accepted mark. Without state it cannot tell a
-/// resend, so a shell that limits decompression has to count resends as well.
-pub fn check_batch(batch: Batch) -> Verdict {
-    let Some(class) = Class::from_u32(batch.class) else {
+/// It opens every intact frame, resends included, though the core ignores what a resend opened
+/// to. Without state it cannot tell a resend, so a shell that limits this work has to count
+/// resends as well.
+pub fn check_frame(frame: Frame, device: &DeviceKey, public_key: &[u8; 32]) -> Verdict {
+    let Some(class) = Class::from_u32(frame.class) else {
         return Verdict::Malformed;
     };
-    if batch.check.is_empty() {
-        return Verdict::Malformed;
-    }
-    if batch.check != batch.header_check() {
-        return Verdict::Damaged {
-            class,
-            first_seq: batch.first_seq,
-        };
-    }
-    let (Ok(hash), Ok(chain), Some(end_seq), Some(cursor_seq)) = (
-        <[u8; 16]>::try_from(batch.hash.as_slice()),
-        <[u8; 16]>::try_from(batch.chain.as_slice()),
-        batch.first_seq.checked_add(u64::from(batch.count)),
-        batch.cursor_seq,
+    let (false, Some(cursor_seq), Ok(chain_after)) = (
+        frame.check.len() != CHECK_BYTES,
+        frame.cursor_seq,
+        ChainHash::try_from(frame.chain_after.as_slice()),
     ) else {
         return Verdict::Malformed;
     };
-    // A batch of no records covers no sequence numbers, and would read as a resend of
-    // whatever ends where it starts.
-    if batch.count == 0 || batch.block.len() > MAX_BLOCK_BYTES {
+    let count = frame.end_seq.checked_sub(frame.first_seq);
+    if frame.frame.len() > MAX_FRAME_BYTES
+        || !count.is_some_and(|n| (1..=u64::from(MAX_FRAME_RECORDS)).contains(&n))
+    {
         return Verdict::Malformed;
     }
-    let header = Header {
+    if frame.check != frame.fields_check() {
+        return Verdict::Damaged {
+            class,
+            first_seq: frame.first_seq,
+        };
+    }
+    let outer = Outer {
         class,
-        first_seq: batch.first_seq,
-        count: batch.count,
-        end_seq,
+        first_seq: frame.first_seq,
+        end_seq: frame.end_seq,
         cursor_seq,
-        format_version: batch.format_version,
-        compression: batch.compression,
-        hash,
-        chain,
+        chain_after,
     };
-    let body = read_body(
-        header.format_version,
-        header.compression,
-        &batch.block,
-        &hash,
-        header.count,
-    );
+    let opened = match open(&frame.frame, public_key) {
+        Err(refusal) => Err(QuarantineReason::Refused(refusal)),
+        Ok(opened) => agrees(opened.header, &outer, device),
+    };
     Verdict::Intact {
-        header,
-        body,
-        block: batch.block,
+        outer,
+        opened,
+        frame: frame.frame,
     }
 }
 
-/// Read the block inside a batch. The claim is the limit the block is decoded against: a
-/// block holding more is given up on at the count that says so, before anything is allocated
-/// for it. Stores use this to decode the bytes they kept.
-pub fn read_body(
-    format_version: u32,
-    compression: u32,
-    block: &[u8],
-    hash: &[u8; 16],
-    count: u32,
-) -> Body {
-    if format_version != FRAME_FORMAT {
-        return Body::UnknownFormat;
+fn agrees(
+    header: FrameHeader,
+    outer: &Outer,
+    device: &DeviceKey,
+) -> Result<FrameHeader, QuarantineReason> {
+    let signed = (
+        header.class,
+        header.first_seq,
+        header.end_seq,
+        header.chain_after,
+    );
+    if signed
+        != (
+            outer.class,
+            outer.first_seq,
+            outer.end_seq,
+            outer.chain_after,
+        )
+    {
+        return Err(QuarantineReason::OuterMismatch);
     }
-    if count > MAX_RECORDS {
-        return Body::Unreadable;
+    if header.device_id != *device {
+        return Err(QuarantineReason::WrongDevice);
     }
-    let compression = u8::try_from(compression)
-        .ok()
-        .and_then(Compression::from_u8);
-    let Some(Ok(raw)) = compression.map(|c| decompress(c, block, MAX_BLOCK_BYTES)) else {
-        return Body::Damaged;
-    };
-    if &block_hash(&raw) != hash {
-        return Body::Damaged;
+    Ok(header)
+}
+
+/// Where a frame falls against the class's mark.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    OutOfOrder,
+    Resend,
+    Conflict,
+    New,
+}
+
+/// Place a frame against `mark`, the end of what was accepted, and the chain there (spec 5.3,
+/// rows 4 to 6).
+pub fn place(mark: u64, chain: Option<&ChainHash>, o: &Outer) -> Place {
+    if o.end_seq <= mark {
+        let other = o.end_seq == mark && chain.is_some_and(|c| *c != o.chain_after);
+        return if other {
+            Place::Conflict
+        } else {
+            Place::Resend
+        };
     }
-    match Block::decode_bounded(&raw, count) {
-        Ok(decoded) if decoded.record_count() == count => Body::Block(Box::new(decoded)),
-        _ => Body::Unreadable,
+    if o.cursor_seq != mark {
+        return Place::OutOfOrder;
+    }
+    if o.first_seq < mark {
+        Place::Conflict
+    } else {
+        Place::New
     }
 }

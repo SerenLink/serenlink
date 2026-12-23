@@ -10,46 +10,63 @@ use std::collections::{BTreeMap, HashSet};
 use sha2::{Digest, Sha256};
 use sl_proto::artifact::{ArtifactKind, MAX_CHUNK, Outcome};
 use sl_proto::auth::{auth_message, verify};
-use sl_proto::block::{Block, MAX_BLOCK_BYTES, block_hash, chain_hash};
-use sl_proto::compress::{Compression, decompress};
 use sl_proto::ids::Class;
+use sl_proto::v2::block::Block;
+use sl_proto::v2::frame::{ChainHash, block_hash, open};
 use sl_proto::v2::identity::ServerIdentity;
 use sl_proto::v2::manifest::{MAX_MANIFEST_BYTES, Manifest};
 use sl_proto::v2::signed::{Kind, payload_unverified};
 use sl_proto::wire::{
-    Ack, Batch, Body, Challenge, Chunk, Credit, DeviceState, Envelope, Fetch, Hello, Mark, Offer,
+    Ack, Body, Challenge, Chunk, Credit, DeviceState, Envelope, Fetch, Frame, Hello, Mark, Offer,
     PROTOCOL_VERSION, Report, Welcome,
 };
-use sl_server_core::store::{ArtifactReport, ArtifactSet, Fleet, Published, Registration};
+use sl_server_core::check::QuarantineReason;
+use sl_server_core::store::{
+    ArtifactReport, ArtifactSet, Fleet, FrameRow, FrameStatus, Published, Registration,
+};
 
 pub use sl_server_core::types::{Alert, Deferred, DeviceKey, Reply, SessionId, StoredBlock};
 
 use crate::server::{NewServer, ProtocolServer};
 
-/// Most records one batch may claim. A batch claiming more is set aside undecoded, and a
-/// block is decoded only as far as the records its batch claims.
-pub const MAX_RECORDS: u32 = 1 << 16;
-/// Most undecodable bytes kept per device and class. Beyond it only the alert is kept.
+/// Most sequence numbers one frame may cover.
+const FRAME_RECORDS: u64 = 65_536;
+/// Largest signed frame.
+const FRAME_BYTES: usize = 264 * 1024;
+/// Length of the check a frame carries.
+const CHECK_BYTES: usize = 8;
+/// What the smallest frame costs of its class's credit.
+const MIN_CHARGE: usize = 4096;
+/// Most quarantined bytes kept per device and class before the class gets no more credit.
 pub const QUARANTINE_QUOTA: usize = 8 << 20;
 /// A Hello names one cursor per class.
 const MAX_CURSORS: usize = 3;
 const MAX_VERSIONS: usize = 8;
-/// The frame format whose payload is a block this server can read.
-const FRAME_FORMAT: u32 = 1;
-
 #[derive(Clone, Default)]
 struct ClassState {
     committed_next: u64,
     backed_up_next: u64,
-    /// First sequence and hash of the last committed batch.
-    last: Option<(u64, [u8; 16])>,
-    /// Chain value of the last committed batch.
-    chain: Option<[u8; 16]>,
+    /// `chain_after` of the last committed frame.
+    chain: Option<ChainHash>,
+    /// Every frame taken past the mark, in arrival order, less the quarantined ones released.
+    frames: Vec<FrameRow>,
     stored: Vec<StoredBlock>,
-    /// Hashes of stored blocks; stands in for the database's primary key.
-    seen: HashSet<[u8; 16]>,
-    quarantined: Vec<Vec<u8>>,
-    quarantined_bytes: usize,
+    /// First sequence and hash of every stored block; stands in for the database's primary key.
+    seen: HashSet<(u64, ChainHash)>,
+}
+
+impl ClassState {
+    fn quarantined(&self) -> impl Iterator<Item = &FrameRow> {
+        self.frames
+            .iter()
+            .filter(|row| matches!(row.status, FrameStatus::Quarantined(_)))
+    }
+
+    /// Whether one more whole frame fits in the quota. Without that the class gets no credit.
+    fn has_room(&self) -> bool {
+        let kept: usize = self.quarantined().map(|row| row.frame.len()).sum();
+        kept + FRAME_BYTES <= QUARANTINE_QUOTA
+    }
 }
 
 #[derive(Clone)]
@@ -68,7 +85,6 @@ impl DeviceRec {
         for class in &mut self.classes {
             class.committed_next = 0;
             class.backed_up_next = 0;
-            class.last = None;
             class.chain = None;
         }
     }
@@ -76,10 +92,12 @@ impl DeviceRec {
 
 struct Active {
     device: DeviceKey,
-    /// Upload allowance outstanding per class. A batch for a class with none is a protocol
-    /// violation. Every batch is committed and its whole cost handed back in the reply, so
-    /// between messages this is always the grant.
-    credit: [u64; 3],
+    /// Upload allowance outstanding per class. A frame is committed and its whole cost handed
+    /// back in the reply, so between messages this is the grant, less what is withheld. A frame
+    /// may overdraw it; one for a class with nothing left is a protocol violation.
+    credit: [i64; 3],
+    /// Credit held back while the class's quarantine has no room for another frame.
+    withheld: [u64; 3],
     /// A `Resync` is an answer to the Welcome and to nothing else.
     may_resync: bool,
     /// What the Hello said the device runs, by `ArtifactKind::index`.
@@ -115,7 +133,7 @@ pub struct RefServer {
     /// The wall clock every Welcome is stamped with; it never goes back, as the core's.
     now_ms: u64,
     pub alerts: Vec<Alert>,
-    /// Every accepted batch, in arrival order.
+    /// Every accepted frame, in arrival order.
     pub arrivals: Vec<(DeviceKey, Class)>,
     /// Artifact bodies by their sha256. Artifacts, the fleet, pins and reports are kept apart
     /// from the devices: a restore keeps them, as it keeps the registry.
@@ -274,8 +292,8 @@ impl RefServer {
                 },
                 Body::Auth(auth),
             ) => self.finish_handshake(sid, device, nonce, &hello, &auth.signature),
-            (Phase::Active(mut active), Body::Batch(batch)) => {
-                let reply = self.on_batch(active.device, &active.credit, batch);
+            (Phase::Active(mut active), Body::Frame(frame)) => {
+                let reply = self.on_frame(&mut active, frame);
                 if !reply.close {
                     active.may_resync = false;
                     self.sessions.insert(sid, Phase::Active(active));
@@ -294,7 +312,7 @@ impl RefServer {
                 Reply::send(self.activate(sid, &device, false, active.versions))
             }
             (Phase::Active(mut active), Body::Fetch(fetch)) => {
-                // Like a Batch, a Fetch ends the window in which a Resync may answer the Welcome.
+                // Like a Frame, a Fetch ends the window in which a Resync may answer the Welcome.
                 active.may_resync = false;
                 let reply = self.on_fetch(&active, fetch);
                 if !reply.close {
@@ -587,14 +605,55 @@ impl RefServer {
         &self.devices[device].classes[class.index()].stored
     }
 
-    pub fn stored_hashes(&self, device: &DeviceKey, class: Class) -> Vec<[u8; 16]> {
+    pub fn stored_hashes(&self, device: &DeviceKey, class: Class) -> Vec<ChainHash> {
         self.stored(device, class).iter().map(|b| b.hash).collect()
     }
 
     pub fn quarantined(&self, device: &DeviceKey, class: Class) -> usize {
         self.devices[device].classes[class.index()]
-            .quarantined
-            .len()
+            .quarantined()
+            .count()
+    }
+
+    /// Every frame of the class taken past the mark, in order, as it is kept.
+    pub fn frames(&self, device: &DeviceKey, class: Class) -> Vec<FrameRow> {
+        self.devices
+            .get(device)
+            .map(|dev| dev.classes[class.index()].frames.clone())
+            .unwrap_or_default()
+    }
+
+    /// Let the class's quarantined frames go. Its marks stay, and its session is given the
+    /// credit that was withheld from it.
+    pub fn release_quarantined(
+        &mut self,
+        device: &DeviceKey,
+        class: Class,
+    ) -> Vec<(SessionId, Envelope)> {
+        let Some(dev) = self.devices.get_mut(device) else {
+            return Vec::new();
+        };
+        dev.classes[class.index()]
+            .frames
+            .retain(|row| row.status == FrameStatus::Stored);
+        let session = self
+            .sessions
+            .iter_mut()
+            .find_map(|(sid, phase)| match phase {
+                Phase::Active(a) if a.device == *device => Some((*sid, a)),
+                _ => None,
+            });
+        let Some((sid, active)) = session else {
+            return Vec::new();
+        };
+        let bytes = std::mem::take(&mut active.withheld[class.index()]);
+        if bytes == 0 {
+            return Vec::new();
+        }
+        active.credit[class.index()] += bytes as i64;
+        let mut out = self.take_deferred_for(sid);
+        out.push(credit(class, bytes));
+        out.into_iter().map(|msg| (sid, msg)).collect()
     }
 
     pub fn committed_next(&self, device: &DeviceKey, class: Class) -> u64 {
@@ -663,15 +722,21 @@ impl RefServer {
         may_resync: bool,
         versions: [u32; 4],
     ) -> Vec<Envelope> {
-        let state = self.devices[device].state;
-        let credit = Class::ALL.map(|class| {
-            if accepts(state, class) {
-                self.grant[class.index()]
-            } else {
-                0
+        let mut out = vec![self.welcome(device)];
+        let dev = &self.devices[device];
+        let (mut allowed, mut withheld) = ([0; 3], [0; 3]);
+        for class in Class::ALL {
+            let grant = self.grant[class.index()];
+            if !accepts(dev.state, class) {
+                continue;
             }
-        });
-        let mut out = self.welcome(device);
+            if dev.classes[class.index()].has_room() {
+                allowed[class.index()] = grant as i64;
+                out.push(credit(class, grant));
+            } else {
+                withheld[class.index()] = grant;
+            }
+        }
         // The first Offer only if there is something in it.
         let offered = self.wanted(device, &versions);
         if !offered.is_empty() {
@@ -681,7 +746,8 @@ impl RefServer {
             sid,
             Phase::Active(Active {
                 device: *device,
-                credit,
+                credit: allowed,
+                withheld,
                 may_resync,
                 versions,
                 offered,
@@ -690,8 +756,8 @@ impl RefServer {
         out
     }
 
-    /// The Welcome for a device's current epoch and marks, followed by its credit.
-    fn welcome(&self, device: &DeviceKey) -> Vec<Envelope> {
+    /// The Welcome for a device's current epoch and marks.
+    fn welcome(&self, device: &DeviceKey) -> Envelope {
         let dev = &self.devices[device];
         let marks = Class::ALL
             .map(|class| {
@@ -714,164 +780,173 @@ impl RefServer {
             ..Default::default()
         }
         .with_check();
-        let mut out = vec![Envelope::of(Body::Welcome(welcome))];
-        for class in Class::ALL {
-            if accepts(dev.state, class) {
-                let credit = Credit {
-                    class: class as u32,
-                    bytes: self.grant[class.index()],
-                };
-                out.push(Envelope::of(Body::Credit(credit)));
-            }
-        }
-        out
+        Envelope::of(Body::Welcome(welcome))
     }
 
-    fn on_batch(&mut self, device: DeviceKey, credit: &[u64; 3], batch: Batch) -> Reply {
-        let Some(class) = Class::from_u32(batch.class) else {
-            return Reply::close();
-        };
+    /// A frame, against the table of spec 5.3 in its order: the first finding that applies
+    /// decides. One that is refused closes the session, for the device has already moved its
+    /// cursor past it; it sends the frame again from the marks of the next Welcome.
+    fn on_frame(&mut self, active: &mut Active, msg: Frame) -> Reply {
+        let device = active.device;
         let Some(dev) = self.devices.get_mut(&device) else {
             return Reply::close();
         };
-        // The header is believed only if it matches the check the device took over it. A
-        // field changed on the way is otherwise taken at its word: a higher `first_seq` as a
-        // jump the device made, another `format_version` as a format to set aside, and
-        // either moves the mark past records the server does not hold.
-        if batch.check.is_empty() {
+
+        // Malformed: nothing in it can be placed.
+        let Some(class) = Class::from_u32(msg.class) else {
+            return Reply::close();
+        };
+        let Some(cursor) = msg.cursor_seq else {
+            return Reply::close();
+        };
+        let Ok(chain_after) = ChainHash::try_from(msg.chain_after.as_slice()) else {
+            return Reply::close();
+        };
+        if msg.check.len() != CHECK_BYTES
+            || msg.frame.len() > FRAME_BYTES
+            || msg.end_seq <= msg.first_seq
+            || msg.end_seq - msg.first_seq > FRAME_RECORDS
+        {
             return Reply::close();
         }
-        if batch.check != batch.header_check() {
+
+        // Damaged on the way. Without the check a changed `first_seq` would pass for a jump the
+        // device made, and the mark would move over records the server does not hold.
+        if !msg.is_intact() {
             self.alerts
-                .push(Alert::Damaged(device, class, batch.first_seq));
+                .push(Alert::Damaged(device, class, msg.first_seq));
             return Reply::close();
         }
-        // A batch of no records covers no sequence numbers, and would read as a resend of
-        // whatever ends where it starts. It is malformed.
-        if batch.count == 0 {
-            return Reply::close();
-        }
-        // A batch is never dropped without an answer: the device has already moved its
-        // cursor past it. One the protocol does not allow closes the session, and the
-        // device sends it again from the marks of the next Welcome.
-        let outstanding = credit[class.index()];
-        if outstanding == 0 || !accepts(dev.state, class) || batch.block.len() > MAX_BLOCK_BYTES {
+
+        // Nothing may be sent for the class now.
+        let i = class.index();
+        if active.credit[i] <= 0 || !accepts(dev.state, class) {
             return Reply::close();
         }
         let Some(epoch) = dev.epoch else {
             return Reply::close();
         };
-        // A batch that does not say where the device's cursor stood is malformed, like one
-        // without a hash. Every device states it; without it a batch that overtook another
-        // cannot be told from a jump the device made.
-        let (Ok(hash), Ok(chain), Some(end), Some(cursor_seq)) = (
-            <[u8; 16]>::try_from(batch.hash.as_slice()),
-            <[u8; 16]>::try_from(batch.chain.as_slice()),
-            batch.first_seq.checked_add(u64::from(batch.count)),
-            batch.cursor_seq,
-        ) else {
-            return Reply::close();
-        };
-        let state = &mut dev.classes[class.index()];
+        let state = &mut dev.classes[i];
+        let mark = state.committed_next;
 
-        // A batch that is not a resend continues from the mark, as the device sees it. The
-        // device may have stepped over sequences it no longer holds, and then `first_seq` is
-        // above the mark, but its cursor stood at the mark all the same. A cursor anywhere
-        // else means the batches between are missing or still on their way. Taking this one
-        // would make them look like resends when they arrive: acknowledged, never stored.
-        if batch.first_seq >= state.committed_next
-            && end > state.committed_next
-            && cursor_seq != state.committed_next
-        {
-            self.alerts
-                .push(Alert::OutOfOrder(device, class, batch.first_seq));
-            return Reply::close();
+        if msg.end_seq > mark {
+            // New. The device's cursor stood at the mark, even if it then stepped over
+            // sequences it no longer holds. Anywhere else, frames between are missing or on
+            // their way, and taking this one would turn them into resends when they arrive:
+            // acknowledged, never stored.
+            if cursor != mark {
+                self.alerts
+                    .push(Alert::OutOfOrder(device, class, msg.first_seq));
+                return Reply::close();
+            }
         }
 
-        let conflict = if end <= state.committed_next {
-            // A resend. Only the last commit can be compared by content.
-            matches!(state.last, Some((first_seq, last_hash)) if first_seq == batch.first_seq && last_hash != hash)
-        } else if batch.first_seq < state.committed_next {
-            true
-        } else if batch.first_seq == state.committed_next {
-            // A direct continuation must chain from the last commit.
-            state
-                .chain
-                .is_some_and(|prev| chain_hash(&prev, batch.first_seq, batch.count, &hash) != chain)
+        let other_chain = |chain: ChainHash| state.chain.is_some_and(|held| held != chain);
+        let conflict = if msg.end_seq <= mark {
+            // A resend, however its records are grouped this time. Only where the last frame
+            // ended is there a chain to compare.
+            msg.end_seq == mark && other_chain(chain_after)
         } else {
-            // A jump the device says it made (eviction or corruption): nothing to chain from.
-            false
+            msg.first_seq < mark
         };
-        if conflict {
+        // Whether it can be believed is asked of a new frame only.
+        let mut read = None;
+        let mut broken = false;
+        if !conflict && msg.end_seq > mark {
+            let opened = match open(&msg.frame, &dev.public_key) {
+                Err(refusal) => Err(QuarantineReason::Refused(refusal)),
+                Ok(opened) => {
+                    let h = &opened.header;
+                    if h.class != class
+                        || h.first_seq != msg.first_seq
+                        || h.end_seq != msg.end_seq
+                        || h.chain_after != chain_after
+                    {
+                        Err(QuarantineReason::OuterMismatch)
+                    } else if h.device_id != device {
+                        Err(QuarantineReason::WrongDevice)
+                    } else if h.epoch != epoch {
+                        Err(QuarantineReason::WrongEpoch)
+                    } else {
+                        Ok(opened)
+                    }
+                }
+            };
+            // One that starts where the last one ended goes on from its chain. One that starts
+            // above it is a jump: the device declared what it lost, and there is no chain to
+            // hold it to.
+            broken = msg.first_seq == mark
+                && opened
+                    .as_ref()
+                    .is_ok_and(|frame| other_chain(frame.header.chain_before));
+            read = Some(opened);
+        }
+        if conflict || broken {
             dev.epoch = None;
             self.alerts
-                .push(Alert::HashConflict(device, class, batch.first_seq));
+                .push(Alert::HashConflict(device, class, msg.first_seq));
             return Reply::close();
         }
 
-        if end > state.committed_next {
-            match decode(&batch, &hash) {
-                Decoded::Block(block) => {
-                    if state.seen.insert(hash) {
-                        state.stored.push(StoredBlock {
-                            epoch,
-                            first_seq: batch.first_seq,
-                            hash,
-                            block,
-                        });
-                    }
-                }
-                unread @ (Decoded::Unreadable | Decoded::UnknownFormat) => {
-                    if state.quarantined_bytes + batch.block.len() <= QUARANTINE_QUOTA {
-                        state.quarantined_bytes += batch.block.len();
-                        state.quarantined.push(batch.block.clone());
-                    }
-                    // A format this server does not read is visible apart from other
-                    // quarantines.
-                    self.alerts.push(match unread {
-                        Decoded::UnknownFormat => {
-                            Alert::UnknownFormat(device, class, batch.first_seq)
+        let cost = msg.frame.len().max(MIN_CHARGE) as u64;
+        if let Some(opened) = read {
+            let (status, boot_ids) = match opened {
+                Ok(frame) => {
+                    for sealed in &frame.blocks {
+                        let hash = block_hash(&sealed.encoded);
+                        if state.seen.insert((sealed.first_seq, hash)) {
+                            state.stored.push(StoredBlock {
+                                epoch,
+                                first_seq: sealed.first_seq,
+                                hash,
+                                block: Block::decode_bounded(&sealed.encoded, sealed.count)
+                                    .expect("`open` has read every block"),
+                            });
                         }
-                        _ => Alert::Quarantined(device, class, batch.first_seq),
-                    });
+                    }
+                    (FrameStatus::Stored, frame.header.boot_ids)
                 }
-                Decoded::Damaged => {
-                    // The device hashed the block when it sealed it, and checks its stored
-                    // copy before sending. Bytes that do not match were damaged after that,
-                    // so the device still holds a good copy. Keeping these, or moving the
-                    // mark past them, would let it trim that copy. The session ends instead
-                    // and the device sends the batch again from the next Welcome's marks.
+                Err(reason) => {
+                    // Kept as it came. The mark moves: sending it again brings the same bytes.
                     self.alerts
-                        .push(Alert::Damaged(device, class, batch.first_seq));
-                    return Reply::close();
+                        .push(Alert::Quarantined(device, class, msg.first_seq, reason));
+                    (FrameStatus::Quarantined(reason), Vec::new())
                 }
-            }
-            state.committed_next = end;
-            state.last = Some((batch.first_seq, hash));
-            state.chain = Some(chain);
+            };
+            state.committed_next = msg.end_seq;
+            state.chain = Some(chain_after);
+            state.frames.push(FrameRow {
+                class,
+                first_seq: msg.first_seq,
+                end_seq: msg.end_seq,
+                cursor_seq: cursor,
+                chain_after,
+                boot_ids,
+                status,
+                frame: msg.frame,
+                received_at_ms: self.now_ms,
+            });
             self.arrivals.push((device, class));
         }
 
         // Every Ack, Welcome and Rewind carries a check over its fields. The device trims and
         // skips on their word, and would otherwise believe a mark damaged on the way.
         let ack = Ack {
-            class: batch.class,
+            class: msg.class,
             committed_next: state.committed_next,
             backed_up_next: state.backed_up_next,
             check: Vec::new(),
         }
         .with_check();
-        // Hand back what the batch cost: its whole length, as the device counts it. A frame
-        // larger than the allowance overdraws it and is handed back in full, so the allowance
-        // never grows.
-        let credit = Credit {
-            class: batch.class,
-            bytes: batch.block.len() as u64,
-        };
-        Reply::send(vec![
-            Envelope::of(Body::Ack(ack)),
-            Envelope::of(Body::Credit(credit)),
-        ])
+        let mut out = vec![Envelope::of(Body::Ack(ack))];
+        // The frame is dealt with, so all it cost goes back, unless the quarantine is full.
+        if state.has_room() {
+            out.push(credit(class, cost));
+        } else {
+            active.credit[i] -= cost as i64;
+            active.withheld[i] += cost;
+        }
+        Reply::send(out)
     }
 
     /// Deterministic stand-in for random bytes, so that scenarios replay exactly. A real
@@ -898,6 +973,13 @@ fn hello_versions(hello: &Hello) -> [u32; 4] {
     })
 }
 
+fn credit(class: Class, bytes: u64) -> Envelope {
+    Envelope::of(Body::Credit(Credit {
+        class: class as u32,
+        bytes,
+    }))
+}
+
 /// An Offer of `set`, in kind order.
 fn offer(set: &ArtifactSet) -> Envelope {
     Envelope::of(Body::Offer(Offer {
@@ -910,49 +992,6 @@ fn accepts(state: DeviceState, class: Class) -> bool {
         DeviceState::Active | DeviceState::Stolen => true,
         DeviceState::Hold => class == Class::P0,
         DeviceState::Unclaimed | DeviceState::Revoked => false,
-    }
-}
-
-/// What the server makes of the block inside a batch.
-enum Decoded {
-    Block(Block),
-    /// Nothing says the bytes are other than what the device sealed, and this server still
-    /// cannot read them: more records than a batch may
-    /// claim, or a block that matches its hash and does not decode to the records claimed.
-    /// Sending it again would bring the same bytes, so it is set aside and the mark moves.
-    Unreadable,
-    /// A frame format this server does not read. Set aside without its hash checked: a later
-    /// format may hash its block differently.
-    UnknownFormat,
-    /// The bytes are not the ones the hash was taken over: they do not decompress, or they
-    /// decompress to something else, or the compression is one this server cannot undo and
-    /// so cannot check. Sending it again can bring the right ones.
-    Damaged,
-}
-
-/// Read the block inside a batch. The claim is the limit the block is decoded against: a
-/// block holding more is given up on at the count that says so, before anything is allocated
-/// for it, so a batch that understates its count buys no more work than one that tells the
-/// truth.
-fn decode(batch: &Batch, hash: &[u8; 16]) -> Decoded {
-    if batch.format_version != FRAME_FORMAT {
-        return Decoded::UnknownFormat;
-    }
-    if batch.count > MAX_RECORDS {
-        return Decoded::Unreadable;
-    }
-    let compression = u8::try_from(batch.compression)
-        .ok()
-        .and_then(Compression::from_u8);
-    let Some(Ok(raw)) = compression.map(|c| decompress(c, &batch.block, MAX_BLOCK_BYTES)) else {
-        return Decoded::Damaged;
-    };
-    if &block_hash(&raw) != hash {
-        return Decoded::Damaged;
-    }
-    match Block::decode_bounded(&raw, batch.count) {
-        Ok(block) if block.record_count() == batch.count => Decoded::Block(block),
-        _ => Decoded::Unreadable,
     }
 }
 
@@ -995,6 +1034,18 @@ impl ProtocolServer for RefServer {
 
     fn quarantined(&self, device: &DeviceKey, class: Class) -> usize {
         RefServer::quarantined(self, device, class)
+    }
+
+    fn frames(&self, device: &DeviceKey, class: Class) -> Vec<FrameRow> {
+        RefServer::frames(self, device, class)
+    }
+
+    fn release_quarantined(
+        &mut self,
+        device: &DeviceKey,
+        class: Class,
+    ) -> Vec<(SessionId, Envelope)> {
+        RefServer::release_quarantined(self, device, class)
     }
 
     fn committed_next(&self, device: &DeviceKey, class: Class) -> u64 {

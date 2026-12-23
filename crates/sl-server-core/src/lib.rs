@@ -1,4 +1,4 @@
-//! The SerenLink gateway's protocol core: a state machine with no I/O, the checks a batch
+//! The SerenLink gateway's protocol core: a state machine with no I/O, the checks a frame
 //! passes before it reaches it, the contract a store keeps, and an executor that completes
 //! every request at once for tests and the hunt.
 pub mod admission;

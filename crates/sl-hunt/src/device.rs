@@ -5,17 +5,20 @@ use std::sync::OnceLock;
 
 use sha2::{Digest, Sha256};
 use sl_core::device::{Device, DeviceConfig};
+use sl_core::framer::Limits;
 use sl_core::log::DurableLog;
 use sl_core::mem_sink::MemSink;
 use sl_core::mem_storage::MemStorage;
-use sl_core::recorder::{RecorderConfig, Sealed};
+use sl_core::recorder::{RecorderConfig, Restart, Sealed};
 use sl_core::session::Phase;
 use sl_core::sink::{ApplyResult, ArtifactSink, SinkError};
 use sl_core::storage::Storage;
 use sl_proto::artifact::{ArtifactKind, Outcome, Reason};
 use sl_proto::compress::Compression;
 use sl_proto::ids::Class;
-use sl_proto::record::{AnchorSource, Define, Kind, TimeAnchor};
+use sl_proto::record::{AnchorSource, Kind};
+use sl_proto::v2::block::{Define, Leap, TimeAnchor};
+use sl_proto::v2::frame::ChainHash;
 use sl_proto::v2::manifest::{MAX_MANIFEST_BYTES, Manifest};
 use sl_proto::v2::refusal::Refusal;
 use sl_proto::v2::signed::{Kind as ObjectKind, payload_unverified};
@@ -109,18 +112,27 @@ impl ArtifactSink for HuntSink {
     }
 }
 
+/// A block's first sequence and hash, within its device and class.
+pub type BlockKey = (u64, ChainHash);
+
 /// One block the device made durable: from a `Sealed` report, or seen in its log.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SealRec {
     pub class: usize,
     pub first_seq: u64,
     pub count: u32,
-    pub hash: [u8; 16],
+    pub hash: ChainHash,
 }
 
 impl SealRec {
     pub fn end_seq(&self) -> u64 {
         self.first_seq + u64::from(self.count)
+    }
+
+    /// What the block is on the server too. Its hash alone would not do: a declaration made again
+    /// holds the bytes of the first.
+    pub fn key(&self) -> BlockKey {
+        (self.first_seq, self.hash)
     }
 }
 
@@ -188,14 +200,6 @@ pub struct HuntDevice {
     pub explained: Vec<(ArtifactKind, u32, u32)>,
 }
 
-fn recorder(compression: Compression) -> RecorderConfig {
-    RecorderConfig {
-        compression,
-        table_version: 1,
-        ..RecorderConfig::default()
-    }
-}
-
 /// The device's configuration. Its session starts on the active store of the trust anchor: the
 /// test trust store, which every simulated server's test identity verifies under, until the
 /// control lane brings another.
@@ -213,23 +217,32 @@ fn config(
         hostname: HOSTNAME.into(),
         hardware_id: HARDWARE_ID.into(),
         boot_id,
+        restart: Restart::PowerCut,
         running,
-        recorder: recorder(compression),
-        max_batches_per_poll: 32,
+        recorder: RecorderConfig {
+            table_version: 1,
+            ..RecorderConfig::default()
+        },
+        limits: Limits::default(),
+        compression,
+        max_frames_per_poll: 32,
         control_lane,
     }
 }
 
+/// The device, and the blocks it declared the time it was off in.
 fn open(
     cfg: DeviceConfig,
     storage: MemStorage,
     sink: HuntSink,
     baseline: &[u8],
-) -> Device<MemStorage, HuntSink> {
-    // Every caller's storage has opened before, or is fresh, and the baseline is the test store.
-    let (device, _) = Device::open(cfg, storage, sink, baseline)
+    now_ms: u64,
+) -> (Device<MemStorage, HuntSink>, Vec<Sealed>) {
+    // Every caller's storage has opened before, or is fresh, its boot id is new to that storage,
+    // and the baseline is the test store. What could not be declared now, the next ticks declare.
+    let (device, _, sealed) = Device::open(cfg, storage, sink, baseline, now_ms)
         .expect("storage opens and the baseline verifies");
-    device
+    (device, sealed)
 }
 
 /// Where `receive` routed a message to the control lane.
@@ -248,6 +261,8 @@ fn defs() -> [Define; 4] {
         value_type,
         unit: unit.into(),
         kind,
+        scale: None,
+        heartbeat_ms: 60_000,
     };
     [
         def(
@@ -287,11 +302,13 @@ impl HuntDevice {
             Compression::None
         };
         let cfg = config(device_id, seed, 1, compression, RUNNING_WITHOUT_LANE, false);
-        let device = open(
+        // Nothing was ever recorded on fresh storage, so there is nothing to declare.
+        let (device, _) = open(
             cfg,
             MemStorage::new(capacity),
             HuntSink::default(),
             baseline(),
+            0,
         );
         Self {
             index,
@@ -360,6 +377,8 @@ impl HuntDevice {
                     utc_ms: UTC_BASE_MS + t,
                     source: AnchorSource::Gnss,
                     quality: 1,
+                    valid: true,
+                    leap: Leap::None,
                 });
                 self.anchored_boot = Some(self.boot_id);
             }
@@ -382,7 +401,8 @@ impl HuntDevice {
         }
     }
 
-    /// Record one value of `self.defs[def]`, and keep it while anchoring.
+    /// Record one value of `self.defs[def]`, and keep it while anchoring. No signal of the mix
+    /// ever repeats its last value, so record on change (spec 4.2) leaves none of them out.
     fn sample(&mut self, class: Class, def: usize, mono_ms: u64, value: Value) {
         if self.anchoring {
             self.truth.insert(
@@ -391,7 +411,7 @@ impl HuntDevice {
             );
         }
         let device = self.device.as_mut().expect("device is present");
-        device.sample(class, &self.defs[def], mono_ms, value);
+        device.sample(class, &self.defs[def], def == 0, mono_ms, value);
     }
 
     /// Seal every open block, as a clean stop does.
@@ -417,28 +437,24 @@ impl HuntDevice {
     }
 
     fn learn(&mut self, rec: SealRec) {
-        if !self
-            .ledger
-            .iter()
-            .any(|r| r.hash == rec.hash && r.class == rec.class)
-        {
+        if !self.ledger.contains(&rec) {
             self.ledger.push(rec);
         }
     }
 
-    /// Frames held in the log per class, oldest first, or `None` if the log cannot be read.
-    /// Every frame seen is added to the ledger: a block can be durable without a `Sealed`
+    /// Records held in the log per class, oldest first, or `None` if the log cannot be read.
+    /// Every record seen is added to the ledger: a block can be durable without a `Sealed`
     /// report, when its append landed and a later write in the same seal failed.
     pub fn observe(&mut self) -> Option<[Vec<SealRec>; 3]> {
         let mut held: [Vec<SealRec>; 3] = Default::default();
         for class in Class::ALL {
-            let frames = self.log().read_all(class).ok()?;
-            for f in frames {
+            let records = self.log().read_all(class).ok()?;
+            for r in records {
                 held[class.index()].push(SealRec {
                     class: class.index(),
-                    first_seq: f.header.first_seq,
-                    count: f.header.count,
-                    hash: f.header.hash,
+                    first_seq: r.header.first_seq,
+                    count: r.header.count,
+                    hash: r.header.hash,
                 });
             }
         }
@@ -477,8 +493,9 @@ impl HuntDevice {
     }
 
     /// Stop tracking rotted bytes the storage no longer holds: trimmed from the front, or
-    /// truncated from the end. Only `DurableLog::open` truncates, so calling this after every
-    /// open, before anything is appended, keeps an offset from outliving its byte.
+    /// truncated from the end. Only `DurableLog::open` truncates, so this is called after every
+    /// open. The device has appended its declaration by then: a byte of it that lies where a
+    /// rotted one was cut off counts as rotted, and is never hit.
     fn forget_gone(&mut self) {
         for class in Class::ALL {
             let (start, end) = (
@@ -515,14 +532,9 @@ impl HuntDevice {
             running,
             self.control_lane,
         );
-        let (device, recovery) = Device::open(cfg, storage, sink, &self.baseline)
-            .expect("storage reopens and the baseline verifies");
+        let (device, sealed) = open(cfg, storage, sink, &self.baseline, self.mono_ms);
         self.device = Some(device);
         self.forget_gone();
-        // If this fails the losses stay undeclared in the log, and the next tick declares them.
-        let mut sealed = Vec::new();
-        let now = self.mono_ms;
-        let _ = self.dev_mut().report_recovery(&recovery, now, &mut sealed);
         self.note(sealed);
         // The new device starts disconnected: only the hunt's view of the link is left to drop.
         self.forget_link();
@@ -549,8 +561,8 @@ impl HuntDevice {
     }
 
     /// Route Offers and Chunks to the control lane, and run the factory configuration,
-    /// version 0. Call before the first connection: the device is opened again over the same
-    /// storage and sink with the lane on, and nothing it held in RAM is in use yet.
+    /// version 0. Call before anything is recorded: the device is opened again, in the same boot,
+    /// over the same storage and sink with the lane on.
     pub fn enable_control(&mut self) {
         self.control_lane = true;
         let (storage, sink) = self.device.take().expect("device is present").into_parts();
@@ -562,8 +574,8 @@ impl HuntDevice {
             RUNNING,
             true,
         );
-        // No power cycle happened, so no recovery is reported.
-        self.device = Some(open(cfg, storage, sink, &self.baseline));
+        let (device, _) = open(cfg, storage, sink, &self.baseline, self.mono_ms);
+        self.device = Some(device);
     }
 
     /// The connection is gone, for the session and the control lane alike.
@@ -764,15 +776,21 @@ impl HuntDevice {
         }
     }
 
-    /// Batches first, then, with the control lane on and the session active, its reports and
-    /// its one Fetch. A storage death reading batches reboots, and nothing is sent.
+    /// Whatever is sealed goes in the next polls, without waiting for company.
+    pub fn send_now(&mut self) {
+        self.dev_mut().send_now();
+    }
+
+    /// The frames that are due first, then, with the control lane on and the session active, its
+    /// reports and its one Fetch. A storage death reading blocks reboots, and nothing is sent.
     pub fn poll(&mut self) -> Vec<Envelope> {
-        // A dead storage fails the batches, but the device still polls its control lane, which
+        // A dead storage fails the frames, but the device still polls its control lane, which
         // may begin a download in the sink; a device whose storage died sends nothing and
         // reboots, so the sink is kept as it was before the poll. Reads never kill storage, so
         // only one dead already can be.
         let before = self.log().storage().is_dead().then(|| self.sink().clone());
-        let out = self.dev_mut().poll();
+        let now = self.mono_ms;
+        let out = self.dev_mut().poll(now);
         if self.dev_mut().take_storage_fault().is_some()
             && let Some(sink) = before
         {
@@ -829,7 +847,8 @@ impl HuntDevice {
     }
 
     /// A second device made from an image of this one's storage, with the same key. It
-    /// starts with this device's ledger of what the image holds, and records differently.
+    /// starts with this device's ledger of what the image holds, is a later boot, which its first
+    /// block declares, and records differently.
     pub fn clone_device(&mut self, index: usize) -> HuntDevice {
         let held = self.observe();
         let boot_id = self.boot_id + 100;
@@ -848,7 +867,8 @@ impl HuntDevice {
             mem: self.sink().mem.clone(),
             deferred: Vec::new(),
         };
-        let device = open(cfg, self.log().storage().clone(), sink, &self.baseline);
+        let image = self.log().storage().clone();
+        let (device, sealed) = open(cfg, image, sink, &self.baseline, self.mono_ms);
         // The image carries the original's rot, at the same offsets.
         let mut twin = HuntDevice {
             index,
@@ -883,6 +903,7 @@ impl HuntDevice {
             explained: Vec::new(),
         };
         twin.forget_gone();
+        twin.note(sealed);
         twin
     }
 }

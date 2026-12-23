@@ -20,7 +20,7 @@ use sl_sim::refserver::SessionId;
 use sl_sim::server::{Fault, NewServer, ProtocolServer};
 
 use crate::device::{
-    HOSTNAME, HuntDevice, is_unverified, manifests, read_manifest, verify_manifest,
+    BlockKey, HOSTNAME, HuntDevice, is_unverified, manifests, read_manifest, verify_manifest,
 };
 use crate::link::Link;
 use crate::op::{Dir, MAX_DEVICES, Op, Profile, Scenario};
@@ -214,12 +214,12 @@ pub fn check_on(s: &Scenario, target: Target) {
     }
 }
 
-/// Whether every batch an honest device sends must be taken: nothing in the scenario can
-/// make one unacceptable. A batch can be refused for damage (corruption, byzantine ops), a
+/// Whether every frame an honest device sends must be taken: nothing in the scenario can
+/// make one unacceptable. A frame can be refused for damage (corruption, byzantine ops), a
 /// conflict (clones, restores, power cuts, reboots), a state that takes no data, a failed or
 /// stale commit (`CommitFail`, a crash), or because the server and device lost count of
 /// sequences across a restart. What is left is credit: a server that closes a session in
-/// answer to a batch here closed one that kept to its credit (`CreditClose`).
+/// answer to a frame here closed one that kept to its credit (`CreditClose`).
 pub fn honest(s: &Scenario) -> bool {
     s.ops.iter().all(|op| {
         matches!(
@@ -264,7 +264,13 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
 
 fn describe(msg: &Envelope) -> String {
     match &msg.body {
-        Some(Body::Batch(b)) => format!("Batch(class {} seq {}+{})", b.class, b.first_seq, b.count),
+        Some(Body::Frame(f)) => format!(
+            "Frame(class {} seq {}..{} {} bytes)",
+            f.class,
+            f.first_seq,
+            f.end_seq,
+            f.frame.len()
+        ),
         Some(Body::Ack(a)) => format!(
             "Ack(class {} committed {} backed {})",
             a.class, a.committed_next, a.backed_up_next
@@ -349,10 +355,10 @@ impl<S: ProtocolServer> Driver<S> {
     }
 
     /// Hold the run to what the scenario promises: an honest scenario (`honest`) must see no
-    /// session closed in answer to a batch. The control profile's devices route Offers and
+    /// session closed in answer to a frame. The control profile's devices route Offers and
     /// Chunks to their control lane. Call before the first op.
     pub fn expect(&mut self, s: &Scenario) {
-        self.oracle.batches_taken = honest(s);
+        self.oracle.frames_taken = honest(s);
         if s.profile == Profile::Control {
             self.enable_control();
             self.oracle.artifact_alerts = true;
@@ -1116,15 +1122,15 @@ impl<S: ProtocolServer> Driver<S> {
                 self.send(i, Dir::Down, &chunk);
                 continue;
             }
-            let batch = matches!(msg.body, Some(Body::Batch(_)));
+            let frame = matches!(msg.body, Some(Body::Frame(_)));
             let reply = self.server.on_message(sid, msg);
             for out in &reply.out {
                 self.send_down(i, out);
             }
             if reply.close {
                 self.transcripts[i].push(Sent::Close);
-                if batch {
-                    self.events.push(Event::ClosedOnBatch { device: i });
+                if frame {
+                    self.events.push(Event::ClosedOnFrame { device: i });
                 }
             }
             self.route_deferred();
@@ -1251,6 +1257,8 @@ impl<S: ProtocolServer> Driver<S> {
                 // gap that reports it goes into a block that the next round seals.
                 self.devices[i].flush();
                 self.connect(i);
+                // Nothing waits for company: no more is coming.
+                self.devices[i].send_now();
                 self.pump(i);
                 if round + 1 == HEAL_ROUNDS {
                     self.check_offer_run(i);
@@ -1272,7 +1280,7 @@ impl<S: ProtocolServer> Driver<S> {
     }
 
     /// Everything the oracle may look at. Observing a device also teaches its ledger every
-    /// frame its log holds.
+    /// record its log holds.
     pub fn snapshot(&mut self) -> Snapshot {
         let alerts = self.server.alerts();
         let mut snap = Snapshot {
@@ -1295,12 +1303,13 @@ impl<S: ProtocolServer> Driver<S> {
         }
         let ids: BTreeSet<DevKey> = self.devices.iter().map(|d| d.device_id).collect();
         for id in ids {
-            let mut stored: [Vec<[u8; 16]>; 3] = Default::default();
+            let mut stored: [Vec<BlockKey>; 3] = Default::default();
             let mut declared: [Vec<(u64, u64)>; 3] = Default::default();
             let mut committed = [0u64; 3];
             for class in Class::ALL {
                 for block in self.server.stored(&id, class).iter() {
-                    stored[class.index()].push(block.hash);
+                    stored[class.index()].push((block.first_seq, block.hash));
+                    // Time the device was off loses no records.
                     for gap in &block.block.gaps {
                         if gap.lost_records > 0 && usize::from(gap.lost_class) < 3 {
                             declared[usize::from(gap.lost_class)].push((
@@ -1317,7 +1326,8 @@ impl<S: ProtocolServer> Driver<S> {
                 self.digest.update([c as u8]);
                 self.digest.update((s.len() as u64).to_le_bytes());
                 if let Some(last) = s.last() {
-                    self.digest.update(last);
+                    self.digest.update(last.0.to_le_bytes());
+                    self.digest.update(last.1);
                 }
             }
             snap.stored.insert(id, stored);

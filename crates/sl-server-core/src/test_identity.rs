@@ -5,16 +5,20 @@ use std::path::Path;
 use sha2::{Digest, Sha256};
 use sl_proto::artifact::ArtifactKind;
 use sl_proto::auth::{KeySigner, Signer as _};
+use sl_proto::compress::Compression;
+use sl_proto::ids::Class;
+use sl_proto::v2::block::Block;
 use sl_proto::v2::device_cert::DeviceCert;
+use sl_proto::v2::frame::{ChainHash, FrameHeader, SealedBlock, block_hash, chain_hash, seal};
 use sl_proto::v2::identity::{IdentityCert, ServerIdentity};
 use sl_proto::v2::manifest::Manifest;
 use sl_proto::v2::release::{ReleaseKey, ReleaseSecret, Roles};
 use sl_proto::v2::signed::{self, Kind};
 use sl_proto::v2::trust::{Thresholds, TrustStore};
-use sl_proto::wire::{Challenge, DeviceState};
+use sl_proto::wire::{Challenge, DeviceState, Frame};
 
 use crate::store::Registration;
-use crate::types::DeviceKey;
+use crate::types::{DeviceKey, Epoch};
 
 /// The Ed25519 half of the test release key, which decides the SLH-DSA half too: a release key
 /// is named by this seed here.
@@ -157,6 +161,64 @@ pub fn registration(device: &DeviceKey, public_key: [u8; 32], state: DeviceState
         certificate: device_cert(device, &public_key),
         state,
     }
+}
+
+/// What a frame made by hand is sealed as. Its range and `chain_after` follow from its blocks.
+#[derive(Clone, Copy)]
+pub struct SealAs {
+    pub device: DeviceKey,
+    pub epoch: Epoch,
+    pub class: Class,
+    pub first_seq: u64,
+    pub chain_before: ChainHash,
+}
+
+/// `blocks` as one uncompressed frame signed by `signer`, its outer fields those of its header,
+/// its cursor at its start, and its check taken.
+pub fn frame_of(signer: &KeySigner, seal_as: &SealAs, blocks: &[Block]) -> Frame {
+    let mut next = seal_as.first_seq;
+    let mut sealed = Vec::new();
+    for block in blocks {
+        let mut encoded = Vec::new();
+        block
+            .encode(&mut encoded)
+            .expect("a block the format allows");
+        sealed.push(SealedBlock {
+            first_seq: next,
+            count: block.record_count(),
+            encoded,
+        });
+        next += u64::from(block.record_count());
+    }
+    let mut boot_ids: Vec<u32> = blocks.iter().map(|b| b.boot_id).collect();
+    boot_ids.sort_unstable();
+    boot_ids.dedup();
+    let header = FrameHeader {
+        device_id: seal_as.device,
+        epoch: seal_as.epoch,
+        class: seal_as.class,
+        first_seq: seal_as.first_seq,
+        end_seq: next,
+        chain_before: seal_as.chain_before,
+        chain_after: seal_as.chain_before,
+        compression: Compression::None,
+        boot_ids,
+    };
+    let frame = seal(&header, &sealed, signer).expect("a frame the format allows");
+    let chain_after = sealed.iter().fold(seal_as.chain_before, |chain, b| {
+        let hash = block_hash(&b.encoded);
+        chain_hash(&chain, b.first_seq, b.count, &hash)
+    });
+    Frame {
+        class: seal_as.class as u32,
+        first_seq: seal_as.first_seq,
+        end_seq: next,
+        cursor_seq: Some(seal_as.first_seq),
+        chain_after: chain_after.to_vec(),
+        frame,
+        check: Vec::new(),
+    }
+    .with_check()
 }
 
 /// What a manifest for `body` says: the test hardware, protocols 1 and 2, never stale.
