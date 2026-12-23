@@ -237,6 +237,11 @@ Expected: `everything` fails seed 11 only; `storage` fails seeds 872, 917 and 11
 Run: `nix develop -c cargo nextest run -p sl-hunt`
 Expected: all pass; `#[ignore]`d tests are those ignored in v2.
 
+> **Amended 2026-12-23 (#162).** Three things beyond the copy.
+> - A profile's number is part of its seeds, so with the decoder's profile gone `Credit` is numbered 9 by hand: `credit`, `server-identity` and `control` keep the scenarios they had.
+> - `plants/`: the patches are made again for this code, two of the four no longer applied in v2 either. `plants/check.sh` copies this workspace, gives the control and the plants a target directory each (sharing one, cargo ran one tree's build for another's, and a planted bug hid another), and takes `PrematureTrim` too for `resume-from-sent`, which is how that bug shows since a batch states its cursor.
+> - The root `Cargo.toml` optimises, in dev, the crates the hunt's tests drive, as Task 2 Step 3 planned if the simulator's tests were slow: they were not, the hunt's are.
+
 - [ ] **Step 5: The CI job**
 
 In `scripts/ci-checks.sh`, after `verifier()`:
