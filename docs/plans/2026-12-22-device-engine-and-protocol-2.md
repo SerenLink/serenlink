@@ -2080,6 +2080,13 @@ pub fn next<S: Storage>(
 git add crates/sl-core && git commit -m "sl-core: the framer, from log records to a signed frame"
 ```
 
+> **Amended 2026-12-23 (#166).** The interface is as above. The code of Steps 2 and 3 differs in this:
+>
+> 1. *`Limits` above the format's count as the format's.* `plan` took them as given, so a device set too high planned frames that `seal` refuses, and its class stuck.
+> 2. *The plain frame is sealed first*, and again compressed only when compression is asked for. The frame sent is the same.
+> 3. *A block that `seal` refuses though its checksum holds* gives `StorageError::Io`, as in Step 3's code. The recorder writes none, and rot passes a CRC-32 once in 2^32. Until something notes such a record as lost, it holds its class back (#187).
+> 4. *Tests.* Beyond the steps: each limit at its edge, a boot that comes back, compression used only when smaller. The property over a real log also rots headers and trailers, rots while the upload runs, reopens the log, and takes limits below and above the format's.
+
 ---
 
 ### Task 8: The switch, 1 of 3: signed objects
