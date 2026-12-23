@@ -159,7 +159,7 @@ $H shrink --profile everything --seed 42 --differential --id DIFF-001
 | `MarkRegressed` | `committed_next` fell within one epoch, without a restore. The epoch is the server's: a gateway can commit one whose Welcome never went out |
 | `PrematureTrim` | a block left a device's readable log while no backup held it, and no gap ever declared it; the op kind is where it vanished |
 | `SilentLoss` | after the heal, a block is on neither server nor device and no gap declares it |
-| `Undelivered` | after the heal, a block is still on a device and not on the server. A block in a frame the server set aside in quarantine counts as delivered here and in `SilentLoss`: the server has the bytes |
+| `Undelivered` | after the heal, a block is still on a device and not on the server. A block in a frame of an earlier epoch that the server set aside in quarantine counts as delivered here and in `SilentLoss`: the server has the bytes. One in a frame of the current epoch does not: that frame should have been stored |
 | `UnexpectedAlert` | alerts in a scenario with no clone, corruption, restore, byzantine op or gateway crash. `Relay` and `ForgedServer` are deliberately not on that list: a scenario holding them stays quiet, so any alert they cause surfaces. In the control profile, also an artifact alert that no forged op, power cut or failed deferred apply explains |
 | `Diverged` | (`--differential` only) the two servers sent a device different bytes, or disagree about the oracle's verdict, marks, epochs, stored blocks or alerts |
 | `Panic` | something panicked; the detail is the message |
