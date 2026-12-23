@@ -440,9 +440,11 @@ fn parse_one(bytes: &[u8], kind: Kind, cap: usize) -> Result<CoseSign1, Refusal>
 /// The payload of a COSE_Sign1 before its signature is checked: for the holder of an object
 /// it issued itself, or checked when it took it. Never act on it for one a peer sent.
 pub fn payload_one_unverified(bytes: &[u8], kind: Kind, cap: usize) -> Result<Vec<u8>, Refusal> {
-    parse_one(bytes, kind, cap)?
-        .payload
-        .ok_or(Refusal::Malformed)
+    let s = parse_one(bytes, kind, cap)?;
+    if s.signature.len() != 64 {
+        return Err(Refusal::BadSignature);
+    }
+    s.payload.ok_or(Refusal::Malformed)
 }
 
 pub fn open_one(
