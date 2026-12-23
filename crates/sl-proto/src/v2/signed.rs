@@ -418,12 +418,8 @@ pub fn seal_one(kind: Kind, payload: Vec<u8>, signer: &dyn Signer) -> Vec<u8> {
         .expect("encoding a COSE_Sign1 cannot fail")
 }
 
-pub fn open_one(
-    bytes: &[u8],
-    kind: Kind,
-    cap: usize,
-    public: &[u8; 32],
-) -> Result<Vec<u8>, Refusal> {
+/// A COSE_Sign1 of `kind` in the one form it is written in, its signature not checked.
+fn parse_one(bytes: &[u8], kind: Kind, cap: usize) -> Result<CoseSign1, Refusal> {
     if bytes.len() > cap {
         return Err(Refusal::TooLarge);
     }
@@ -438,7 +434,25 @@ pub fn open_one(
     if h.alg.as_ref().and_then(Alg::from_cose) != Some(Alg::Ed25519) {
         return Err(Refusal::UnknownAlgorithm);
     }
-    if h.key_id.as_slice() != &alg::kid(&[&public[..]])[..] {
+    Ok(s)
+}
+
+/// The payload of a COSE_Sign1 before its signature is checked: for the holder of an object
+/// it issued itself, or checked when it took it. Never act on it for one a peer sent.
+pub fn payload_one_unverified(bytes: &[u8], kind: Kind, cap: usize) -> Result<Vec<u8>, Refusal> {
+    parse_one(bytes, kind, cap)?
+        .payload
+        .ok_or(Refusal::Malformed)
+}
+
+pub fn open_one(
+    bytes: &[u8],
+    kind: Kind,
+    cap: usize,
+    public: &[u8; 32],
+) -> Result<Vec<u8>, Refusal> {
+    let s = parse_one(bytes, kind, cap)?;
+    if s.protected.header.key_id.as_slice() != &alg::kid(&[&public[..]])[..] {
         return Err(Refusal::BadSignature);
     }
     if !alg::verify_ed25519(public, &s.tbs_data(b""), &s.signature) {
