@@ -18,6 +18,8 @@ pub struct World<S: ProtocolServer = RefServer> {
     links: Vec<Option<SessionId>>,
     /// Connections opened so far, so each gets its own channel binding.
     connections: u64,
+    /// What the server has sent, once `record_sent` asks for it.
+    sent: Option<Vec<Vec<u8>>>,
 }
 
 /// Send a message across the link as bytes, as a socket would.
@@ -41,11 +43,32 @@ impl<S: NewServer> World<S> {
             links: vec![None; boats.len()],
             boats,
             connections: 0,
+            sent: None,
         }
     }
 }
 
 impl<S: ProtocolServer> World<S> {
+    /// Keep every message the server sends from now on, as the bytes it sends.
+    pub fn record_sent(&mut self) {
+        self.sent = Some(Vec::new());
+    }
+
+    /// What the server has sent since `record_sent`, in order, over every link. Where it closed
+    /// a session there is an empty message.
+    pub fn sent(&self) -> &[Vec<u8>] {
+        self.sent.as_deref().unwrap_or_default()
+    }
+
+    fn note_sent(&mut self, out: &[Envelope], close: bool) {
+        if let Some(sent) = &mut self.sent {
+            sent.extend(out.iter().map(Envelope::encode_to_vec));
+            if close {
+                sent.push(Vec::new());
+            }
+        }
+    }
+
     /// Add a boat without registering it, for a device that shares another's identity.
     pub fn add_unregistered(&mut self, boat: Boat) -> usize {
         self.boats.push(boat);
@@ -84,6 +107,7 @@ impl<S: ProtocolServer> World<S> {
     pub fn deliver_deferred(&mut self) -> Vec<(usize, Envelope)> {
         let mut delivered = Vec::new();
         for deferred in self.server.take_deferred() {
+            self.note_sent(&deferred.out, deferred.close);
             let Some(i) = self
                 .links
                 .iter()
@@ -132,6 +156,7 @@ impl<S: ProtocolServer> World<S> {
     /// The server finishes a backup and tells connected boats.
     pub fn backup(&mut self) {
         for (sid, ack) in self.server.advance_backup() {
+            self.note_sent(std::slice::from_ref(&ack), false);
             if let Some(i) = self.links.iter().position(|link| *link == Some(sid)) {
                 let out = self.boats[i].receive(over_the_wire(ack));
                 self.exchange(i, out);
@@ -199,6 +224,7 @@ impl<S: ProtocolServer> World<S> {
                 continue;
             };
             let reply = self.server.on_message(sid, over_the_wire(msg));
+            self.note_sent(&reply.out, reply.close);
             for answer in reply.out {
                 let stop = cut(&answer);
                 to_server.extend(self.boats[i].receive(over_the_wire(answer)));
