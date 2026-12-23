@@ -1,7 +1,7 @@
 //! Types the gateway shares with the reference server and the simulator. Only data lives
 //! here: the reference server keeps its own logic and constants, so the two stay independent
 //! statements of the protocol.
-use sl_proto::artifact::{ArtifactKind, Outcome, Reason};
+use sl_proto::artifact::{ArtifactKind, Outcome};
 use sl_proto::block::Block;
 use sl_proto::ids::Class;
 use sl_proto::wire::Envelope;
@@ -51,7 +51,8 @@ pub enum Alert {
         kind: ArtifactKind,
         version: u32,
         outcome: Outcome,
-        reason: Reason,
+        /// As the device sent it: see `store::ArtifactReport`.
+        reason: u32,
     },
 }
 

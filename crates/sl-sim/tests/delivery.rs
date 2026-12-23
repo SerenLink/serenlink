@@ -6,6 +6,7 @@ use sl_proto::block::{Block, block_hash};
 use sl_proto::ids::Class;
 use sl_proto::value::Value;
 use sl_proto::wire::{Body, DeviceState, Envelope};
+use sl_server_core::test_identity;
 use sl_sim::boat::{Boat, HOSTNAME};
 use sl_sim::refserver::Alert;
 use sl_sim::server::{Fault, NewServer, ProtocolServer};
@@ -381,7 +382,8 @@ fn a_boat_within_its_credit_is_never_closed_while_credit_is_on_the_wire<S: NewSe
     }
     let mut gw = S::with_grant(HOSTNAME, [1_024; 3]);
     let mut boat = Boat::new(4, 16 << 20);
-    gw.register(boat.device_id, boat.public_key(), DeviceState::Active);
+    let reg = test_identity::registration(&boat.device_id, boat.public_key(), DeviceState::Active);
+    gw.register(boat.device_id, reg);
     boat.run(600);
     boat.flush();
     let sid = gw.connect(sl_sim::TEST_BINDING);

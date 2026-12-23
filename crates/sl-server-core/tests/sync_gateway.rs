@@ -4,15 +4,15 @@ use sl_server_core::mem_store::MemStore;
 use sl_server_core::test_identity;
 use std::borrow::Cow;
 
-use sl_proto::artifact::{ArtifactKind, Manifest};
+use sl_proto::artifact::ArtifactKind;
 use sl_proto::auth::{KeySigner, Signer, auth_message};
 use sl_proto::block::{Block, block_hash, chain_hash};
 use sl_proto::ids::Class;
 use sl_proto::value::Value;
 use sl_proto::wire::{Auth, Batch, Body, Cursor, DeviceState, Envelope, Hello, Welcome};
 use sl_server_core::store::{
-    Archived, ArtifactReport, ArtifactSet, CommitRequest, CommitResult, DeviceRecord, Store,
-    StoreError, TestStore,
+    Archived, ArtifactReport, CommitRequest, CommitResult, DeviceRecord, Fleet, Registration,
+    Store, StoreError, TestStore,
 };
 use sl_server_core::sync_gateway::{CommitFault, SyncGateway, Witness};
 use sl_server_core::types::{Alert, DeviceKey, Epoch, Lsn, Reply, SessionId, StoredBlock};
@@ -33,13 +33,8 @@ struct Probe {
 }
 
 impl Store for Probe {
-    fn register(
-        &mut self,
-        device: DeviceKey,
-        public_key: [u8; 32],
-        state: DeviceState,
-    ) -> Result<(), StoreError> {
-        self.inner.register(device, public_key, state)
+    fn register(&mut self, device: DeviceKey, reg: Registration) -> Result<(), StoreError> {
+        self.inner.register(device, reg)
     }
     fn set_state(&mut self, device: &DeviceKey, state: DeviceState) -> Result<(), StoreError> {
         self.inner.set_state(device, state)
@@ -78,7 +73,7 @@ impl Store for Probe {
     fn record_report(&mut self, report: &ArtifactReport) -> Result<(), StoreError> {
         self.inner.record_report(report)
     }
-    fn fleet(&mut self) -> Result<ArtifactSet, StoreError> {
+    fn fleet(&mut self) -> Result<Fleet, StoreError> {
         self.inner.fleet()
     }
 }
@@ -113,11 +108,16 @@ impl TestStore for Probe {
         self.inner.archive_since(after)
     }
 
-    fn publish(&mut self, manifest: &Manifest, body: &[u8]) -> Result<(), StoreError> {
-        self.inner.publish(manifest, body)
+    fn publish(&mut self, signed: &[u8], body: &[u8]) -> Result<(), StoreError> {
+        self.inner.publish(signed, body)
     }
-    fn set_fleet(&mut self, kind: ArtifactKind, version: Option<u32>) -> Result<(), StoreError> {
-        self.inner.set_fleet(kind, version)
+    fn set_fleet(
+        &mut self,
+        kind: ArtifactKind,
+        hardware_id: &str,
+        version: Option<u32>,
+    ) -> Result<(), StoreError> {
+        self.inner.set_fleet(kind, hardware_id, version)
     }
     fn set_device_artifact(
         &mut self,
@@ -143,8 +143,11 @@ fn gateway_with(config: Config, witness: Witness) -> Gateway {
         Box::new(CounterEntropy::default()),
         witness,
     );
-    g.register(DEVICE, signer().public_key(), DeviceState::Active)
-        .unwrap();
+    g.register(
+        DEVICE,
+        test_identity::registration(&DEVICE, signer().public_key(), DeviceState::Active),
+    )
+    .unwrap();
     g
 }
 
@@ -648,8 +651,11 @@ fn a_failed_backup_restarts_the_process_as_a_crash_that_keeps_its_commits() {
     // Held commits land, messages waiting for the dead sessions are dropped, and nothing is
     // applied again when the ticks that would have released them pass.
     let mut g = gateway(Witness::Snapshot);
-    g.register(OTHER, signer().public_key(), DeviceState::Active)
-        .unwrap();
+    g.register(
+        OTHER,
+        test_identity::registration(&OTHER, signer().public_key(), DeviceState::Active),
+    )
+    .unwrap();
     let (sid, out) = handshake(&mut g, &[], [0; 3]);
     let epoch = welcome_of(&out).epoch;
     g.delay_commits(1);
@@ -729,8 +735,11 @@ fn messages_held_for_a_session_go_out_ahead_of_its_newer_ones() {
 fn a_fault_lands_on_the_held_round_it_names_and_no_other() {
     for fault in [CommitFault::Device(OTHER), CommitFault::Group] {
         let mut g = gateway(Witness::Snapshot);
-        g.register(OTHER, signer().public_key(), DeviceState::Active)
-            .unwrap();
+        g.register(
+            OTHER,
+            test_identity::registration(&OTHER, signer().public_key(), DeviceState::Active),
+        )
+        .unwrap();
         let (a, _) = handshake_as(&mut g, DEVICE, &[], [0; 3]);
         let (b, _) = handshake_as(&mut g, OTHER, &[], [0; 3]);
         g.delay_commits(1);
@@ -798,8 +807,11 @@ fn registering_an_id_cached_as_unknown_lets_its_next_hello_load_and_be_welcomed(
     let sid2 = g.connect([0xB1; 32]);
     g.on_message(sid2, hello_as(OTHER, &[], [0; 3]));
     assert_eq!(g.store().loads, loads);
-    g.register(OTHER, signer().public_key(), DeviceState::Active)
-        .unwrap();
+    g.register(
+        OTHER,
+        test_identity::registration(&OTHER, signer().public_key(), DeviceState::Active),
+    )
+    .unwrap();
     let (_, out) = handshake_as(&mut g, OTHER, &[], [0; 3]);
     assert_eq!(
         g.store().loads,
@@ -813,8 +825,11 @@ fn registering_an_id_cached_as_unknown_lets_its_next_hello_load_and_be_welcomed(
 fn registering_another_device_does_not_close_a_live_session() {
     let mut g = gateway(Witness::Never);
     let (sid, _) = handshake(&mut g, &[], [0; 3]);
-    g.register(OTHER, signer().public_key(), DeviceState::Active)
-        .unwrap();
+    g.register(
+        OTHER,
+        test_identity::registration(&OTHER, signer().public_key(), DeviceState::Active),
+    )
+    .unwrap();
     let reply = send(&mut g, sid, batch(START, Class::P0, 0, 1));
     assert!(!reply.close);
     assert_eq!(acks(&reply.out), [(0, 1, 0)]);

@@ -8,11 +8,11 @@
 //! executor), and acknowledged only once what it covers has *committed*.
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use sl_proto::artifact::{self, ArtifactKind, MAX_CHUNK, Manifest, Reason};
+use sl_proto::artifact::{self, ArtifactKind, MAX_CHUNK};
 use sl_proto::auth::{auth_message, verify};
 use sl_proto::block::chain_hash;
-use sl_proto::identity::ServerIdentity;
 use sl_proto::ids::Class;
+use sl_proto::v2::identity::ServerIdentity;
 use sl_proto::wire::{
     Ack, Body, Challenge, Chunk, Credit, DeviceState, Envelope, Fetch, Hello, Mark, Offer,
     PROTOCOL_VERSION, Report, Welcome,
@@ -24,7 +24,7 @@ use crate::entropy::Entropy;
 use crate::limits::{DamageLedger, EpochLedger, Limits};
 use crate::store::{
     ArtifactReport, ArtifactSet, BatchRow, BatchStatus, ClassRecord, CommitId, CommitKind,
-    CommitRequest, CommitResult, DeviceRecord, EpochReason, Outcome, StoreError,
+    CommitRequest, CommitResult, DeviceRecord, EpochReason, Fleet, Outcome, Published, StoreError,
 };
 use crate::types::{Alert, DeviceKey, Epoch, Lsn, SessionId};
 
@@ -61,9 +61,9 @@ pub struct Config {
     /// backup mark is ever taken, so committed ends are not queued for one, and a queue that
     /// would never empty does not keep a device from being dropped.
     pub backups_witnessed: bool,
-    /// The fleet default of each release kind that has one, as the store held it at start;
-    /// `Core::on_fleet` keeps it current. Empty in both constructors.
-    pub fleet: ArtifactSet,
+    /// The fleet defaults, as the store held them at start; `Core::on_fleet` keeps them
+    /// current. Empty in both constructors.
+    pub fleet: Fleet,
 }
 
 impl Config {
@@ -78,7 +78,7 @@ impl Config {
             idle_evict_ms: Some(3_600_000),
             commit_ids: (1, 1),
             backups_witnessed: true,
-            fleet: ArtifactSet::new(),
+            fleet: Fleet::new(),
         }
     }
 
@@ -95,7 +95,7 @@ impl Config {
             idle_evict_ms: Some(0),
             commit_ids: (1, 1),
             backups_witnessed: true,
-            fleet: ArtifactSet::new(),
+            fleet: Fleet::new(),
         }
     }
 }
@@ -213,6 +213,8 @@ enum InFlight {
 
 struct Device {
     public_key: [u8; 32],
+    /// What every manifest it is offered must name.
+    hardware_id: String,
     state: DeviceState,
     epoch: Option<Epoch>,
     retired: bool,
@@ -230,7 +232,7 @@ struct Device {
     reregistered: bool,
     /// When a session of the device last did something, or ended.
     last_active_ms: u64,
-    /// Its pins (release kinds) and its configuration.
+    /// Its pins.
     artifacts: ArtifactSet,
 }
 
@@ -238,6 +240,7 @@ impl Device {
     fn from_record(rec: DeviceRecord, now_ms: u64, witnessed: bool) -> Self {
         Self {
             public_key: rec.public_key,
+            hardware_id: rec.hardware_id,
             state: rec.state,
             epoch: rec.epoch,
             retired: rec.retired,
@@ -762,16 +765,18 @@ impl Core {
         }
     }
 
-    /// The fleet default of `kind` changed (`None`: it has none now). Every active session
-    /// whose offer this changes is offered again.
-    pub fn on_fleet(&mut self, kind: ArtifactKind, manifest: Option<Manifest>) {
-        // Configuration is per device and has no fleet default.
-        if !kind.is_release() {
-            return;
-        }
-        match manifest {
-            Some(m) => self.config.fleet.insert(kind, m),
-            None => self.config.fleet.remove(&kind),
+    /// The fleet default of `kind` for `hardware_id` changed (`None`: it has none now). Every
+    /// active session whose offer this changes is offered again.
+    pub fn on_fleet(
+        &mut self,
+        kind: ArtifactKind,
+        hardware_id: &str,
+        published: Option<Published>,
+    ) {
+        let key = (kind, hardware_id.to_string());
+        match published {
+            Some(p) => self.config.fleet.insert(key, p),
+            None => self.config.fleet.remove(&key),
         };
         let active: Vec<SessionId> = self
             .sessions
@@ -784,7 +789,7 @@ impl Core {
         }
     }
 
-    /// The device's pins or configuration changed: `artifacts` is the whole set as the store
+    /// The device's pins changed: `artifacts` is the whole set as the store
     /// now holds it. A device being loaded takes it over the record the load returns (the
     /// load may have read the store before the change); one not cached reads it at its load.
     pub fn on_device_artifacts(&mut self, device: &DeviceKey, artifacts: ArtifactSet) {
@@ -813,7 +818,12 @@ impl Core {
         let Some(dev) = self.devices.get(&active.device) else {
             return;
         };
-        let now = wanted(&dev.artifacts, &self.config.fleet, &active.versions);
+        let now = wanted(
+            &dev.artifacts,
+            &self.config.fleet,
+            &dev.hardware_id,
+            &active.versions,
+        );
         if now == active.offered {
             return;
         }
@@ -1233,7 +1243,12 @@ impl Core {
             }
         }
         // The first Offer only if there is something in it.
-        let offered = wanted(&dev.artifacts, &self.config.fleet, &versions);
+        let offered = wanted(
+            &dev.artifacts,
+            &self.config.fleet,
+            &dev.hardware_id,
+            &versions,
+        );
         if !offered.is_empty() {
             self.out.push(Output::Send(sid, offer(&offered)));
         }
@@ -1275,7 +1290,7 @@ impl Core {
             return self.close(sid);
         }
         let offered = ArtifactKind::from_u32(fetch.kind)
-            .and_then(|kind| active.offered.get(&kind).map(|m| (kind, m)))
+            .and_then(|kind| active.offered.get(&kind).map(|p| (kind, &p.manifest)))
             .filter(|(_, m)| m.version == fetch.version);
         let Some((kind, m)) = offered else {
             // Not offered, or no longer: an empty chunk says so.
@@ -1289,10 +1304,10 @@ impl Core {
                 .push(Output::Send(sid, Envelope::of(Body::Chunk(chunk))));
             return self.set_phase(sid, Phase::Active(active));
         };
-        // A manifest the store published always has a 32-byte hash.
-        let (Some(sha256), true) = (m.sha(), fetch.offset < m.size) else {
+        if fetch.offset >= m.size {
             return self.close(sid);
-        };
+        }
+        let sha256 = m.sha256;
         let len = (m.size - fetch.offset).min(MAX_CHUNK as u64) as u32;
         active.fetching = Some((kind, fetch.version, fetch.offset));
         self.out.push(Output::ReadChunk {
@@ -1316,7 +1331,6 @@ impl Core {
             return self.close(sid);
         };
         let device = active.device;
-        let reason = Reason::from_u32(report.reason).unwrap_or(Reason::None);
         // What the device says it applied it runs: later Offers this session are filtered by
         // it, so a pin cleared back to an older fleet default offers nothing older. It sends no
         // Offer of its own; the next re-offer uses it.
@@ -1329,7 +1343,7 @@ impl Core {
             kind,
             version: report.version,
             outcome,
-            reason,
+            reason: report.reason,
             at_ms: self.now_ms,
         }));
         if matches!(
@@ -1341,7 +1355,7 @@ impl Core {
                 kind,
                 version: report.version,
                 outcome,
-                reason,
+                reason: report.reason,
             }));
         }
         self.set_phase(sid, Phase::Active(active));
@@ -1818,16 +1832,21 @@ fn hello_versions(hello: &Hello) -> [u32; 4] {
     })
 }
 
-/// What a device is offered: per release kind its pin, else the fleet's default; its
-/// configuration; each only if newer than what it runs.
-fn wanted(artifacts: &ArtifactSet, fleet: &ArtifactSet, versions: &[u32; 4]) -> ArtifactSet {
+/// What a device is offered of each kind: its pin, else the fleet's default for its hardware;
+/// only if newer than what it runs.
+fn wanted(
+    pins: &ArtifactSet,
+    fleet: &Fleet,
+    hardware_id: &str,
+    versions: &[u32; 4],
+) -> ArtifactSet {
     ArtifactKind::ALL
         .into_iter()
         .filter_map(|kind| {
-            let m = artifacts
+            let p = pins
                 .get(&kind)
-                .or_else(|| kind.is_release().then(|| fleet.get(&kind)).flatten())?;
-            (m.version > versions[kind.index()]).then(|| (kind, m.clone()))
+                .or_else(|| fleet.get(&(kind, hardware_id.to_string())))?;
+            (p.manifest.version > versions[kind.index()]).then(|| (kind, p.clone()))
         })
         .collect()
 }
@@ -1835,8 +1854,7 @@ fn wanted(artifacts: &ArtifactSet, fleet: &ArtifactSet, versions: &[u32; 4]) -> 
 /// An Offer of `set`, in kind order.
 fn offer(set: &ArtifactSet) -> Envelope {
     Envelope::of(Body::Offer(Offer {
-        manifests: set.values().cloned().collect(),
-        ..Default::default()
+        signed: set.values().map(|p| p.signed.clone()).collect(),
     }))
 }
 

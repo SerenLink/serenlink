@@ -75,7 +75,6 @@ fn vectors() -> Vec<(&'static str, Body)> {
             "floor-offer",
             Body::Offer(Offer {
                 signed: vec![vec![1, 2], vec![3]],
-                ..Default::default()
             }),
         ),
         (

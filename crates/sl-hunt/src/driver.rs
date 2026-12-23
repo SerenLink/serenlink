@@ -6,20 +6,22 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use prost::Message;
 use sha2::{Digest, Sha256};
 use sl_core::session::Phase;
-use sl_proto::artifact::{ArtifactKind, MAX_CHUNK, Manifest, Reason, verify_manifest};
-use sl_proto::auth::{KeySigner, Signer as _};
+use sl_proto::artifact::{ArtifactKind, MAX_CHUNK};
 use sl_proto::ids::Class;
-use sl_proto::trust::{ReleaseKey, SignedTrustStore, TrustStore};
+use sl_proto::v2::manifest::Manifest;
+use sl_proto::v2::refusal::Refusal;
 use sl_proto::wire::{
-    Body, Challenge, Chunk, DeviceState, Envelope, Mark, Offer, PROTOCOL_VERSION, Welcome,
+    Body, Challenge, Chunk, DeviceState, Envelope, Mark, PROTOCOL_VERSION, Welcome,
 };
-use sl_server_core::test_identity::{self, RELEASE_KEY_ID, RELEASE_SEED, ROGUE_SEED, SERIAL};
+use sl_server_core::test_identity::{self, HARDWARE_ID, RELEASE_SEED, ROGUE_SEED};
 use sl_sim::gateway::SimGateway;
 use sl_sim::refserver::RefServer;
 use sl_sim::refserver::SessionId;
 use sl_sim::server::{Fault, NewServer, ProtocolServer};
 
-use crate::device::{HOSTNAME, HuntDevice};
+use crate::device::{
+    HOSTNAME, HuntDevice, is_unverified, manifests, read_manifest, verify_manifest,
+};
 use crate::link::Link;
 use crate::op::{Dir, MAX_DEVICES, Op, Profile, Scenario};
 use crate::oracle::{DevKey, DeviceView, Event, Expected, Failure, Invariant, Oracle, Snapshot};
@@ -38,19 +40,17 @@ pub const RELEASE_KINDS: [ArtifactKind; 3] = [
 ];
 /// The kinds `Rotate` signs with the new key, by `kind % 2`.
 pub const ROTATED_KINDS: [ArtifactKind; 2] = [ArtifactKind::Tables, ArtifactKind::Firmware];
-/// The release key `Rotate` adds: its id, and the seed of its signing key.
-pub const ROTATED_KEY_ID: u32 = 2;
+/// The release key `Rotate` adds.
 pub const ROTATED_SEED: [u8; 32] = [0x72; 32];
 
-/// The newest version the driver published of each kind: by `ArtifactKind::index` for the
-/// release kinds, by device id for configuration. Zero for none.
+/// What the ops made the server publish and offer.
 #[derive(Default)]
 struct Published {
-    release: [u32; 4],
-    config: BTreeMap<DevKey, u32>,
-    /// What the ops made the fleet default of each release kind, by `ArtifactKind::index`.
+    /// The newest version of each kind, by `ArtifactKind::index`. Zero for none.
+    newest: [u32; 4],
+    /// The fleet default of each kind, by `ArtifactKind::index`.
     fleet: [Option<u32>; 4],
-    /// What the ops pinned per device id and release kind, and each configuration set.
+    /// What the ops pinned per device id and kind.
     pins: BTreeMap<(DevKey, ArtifactKind), u32>,
     /// A `Rotate` has run: every trust store published from then on holds key 2.
     rotated: bool,
@@ -58,7 +58,7 @@ struct Published {
 
 impl Published {
     /// What the ops say a device running `running` (by `ArtifactKind::index`) is offered:
-    /// per kind its pin or configuration, else (release kinds) the fleet default, if newer.
+    /// per kind its pin, else the fleet default, if newer.
     fn intended(&self, device: &DevKey, running: [u32; 4]) -> Vec<(u32, u32)> {
         ArtifactKind::ALL
             .into_iter()
@@ -74,13 +74,17 @@ impl Published {
     }
 }
 
-/// A body for `kind` version `version` (and `device_id`, for a configuration): `size_kb` KiB
-/// and a little more, never empty, different for every version.
-fn artifact_body(kind: ArtifactKind, version: u32, device_id: &[u8], size_kb: u32) -> Vec<u8> {
-    let len = size_kb as usize * 1024 + 100 + version as usize % 97;
-    let salt =
-        (kind as u32) << 24 ^ version ^ u32::from(device_id.first().copied().unwrap_or(0)) << 16;
-    (0..len as u32)
+/// Hardware no device of the hunt is.
+const OTHER_HARDWARE: &str = "sl-other";
+
+/// The body of `kind` version `version`: up to 47 KiB and a little more, never empty, different
+/// for every version. It depends on nothing else, so that a manifest signed for one scenario is
+/// found again by the next: signing takes over a second.
+fn artifact_body(kind: ArtifactKind, version: u32) -> Vec<u8> {
+    // Version 2, the first most scenarios publish, is 40 KiB: three chunks.
+    let len = (version * 20 % 48) * 1024 + 100 + version % 97;
+    let salt = (kind as u32) << 24 ^ version;
+    (0..len)
         .map(|i| (i.wrapping_mul(2_654_435_761) ^ salt).to_le_bytes()[1])
         .collect()
 }
@@ -276,9 +280,8 @@ fn describe(msg: &Envelope) -> String {
         Some(Body::Credit(c)) => format!("Credit(class {} {} bytes)", c.class, c.bytes),
         Some(Body::Offer(o)) => format!(
             "Offer({:?})",
-            o.manifests
-                .iter()
-                .map(|m| (m.kind, m.version))
+            manifests(o)
+                .map(|m| (m.kind as u32, m.version))
                 .collect::<Vec<_>>()
         ),
         Some(Body::Fetch(f)) => format!(
@@ -324,7 +327,9 @@ impl<S: ProtocolServer> Driver<S> {
             .map(|i| HuntDevice::new(i, capacity, zstd))
             .collect();
         for d in &devices {
-            server.register(d.device_id, d.public_key(), DeviceState::Active);
+            let reg =
+                test_identity::registration(&d.device_id, d.public_key(), DeviceState::Active);
+            server.register(d.device_id, reg);
         }
         Self {
             server,
@@ -409,10 +414,10 @@ impl<S: ProtocolServer> Driver<S> {
             self.route_deferred();
             self.sync_links();
             for d in &mut self.devices {
-                for (kind, version) in std::mem::take(&mut d.explained) {
+                for (kind, version, reason) in std::mem::take(&mut d.explained) {
                     self.events.push(Event::Expect {
                         device_id: d.device_id,
-                        why: Expected::Refused(kind, version, Reason::Signature),
+                        why: Expected::Refused(kind, version, reason),
                     });
                 }
             }
@@ -538,12 +543,12 @@ impl<S: ProtocolServer> Driver<S> {
             } if valid(dev, self) => self.slow_read(dev, rounds, release),
             Op::Relay { dev } if valid(dev, self) => self.relay(dev),
             Op::ForgedServer { dev } if valid(dev, self) => self.forged_server(dev),
-            Op::Publish { dev, kind, size_kb } if valid(dev, self) => {
-                self.publish(dev, kind, size_kb)
+            Op::Publish { kind } => {
+                self.publish_signed(ArtifactKind::ALL[usize::from(kind) % 4], RELEASE_SEED);
             }
             Op::Fleet { kind, set } => {
                 let kind = RELEASE_KINDS[usize::from(kind) % 3];
-                match (set, self.published.release[kind.index()]) {
+                match (set, self.published.newest[kind.index()]) {
                     (false, _) => self.set_fleet(kind, None),
                     (true, 0) => {}
                     (true, v) => self.set_fleet(kind, Some(v)),
@@ -552,7 +557,7 @@ impl<S: ProtocolServer> Driver<S> {
             Op::Pin { dev, kind, set } if valid(dev, self) => {
                 let kind = RELEASE_KINDS[usize::from(kind) % 3];
                 let id = self.devices[dev].device_id;
-                match (set, self.published.release[kind.index()]) {
+                match (set, self.published.newest[kind.index()]) {
                     (false, _) => {
                         self.published.pins.remove(&(id, kind));
                         self.server.set_device_artifact(&id, kind, None);
@@ -565,13 +570,12 @@ impl<S: ProtocolServer> Driver<S> {
                 }
             }
             Op::ConfigSet { dev } if valid(dev, self) => {
-                let id = self.devices[dev].device_id;
-                if let Some(&v) = self.published.config.get(&id) {
-                    self.published
-                        .pins
-                        .insert((id, ArtifactKind::Configuration), v);
-                    self.server
-                        .set_device_artifact(&id, ArtifactKind::Configuration, Some(v));
+                let kind = ArtifactKind::Configuration;
+                let v = self.published.newest[kind.index()];
+                if v > 0 {
+                    let id = self.devices[dev].device_id;
+                    self.published.pins.insert((id, kind), v);
+                    self.server.set_device_artifact(&id, kind, Some(v));
                 }
             }
             Op::ForgeOffer { dev, how } if valid(dev, self) => self.forge_offer(dev, how),
@@ -583,211 +587,145 @@ impl<S: ProtocolServer> Driver<S> {
                 self.devices[dev].sink_mut().mem.set_defer(on)
             }
             Op::FinishDeferred { dev } if valid(dev, self) => self.finish_deferred(dev),
-            Op::Rotate { kind, size_kb } => self.rotate(kind, size_kb),
+            Op::Rotate { kind } => self.rotate(kind),
             _ => {}
         }
     }
 
-    /// Publish the next version of `ArtifactKind::ALL[kind % 4]`. Release kinds start at 2,
-    /// above what every device runs from the factory (and the baseline trust store's 1); a
-    /// configuration is `dev`'s and starts at 1. A trust store keeps the test release key, so
-    /// every manifest signed later still verifies under it.
-    fn publish(&mut self, dev: usize, kind: u8, size_kb: u32) {
-        let kind = ArtifactKind::ALL[usize::from(kind) % 4];
-        self.publish_signed(dev, kind, size_kb, (RELEASE_KEY_ID, RELEASE_SEED));
-    }
-
-    /// Publish the next version of `kind`, a release kind signed by release key `key` (its id
-    /// and seed), and return that version. A trust store is signed by key 1, and holds key 2
-    /// once a `Rotate` has run.
-    fn publish_signed(
-        &mut self,
-        dev: usize,
-        kind: ArtifactKind,
-        size_kb: u32,
-        key: (u32, [u8; 32]),
-    ) -> u32 {
+    /// Publish the next version of `kind`, signed by release key `signer`, and return it.
+    /// Versions start above what every device runs from the factory: 1 for configuration, 2 for
+    /// the rest. A trust store is always signed by the test release key and keeps it, so every
+    /// manifest signed later still verifies, and holds the rotated key once a `Rotate` has run.
+    fn publish_signed(&mut self, kind: ArtifactKind, signer: [u8; 32]) -> u32 {
+        let factory = u32::from(kind != ArtifactKind::Configuration);
+        let version = self.published.newest[kind.index()].max(factory) + 1;
+        self.published.newest[kind.index()] = version;
         let mut store = None;
-        let (manifest, body) = match kind {
-            ArtifactKind::Configuration => {
-                let id = self.devices[dev].device_id;
-                let version = self.published.config.get(&id).copied().unwrap_or(0) + 1;
-                self.published.config.insert(id, version);
-                let body = artifact_body(kind, version, &id, size_kb);
-                let manifest =
-                    Manifest::sign_config(&id, version, &body, &test_identity::identity(HOSTNAME));
-                (manifest, body)
-            }
-            _ => {
-                let version = self.published.release[kind.index()].max(1) + 1;
-                self.published.release[kind.index()] = version;
-                let body = if kind == ArtifactKind::Trust {
-                    let mut next = TrustStore {
-                        version,
-                        ..test_identity::trust()
-                    };
-                    if self.published.rotated {
-                        next.release_keys.push(ReleaseKey {
-                            id: ROTATED_KEY_ID,
-                            pubkey: KeySigner::from_seed(ROTATED_SEED).public_key().to_vec(),
-                        });
-                    }
-                    let signed = SignedTrustStore::sign(&next, RELEASE_KEY_ID, &RELEASE_SEED);
-                    store = Some(signed.body.clone());
-                    signed.to_bytes()
-                } else {
-                    artifact_body(kind, version, &[], size_kb)
-                };
-                let manifest = Manifest::sign_release(kind, version, &body, key.0, &key.1);
-                (manifest, body)
-            }
+        let body = if kind == ArtifactKind::Trust {
+            let keys: &[[u8; 32]] = if self.published.rotated {
+                &[RELEASE_SEED, ROTATED_SEED]
+            } else {
+                &[RELEASE_SEED]
+            };
+            let next = test_identity::store_of(version.into(), keys);
+            store = Some(next.to_payload());
+            test_identity::sign_store(&next, &[RELEASE_SEED])
+        } else {
+            artifact_body(kind, version)
         };
+        let manifest = test_identity::manifest_for(kind, version, &body);
+        let signed = test_identity::sign_manifest(&manifest, &[signer]);
         if self.trace {
             println!(
-                "    publish {kind:?} version {} ({} bytes)",
-                manifest.version,
+                "    publish {kind:?} version {version} ({} bytes)",
                 body.len()
             );
         }
-        let version = manifest.version;
+        self.server.publish(&signed, &body);
         self.events.push(Event::Published {
             kind,
             version,
-            device_id: manifest.device_id.clone(),
-            sha256: manifest
-                .sha()
-                .expect("a manifest made here has a 32-byte hash"),
+            signed,
+            sha256: manifest.sha256,
             store,
         });
-        self.server.publish(manifest, body);
         version
     }
 
-    /// The fleet default of release kind `kind` becomes `version`, or is dropped.
+    /// The fleet default of `kind` becomes `version`, or is dropped.
     fn set_fleet(&mut self, kind: ArtifactKind, version: Option<u32>) {
         self.published.fleet[kind.index()] = version;
-        self.server.set_fleet(kind, version);
+        self.server.set_fleet(kind, HARDWARE_ID, version);
     }
 
     /// A release-key rotation (`Op::Rotate`): a trust store adding key 2, then the next
     /// `ROTATED_KINDS[kind % 2]` signed by key 2, both made fleet defaults, the store first. A
     /// device offline through it is offered both at its next Hello, and must take both in that
     /// session; one online is offered the store, then both.
-    fn rotate(&mut self, kind: u8, size_kb: u32) {
+    fn rotate(&mut self, kind: u8) {
         self.published.rotated = true;
-        let store = self.publish_signed(0, ArtifactKind::Trust, 0, (RELEASE_KEY_ID, RELEASE_SEED));
+        let store = self.publish_signed(ArtifactKind::Trust, RELEASE_SEED);
         let kind = ROTATED_KINDS[usize::from(kind) % 2];
-        let version = self.publish_signed(0, kind, size_kb, (ROTATED_KEY_ID, ROTATED_SEED));
+        let version = self.publish_signed(kind, ROTATED_SEED);
         self.set_fleet(ArtifactKind::Trust, Some(store));
         self.set_fleet(kind, Some(version));
     }
 
     /// A byzantine server's Offer, at the head of the down queue and taken at once by an active
     /// device: the last genuine offer, and one manifest the device must
-    /// refuse, for `ArtifactKind::ALL[how / 4 % 4]`: signed by a key no store trusts, one
-    /// version older than it runs (validly signed; a forged one where nothing is older),
-    /// another device's configuration, or a configuration or trust store over its size limit.
+    /// refuse, for `ArtifactKind::ALL[how / 4 % 4]`: signed by a key no store holds, one
+    /// version older than it runs (validly signed; a forged one where nothing is older), for
+    /// other hardware, or a configuration or trust store over its size limit. Bodies depend on
+    /// kind and version alone, as `artifact_body`'s do and for its reason.
     fn forge_offer(&mut self, i: usize, how: u8) {
         if !self.links[i].is_open() {
             return;
         }
         let d = &self.devices[i];
-        let id = d.device_id;
         let kind = ArtifactKind::ALL[usize::from(how / 4) % 4];
-        let identity = test_identity::identity(HOSTNAME);
-        let rogue = test_identity::identity_with(SERIAL, &[HOSTNAME], &ROGUE_SEED);
-        // A body for a forged manifest of `kind`: a trust store is one, signed by the rogue key.
-        let body_for = |kind: ArtifactKind, version: u32| {
-            if kind == ArtifactKind::Trust {
-                let store = TrustStore {
-                    version,
-                    ..test_identity::trust()
-                };
-                SignedTrustStore::sign(&store, RELEASE_KEY_ID, &ROGUE_SEED).to_bytes()
-            } else {
-                vec![how; 64]
-            }
-        };
-        let sign = |kind: ArtifactKind, version: u32, body: Vec<u8>, seed: &[u8; 32]| {
-            let m = if kind.is_release() {
-                Manifest::sign_release(kind, version, &body, RELEASE_KEY_ID, seed)
-            } else if *seed == RELEASE_SEED {
-                Manifest::sign_config(&id, version, &body, &identity)
-            } else {
-                Manifest::sign_config(&id, version, &body, &rogue)
-            };
-            (m, body)
+        let newer = |kind: ArtifactKind| d.running(kind) + 1_000;
+        // A trust store the device would refuse too, were it ever to fetch it.
+        let body_for = |kind: ArtifactKind, version: u32| match kind {
+            ArtifactKind::Trust => test_identity::sign_store(
+                &test_identity::store_of(version.into(), &[RELEASE_SEED]),
+                &[ROGUE_SEED],
+            ),
+            _ => vec![version as u8; 64],
         };
         let forged_sig = || {
-            let v = d.running(kind) + 1_000;
-            sign(kind, v, body_for(kind, v), &ROGUE_SEED)
+            let body = body_for(kind, newer(kind));
+            let m = test_identity::manifest_for(kind, newer(kind), &body);
+            (Refusal::ThresholdNotMet, m, ROGUE_SEED, body)
         };
-        let (what, (forged, body)) = match how % 4 {
-            0 => ("forged signature", forged_sig()),
+        let (reason, m, signer, body) = match how % 4 {
+            0 => forged_sig(),
             1 => match d.running(kind).checked_sub(1) {
-                Some(older) => (
-                    "older version",
-                    sign(kind, older, body_for(kind, older), &RELEASE_SEED),
-                ),
-                None => ("forged signature", forged_sig()),
+                Some(older) => {
+                    let body = body_for(kind, older);
+                    let m = test_identity::manifest_for(kind, older, &body);
+                    (Refusal::NotNewer, m, RELEASE_SEED, body)
+                }
+                None => forged_sig(),
             },
             2 => {
-                let mut other = id;
-                other[15] ^= 0xff;
-                let v = d.running(ArtifactKind::Configuration) + 1_000;
-                let body = vec![how; 64];
-                (
-                    "another device's configuration",
-                    (Manifest::sign_config(&other, v, &body, &identity), body),
-                )
+                let body = body_for(kind, newer(kind));
+                let m = Manifest {
+                    hardware_id: OTHER_HARDWARE.into(),
+                    ..test_identity::manifest_for(kind, newer(kind), &body)
+                };
+                (Refusal::WrongHardware, m, RELEASE_SEED, body)
             }
             _ => {
                 let kind =
                     [ArtifactKind::Configuration, ArtifactKind::Trust][usize::from(how / 4) % 2];
-                let big = vec![how; kind.max_size() as usize + 1];
-                (
-                    "oversize",
-                    sign(kind, d.running(kind) + 1_000, big, &RELEASE_SEED),
-                )
+                let big = vec![0x5A; kind.max_size() as usize + 1];
+                let m = test_identity::manifest_for(kind, newer(kind), &big);
+                (Refusal::TooLarge, m, RELEASE_SEED, big)
             }
         };
         if self.trace {
             println!(
-                "    dev {i} <- forged Offer: {what}, kind {} version {}",
-                forged.kind, forged.version
+                "    dev {i} <- forged Offer: {:?} version {}, to refuse as {reason:?}",
+                m.kind, m.version
             );
         }
-        let reason = match what {
-            "forged signature" => Reason::Signature,
-            "older version" => Reason::NotNewer,
-            "another device's configuration" => Reason::WrongDevice,
-            _ => Reason::TooBig,
-        };
-        self.offer_forged(i, forged, body, reason);
+        let signed = test_identity::sign_manifest(&m, &[signer]);
+        self.offer_forged(i, signed, body, reason);
     }
 
-    /// A byzantine server offers device `i` the forged `manifest` beside the last genuine
+    /// A byzantine server offers device `i` the forged manifest `signed` beside the last genuine
     /// offer, as `send_forged` sends, and keeps `body` to serve if the device fetches it. The
     /// device must refuse it for `reason`, which the oracle then expects it to report.
-    pub fn offer_forged(&mut self, i: usize, manifest: Manifest, body: Vec<u8>, reason: Reason) {
-        if let Some(kind) = manifest.kind() {
-            self.events.push(Event::Expect {
-                device_id: self.devices[i].device_id,
-                why: Expected::Refused(kind, manifest.version, reason),
-            });
-        }
-        let mut manifests = self.links[i]
-            .offer
-            .as_ref()
-            .map(|o| o.manifests.clone())
-            .unwrap_or_default();
-        manifests.push(manifest.clone());
+    pub fn offer_forged(&mut self, i: usize, signed: Vec<u8>, body: Vec<u8>, reason: Refusal) {
+        let manifest = read_manifest(&signed).expect("a forgery the device can read");
+        self.events.push(Event::Expect {
+            device_id: self.devices[i].device_id,
+            why: Expected::Refused(manifest.kind, manifest.version, reason.code().into()),
+        });
+        let mut offer = self.links[i].offer.clone().unwrap_or_default();
+        offer.signed.push(signed);
         self.links[i].forged.push((manifest, body));
-        let msg = Envelope::of(Body::Offer(Offer {
-            manifests,
-            ..Default::default()
-        }));
-        self.send_forged(i, msg.encode_to_vec());
+        self.send_forged(i, Envelope::of(Body::Offer(offer)).encode_to_vec());
     }
 
     /// The byzantine server's answer to a Fetch of something it forged and the honest server
@@ -797,9 +735,9 @@ impl<S: ProtocolServer> Driver<S> {
         let Some(Body::Fetch(f)) = &msg.body else {
             return None;
         };
-        let matches = |m: &Manifest| m.kind == f.kind && m.version == f.version;
+        let matches = |m: &Manifest| m.kind as u32 == f.kind && m.version == f.version;
         let link = &self.links[i];
-        if link.offer.iter().flat_map(|o| &o.manifests).any(matches) {
+        if link.offer.iter().flat_map(manifests).any(|m| matches(&m)) {
             return None;
         }
         let (_, body) = link.forged.iter().rev().find(|(m, _)| matches(m))?;
@@ -859,8 +797,8 @@ impl<S: ProtocolServer> Driver<S> {
                 let size = self.links[i]
                     .offer
                     .iter()
-                    .flat_map(|o| &o.manifests)
-                    .find(|m| m.kind == f.kind && m.version == f.version)
+                    .flat_map(manifests)
+                    .find(|m| m.kind as u32 == f.kind && m.version == f.version)
                     .map_or(f.offset + 1024, |m| m.size);
                 let len = size.saturating_sub(f.offset).clamp(1, MAX_CHUNK as u64) as usize;
                 let chunk = Chunk {
@@ -927,10 +865,8 @@ impl<S: ProtocolServer> Driver<S> {
         let offer = self.links[i].offer.clone().unwrap_or_default();
         let d = &self.devices[i];
         // The servers' targeting, against what the ops asked for.
-        let offered: Vec<(u32, u32)> = offer
-            .manifests
-            .iter()
-            .map(|m| (m.kind, m.version))
+        let offered: Vec<(u32, u32)> = manifests(&offer)
+            .map(|m| (m.kind as u32, m.version))
             .collect();
         let intended = self
             .published
@@ -941,20 +877,21 @@ impl<S: ProtocolServer> Driver<S> {
             ));
             return;
         }
-        for m in &offer.manifests {
-            let Some(kind) = m.kind() else { continue };
+        for signed in &offer.signed {
+            let Some(m) = read_manifest(signed) else {
+                continue;
+            };
+            let kind = m.kind;
             // Signed by a key the device's store lacks, and no store it was offered adds it
             // (a pin or fleet default held an older store): it cannot run it.
-            if verify_manifest(m, d.trust_store(), &d.device_id)
-                .is_err_and(|e| e.reason() == Reason::Signature)
-            {
+            if verify_manifest(signed, d.trust_store()).is_err_and(is_unverified) {
                 continue;
             }
             let deferred = d
                 .sink()
                 .deferred
                 .iter()
-                .any(|x| x.kind() == Some(kind) && x.version == m.version);
+                .any(|x| x.kind == kind && x.version == m.version);
             if !deferred && d.running(kind) != m.version {
                 self.stuck = Some(format!(
                     "device {i} was offered {kind:?} version {} and runs {}",

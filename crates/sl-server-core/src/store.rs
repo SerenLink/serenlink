@@ -5,17 +5,39 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-use sl_proto::artifact::{self, ArtifactKind, Manifest, Reason};
+use sl_proto::artifact::{self, ArtifactKind};
 use sl_proto::ids::Class;
+use sl_proto::v2::manifest::Manifest;
 use sl_proto::wire::DeviceState;
 
 use crate::types::{DeviceKey, Epoch, Lsn, StoredBlock};
 
 pub type CommitId = u64;
 
-/// Artifacts by kind: a device's pins (release kinds) and its configuration, or the fleet
-/// defaults (release kinds only).
-pub type ArtifactSet = BTreeMap<ArtifactKind, Manifest>;
+/// A published artifact's manifest: what it says, and the signed bytes an Offer carries as they
+/// were published.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Published {
+    pub manifest: Manifest,
+    pub signed: Vec<u8>,
+}
+
+/// Artifacts by kind: a device's pins, or what it is offered.
+pub type ArtifactSet = BTreeMap<ArtifactKind, Published>;
+
+/// The fleet defaults, by kind and hardware id.
+pub type Fleet = BTreeMap<(ArtifactKind, String), Published>;
+
+/// What the registry says of a device.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Registration {
+    pub public_key: [u8; 32],
+    /// What every manifest it is offered must name.
+    pub hardware_id: String,
+    /// Its device certificate, as issued at pairing.
+    pub certificate: Vec<u8>,
+    pub state: DeviceState,
+}
 
 /// What a device last reported of one kind.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -24,7 +46,8 @@ pub struct ArtifactReport {
     pub kind: ArtifactKind,
     pub version: u32,
     pub outcome: artifact::Outcome,
-    pub reason: Reason,
+    /// The code as the device sent it: a `Refusal`'s after `Refused`, a `Reason` after `Failed`.
+    pub reason: u32,
     pub at_ms: u64,
 }
 
@@ -178,6 +201,8 @@ pub struct ClassRecord {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeviceRecord {
     pub public_key: [u8; 32],
+    pub hardware_id: String,
+    pub certificate: Vec<u8>,
     pub state: DeviceState,
     pub epoch: Option<Epoch>,
     /// The newest epoch was retired after a conflict and nothing has replaced it yet.
@@ -187,8 +212,7 @@ pub struct DeviceRecord {
     pub quarantined_bytes: [u64; 3],
     /// Issue times of the epochs issued at or after the load's `epochs_since_ms`.
     pub epochs_issued_ms: Vec<u64>,
-    /// Its pins (release kinds) and its configuration. A kind not here follows the fleet's
-    /// default, or, for configuration, has none.
+    /// Its pins. A kind not here follows the fleet's default for its hardware.
     pub artifacts: ArtifactSet,
 }
 
@@ -197,12 +221,7 @@ pub struct StoreError(pub String);
 
 pub trait Store {
     /// Add a device, or replace one, with no epoch and no history.
-    fn register(
-        &mut self,
-        device: DeviceKey,
-        public_key: [u8; 32],
-        state: DeviceState,
-    ) -> Result<(), StoreError>;
+    fn register(&mut self, device: DeviceKey, reg: Registration) -> Result<(), StoreError>;
     fn set_state(&mut self, device: &DeviceKey, state: DeviceState) -> Result<(), StoreError>;
     /// `None` for a device that was never registered.
     fn load_device(
@@ -232,8 +251,8 @@ pub trait Store {
     /// Keep a device's report as the latest of its kind, replacing the one before. `Err` for a
     /// device never registered.
     fn record_report(&mut self, report: &ArtifactReport) -> Result<(), StoreError>;
-    /// The fleet default of each release kind that has one.
-    fn fleet(&mut self) -> Result<ArtifactSet, StoreError>;
+    /// Every fleet default there is.
+    fn fleet(&mut self) -> Result<Fleet, StoreError>;
 }
 
 /// What tests and the hunt read back, and the backup and restore they drive. Not used in
@@ -260,15 +279,22 @@ pub trait TestStore: Store {
     /// Numbers only grow within a store's life, a restore included (on PostgreSQL the sequence
     /// keeps going after a test snapshot and restore too), so a cursor never needs to rewind.
     fn archive_since(&self, after: u64) -> Vec<Archived>;
-    /// Keep `body` under `manifest`. Refuses: sha256 or size not the body's; version 0; a
-    /// (kind, version) already published (release kinds), or a (device, version) already
-    /// published (Configuration); a configuration for a device never registered. One body may
-    /// be published more than once, so a rollback can re-publish old content.
-    fn publish(&mut self, manifest: &Manifest, body: &[u8]) -> Result<(), StoreError>;
-    /// The fleet default of a release kind: the published (kind, version), or none.
-    fn set_fleet(&mut self, kind: ArtifactKind, version: Option<u32>) -> Result<(), StoreError>;
-    /// A device's pin (release kinds) or configuration (Configuration): a published version, or
-    /// none. `Err` for a device never registered.
+    /// Keep `body` under the manifest `signed` holds. Refuses: a manifest that cannot be read;
+    /// sha256 or size not the body's; version 0; a (kind, hardware id, version) already
+    /// published. The signature is not checked: a device must refuse a forged one, and tests
+    /// publish some. One body may be published more than once, so a rollback can re-publish old
+    /// content.
+    fn publish(&mut self, signed: &[u8], body: &[u8]) -> Result<(), StoreError>;
+    /// The default of `kind` for the devices of `hardware_id`: a version published for it, or
+    /// none.
+    fn set_fleet(
+        &mut self,
+        kind: ArtifactKind,
+        hardware_id: &str,
+        version: Option<u32>,
+    ) -> Result<(), StoreError>;
+    /// A device's pin: a version published for its hardware, or none. `Err` for a device never
+    /// registered.
     fn set_device_artifact(
         &mut self,
         device: &DeviceKey,

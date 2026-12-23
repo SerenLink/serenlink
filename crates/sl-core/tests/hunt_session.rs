@@ -13,6 +13,7 @@ fn session() -> Session<KeySigner> {
     let cfg = SessionConfig {
         device_id: [1; 16],
         hostname: "ingest.example".into(),
+        hardware_id: keys::HARDWARE_ID.into(),
         firmware_version: 0,
         config_version: 0,
         table_version: 0,

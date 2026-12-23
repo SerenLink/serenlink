@@ -4,10 +4,10 @@ use alloc::vec::Vec;
 
 use sl_proto::artifact::ArtifactKind;
 use sl_proto::auth::{Signer, auth_message};
-use sl_proto::identity::verify_identity;
 use sl_proto::ids::Class;
 use sl_proto::record::{AnchorSource, TimeAnchor};
-use sl_proto::trust::TrustStore;
+use sl_proto::v2::identity::{Challenged, verify_identity};
+use sl_proto::v2::trust::TrustStore;
 use sl_proto::wire::{
     Auth, Batch, Body, Cursor, DeviceState, Envelope, Hello, PROTOCOL_VERSION, Resync,
 };
@@ -57,6 +57,8 @@ pub struct SessionConfig {
     pub device_id: [u8; 16],
     /// The server name the device connected to; part of what it signs.
     pub hostname: String,
+    /// The hardware the server's certificate and every artifact must cover.
+    pub hardware_id: String,
     pub firmware_version: u32,
     /// The configuration the device runs. A device that has never applied a configuration
     /// from the server runs its factory configuration, version 0, so the server's first
@@ -105,6 +107,12 @@ pub struct Session<G: Signer> {
 /// `ceil(log2(rtt_ms + 1))`, so 0 under 1 ms and 10 for about a second (spec 6).
 pub fn anchor_quality(rtt_ms: u64) -> u8 {
     (u64::BITS - rtt_ms.leading_zeros()) as u8
+}
+
+/// The trust store's version as messages state it, in 32 bits. One past them is stated as the
+/// highest, which nothing offered can be newer than.
+pub(crate) fn stated_version(trust: &TrustStore) -> u32 {
+    u32::try_from(trust.version).unwrap_or(u32::MAX)
 }
 
 impl<G: Signer> Session<G> {
@@ -178,7 +186,7 @@ impl<G: Signer> Session<G> {
             firmware_version: self.cfg.firmware_version,
             config_version: self.cfg.config_version,
             table_version: self.cfg.table_version,
-            trust_version: self.trust.version,
+            trust_version: stated_version(&self.trust),
             ..Default::default()
         })))
     }
@@ -230,10 +238,13 @@ impl<G: Signer> Session<G> {
                     &self.trust,
                     &challenge.identity_cert,
                     &challenge.identity_sig,
-                    &self.binding,
-                    &nonce,
-                    &self.cfg.device_id,
-                    &self.cfg.hostname,
+                    &Challenged {
+                        binding: &self.binding,
+                        nonce: &nonce,
+                        device_id: &self.cfg.device_id,
+                        hostname: &self.cfg.hostname,
+                        hardware_id: &self.cfg.hardware_id,
+                    },
                 )
                 .map_err(|_| SessionError::BadIdentity)?;
                 let message = auth_message(

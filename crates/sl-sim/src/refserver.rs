@@ -8,17 +8,19 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 
 use sha2::{Digest, Sha256};
-use sl_proto::artifact::{ArtifactKind, MAX_CHUNK, Manifest, Outcome, Reason, body_matches};
+use sl_proto::artifact::{ArtifactKind, MAX_CHUNK, Outcome};
 use sl_proto::auth::{auth_message, verify};
 use sl_proto::block::{Block, MAX_BLOCK_BYTES, block_hash, chain_hash};
 use sl_proto::compress::{Compression, decompress};
-use sl_proto::identity::ServerIdentity;
 use sl_proto::ids::Class;
+use sl_proto::v2::identity::ServerIdentity;
+use sl_proto::v2::manifest::{MAX_MANIFEST_BYTES, Manifest};
+use sl_proto::v2::signed::{Kind, payload_unverified};
 use sl_proto::wire::{
     Ack, Batch, Body, Challenge, Chunk, Credit, DeviceState, Envelope, Fetch, Hello, Mark, Offer,
     PROTOCOL_VERSION, Report, Welcome,
 };
-use sl_server_core::store::{ArtifactReport, ArtifactSet};
+use sl_server_core::store::{ArtifactReport, ArtifactSet, Fleet, Published, Registration};
 
 pub use sl_server_core::types::{Alert, Deferred, DeviceKey, Reply, SessionId, StoredBlock};
 
@@ -53,6 +55,8 @@ struct ClassState {
 #[derive(Clone)]
 struct DeviceRec {
     public_key: [u8; 32],
+    /// What every manifest it is offered must name.
+    hardware_id: String,
     state: DeviceState,
     epoch: Option<[u8; 16]>,
     classes: [ClassState; 3],
@@ -117,10 +121,8 @@ pub struct RefServer {
     /// from the devices: a restore keeps them, as it keeps the registry.
     bodies: BTreeMap<[u8; 32], Vec<u8>>,
     /// Every manifest published.
-    published: Vec<Manifest>,
-    /// The fleet default of each release kind that has one.
-    fleet: ArtifactSet,
-    /// Each device's pins (release kinds) and configuration.
+    published: Vec<Published>,
+    fleet: Fleet,
     pins: BTreeMap<DeviceKey, ArtifactSet>,
     /// What each device last reported of each kind.
     reports: BTreeMap<(DeviceKey, ArtifactKind), ArtifactReport>,
@@ -154,17 +156,18 @@ impl RefServer {
             arrivals: Vec::new(),
             bodies: BTreeMap::new(),
             published: Vec::new(),
-            fleet: ArtifactSet::new(),
+            fleet: Fleet::new(),
             pins: BTreeMap::new(),
             reports: BTreeMap::new(),
             deferred: Vec::new(),
         }
     }
 
-    pub fn register(&mut self, device: DeviceKey, public_key: [u8; 32], state: DeviceState) {
+    pub fn register(&mut self, device: DeviceKey, reg: Registration) {
         let rec = DeviceRec {
-            public_key,
-            state,
+            public_key: reg.public_key,
+            hardware_id: reg.hardware_id,
+            state: reg.state,
             epoch: None,
             classes: Default::default(),
         };
@@ -324,6 +327,7 @@ impl RefServer {
     fn on_fetch(&self, active: &Active, fetch: Fetch) -> Reply {
         let offered = ArtifactKind::from_u32(fetch.kind)
             .and_then(|kind| active.offered.get(&kind))
+            .map(|p| &p.manifest)
             .filter(|m| m.version == fetch.version);
         let Some(m) = offered else {
             // Not offered, or no longer: an empty chunk says so.
@@ -339,7 +343,7 @@ impl RefServer {
         if fetch.offset >= m.size {
             return Reply::close();
         }
-        let Some(body) = m.sha().and_then(|sha| self.bodies.get(&sha)) else {
+        let Some(body) = self.bodies.get(&m.sha256) else {
             return Reply::close();
         };
         let start = fetch.offset as usize;
@@ -362,13 +366,12 @@ impl RefServer {
         ) else {
             return Reply::close();
         };
-        let reason = Reason::from_u32(report.reason).unwrap_or(Reason::None);
         let record = ArtifactReport {
             device,
             kind,
             version: report.version,
             outcome,
-            reason,
+            reason: report.reason,
             at_ms: self.now_ms,
         };
         self.reports.insert((device, kind), record);
@@ -378,92 +381,81 @@ impl RefServer {
                 kind,
                 version: report.version,
                 outcome,
-                reason,
+                reason: report.reason,
             });
         }
         Reply::send(Vec::new())
     }
 
     /// Publish an artifact. Nothing checks its signature: a device must refuse a forged one.
-    pub fn publish(&mut self, manifest: Manifest, body: Vec<u8>) {
-        let kind = manifest.kind().expect("an artifact of a known kind");
+    pub fn publish(&mut self, signed: &[u8], body: &[u8]) {
+        let manifest = payload_unverified(signed, Kind::ReleaseManifest, MAX_MANIFEST_BYTES)
+            .and_then(|payload| Manifest::from_payload(&payload))
+            .expect("a manifest that can be read");
         assert!(manifest.version > 0, "version 0 is never published");
         assert!(
-            body_matches(&manifest, &body),
+            manifest.body_matches(body),
             "the body is the one the manifest describes"
         );
-        if kind.is_release() {
-            assert!(
-                manifest.device_id.is_empty(),
-                "a release kind names no device"
-            );
-        } else {
-            let device = DeviceKey::try_from(manifest.device_id.as_slice())
-                .expect("a configuration names one device");
-            assert!(
-                self.devices.contains_key(&device),
-                "a configuration for a registered device"
-            );
-        }
+        let (kind, version) = (manifest.kind, manifest.version);
         assert!(
-            self.find(&manifest.device_id, kind, manifest.version)
-                .is_none(),
-            "{kind:?} version {} is already published",
-            manifest.version
+            self.find(kind, &manifest.hardware_id, version).is_none(),
+            "{kind:?} version {version} is already published for {}",
+            manifest.hardware_id
         );
-        let sha = manifest
-            .sha()
-            .expect("the body matched, so the hash is 32 bytes");
-        self.bodies.insert(sha, body);
-        self.published.push(manifest);
+        self.bodies.insert(manifest.sha256, body.to_vec());
+        self.published.push(Published {
+            manifest,
+            signed: signed.to_vec(),
+        });
     }
 
-    /// The published `version` of `kind`: a release, or the configuration of `device_id`.
-    fn find(&self, device_id: &[u8], kind: ArtifactKind, version: u32) -> Option<Manifest> {
+    /// The published `version` of `kind` for `hardware_id`.
+    fn find(&self, kind: ArtifactKind, hardware_id: &str, version: u32) -> Option<Published> {
         self.published
             .iter()
-            .find(|m| {
-                m.kind() == Some(kind)
-                    && m.version == version
-                    && (kind.is_release() || m.device_id == device_id)
+            .find(|p| {
+                p.manifest.kind == kind
+                    && p.manifest.version == version
+                    && p.manifest.hardware_id == hardware_id
             })
             .cloned()
     }
 
-    /// Set or drop the fleet default of a release kind; every active session whose offer
-    /// this changes is offered again.
-    pub fn set_fleet(&mut self, kind: ArtifactKind, version: Option<u32>) {
-        assert!(kind.is_release(), "{kind:?} has no fleet default");
+    /// Set or drop the default of `kind` for the devices of `hardware_id`; every active session
+    /// whose offer this changes is offered again.
+    pub fn set_fleet(&mut self, kind: ArtifactKind, hardware_id: &str, version: Option<u32>) {
+        let key = (kind, hardware_id.to_string());
         match version {
             Some(v) => {
-                let m = self
-                    .find(&[], kind, v)
-                    .unwrap_or_else(|| panic!("{kind:?} version {v} is not published"));
-                self.fleet.insert(kind, m);
+                let p = self.find(kind, hardware_id, v).unwrap_or_else(|| {
+                    panic!("{kind:?} version {v} is not published for {hardware_id}")
+                });
+                self.fleet.insert(key, p);
             }
             None => {
-                self.fleet.remove(&kind);
+                self.fleet.remove(&key);
             }
         }
         self.reoffer(None);
     }
 
-    /// Pin a release kind for `device`, or set its configuration (`None` clears it); its
-    /// session, if it has one, is offered again.
+    /// Pin `kind` for `device` to a version published for its hardware (`None` clears the pin);
+    /// its session, if it has one, is offered again.
     pub fn set_device_artifact(
         &mut self,
         device: &DeviceKey,
         kind: ArtifactKind,
         version: Option<u32>,
     ) {
-        assert!(self.devices.contains_key(device), "a registered device");
-        let manifest = version.map(|v| {
-            self.find(device, kind, v)
+        let rec = self.devices.get(device).expect("a registered device");
+        let pinned = version.map(|v| {
+            self.find(kind, &rec.hardware_id, v)
                 .unwrap_or_else(|| panic!("{kind:?} version {v} is not published"))
         });
         let pins = self.pins.entry(*device).or_default();
-        match manifest {
-            Some(m) => pins.insert(kind, m),
+        match pinned {
+            Some(p) => pins.insert(kind, p),
             None => pins.remove(&kind),
         };
         self.reoffer(Some(*device));
@@ -482,21 +474,20 @@ impl RefServer {
         std::mem::take(&mut self.deferred)
     }
 
-    /// What a device is offered: per release kind its pin, else the fleet default; its
-    /// configuration; each only if newer than what the Hello said it runs.
+    /// What a device is offered of each kind: its pin, or else the default for its hardware; but
+    /// nothing that is not newer than what it runs.
     fn wanted(&self, device: &DeviceKey, versions: &[u32; 4]) -> ArtifactSet {
         let mut set = ArtifactSet::new();
+        let Some(rec) = self.devices.get(device) else {
+            return set;
+        };
         for kind in ArtifactKind::ALL {
             let pinned = self.pins.get(device).and_then(|pins| pins.get(&kind));
-            let fleet = if kind.is_release() {
-                self.fleet.get(&kind)
-            } else {
-                None
-            };
-            if let Some(m) = pinned.or(fleet)
-                && m.version > versions[kind.index()]
+            let default = self.fleet.get(&(kind, rec.hardware_id.clone()));
+            if let Some(p) = pinned.or(default)
+                && p.manifest.version > versions[kind.index()]
             {
-                set.insert(kind, m.clone());
+                set.insert(kind, p.clone());
             }
         }
         set
@@ -910,8 +901,7 @@ fn hello_versions(hello: &Hello) -> [u32; 4] {
 /// An Offer of `set`, in kind order.
 fn offer(set: &ArtifactSet) -> Envelope {
     Envelope::of(Body::Offer(Offer {
-        manifests: set.values().cloned().collect(),
-        ..Default::default()
+        signed: set.values().map(|p| p.signed.clone()).collect(),
     }))
 }
 
@@ -967,8 +957,8 @@ fn decode(batch: &Batch, hash: &[u8; 16]) -> Decoded {
 }
 
 impl ProtocolServer for RefServer {
-    fn register(&mut self, device: DeviceKey, public_key: [u8; 32], state: DeviceState) {
-        RefServer::register(self, device, public_key, state)
+    fn register(&mut self, device: DeviceKey, reg: Registration) {
+        RefServer::register(self, device, reg)
     }
 
     fn set_state(&mut self, device: &DeviceKey, state: DeviceState) {
@@ -1027,12 +1017,12 @@ impl ProtocolServer for RefServer {
         RefServer::take_deferred(self)
     }
 
-    fn publish(&mut self, manifest: Manifest, body: Vec<u8>) {
-        RefServer::publish(self, manifest, body)
+    fn publish(&mut self, signed: &[u8], body: &[u8]) {
+        RefServer::publish(self, signed, body)
     }
 
-    fn set_fleet(&mut self, kind: ArtifactKind, version: Option<u32>) {
-        RefServer::set_fleet(self, kind, version)
+    fn set_fleet(&mut self, kind: ArtifactKind, hardware_id: &str, version: Option<u32>) {
+        RefServer::set_fleet(self, kind, hardware_id, version)
     }
 
     fn set_device_artifact(

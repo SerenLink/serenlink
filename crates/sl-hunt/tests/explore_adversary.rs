@@ -45,6 +45,7 @@ fn config(id: [u8; 16]) -> SessionConfig {
     SessionConfig {
         device_id: id,
         hostname: "h".into(),
+        hardware_id: test_identity::HARDWARE_ID.into(),
         firmware_version: 1,
         config_version: 1,
         table_version: 1,
@@ -439,8 +440,8 @@ proptest! {
     #[test]
     fn a_hostile_device_cannot_touch_another_devices_records(steps in proptest::collection::vec(hostile(), 1..40)) {
         let mut server = RefServer::new("h", [64 << 10; 3]);
-        server.register(ID, KeySigner::from_seed(SEED).public_key(), DeviceState::Active);
-        server.register(OTHER, KeySigner::from_seed(OTHER_SEED).public_key(), DeviceState::Active);
+        server.register(ID, test_identity::registration(&ID, KeySigner::from_seed(SEED).public_key(), DeviceState::Active));
+        server.register(OTHER, test_identity::registration(&OTHER, KeySigner::from_seed(OTHER_SEED).public_key(), DeviceState::Active));
 
         // The honest device uploads two blocks and stays connected.
         let honest = handshake(&mut server, OTHER, OTHER_SEED, Vec::new());

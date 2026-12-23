@@ -8,6 +8,7 @@ use sl_proto::wire::{Auth, Batch, Body, Cursor, DeviceState, Envelope, Hello, We
 use sl_server_core::entropy::CounterEntropy;
 use sl_server_core::machine::{Config, Core, Output};
 use sl_server_core::store::{ArtifactSet, CommitRequest, CommitResult, DeviceRecord, Outcome};
+use sl_server_core::test_identity;
 use sl_server_core::types::{Alert, Lsn, SessionId};
 
 pub const DEVICE: [u8; 16] = [0xd1; 16];
@@ -23,6 +24,8 @@ pub fn signer() -> KeySigner {
 pub fn record(state: DeviceState) -> DeviceRecord {
     DeviceRecord {
         public_key: signer().public_key(),
+        hardware_id: test_identity::HARDWARE_ID.into(),
+        certificate: test_identity::device_cert(&DEVICE, &signer().public_key()),
         state,
         epoch: None,
         retired: false,

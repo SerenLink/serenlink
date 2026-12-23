@@ -3,14 +3,15 @@
 //! commits back, fail them and crash, so the hunt reaches what an asynchronous executor does.
 use std::collections::BTreeMap;
 
-use sl_proto::artifact::{ArtifactKind, Manifest};
+use sl_proto::artifact::ArtifactKind;
 use sl_proto::ids::Class;
 use sl_proto::wire::{DeviceState, Envelope};
 
 use crate::entropy::Entropy;
 use crate::machine::{Config, Core, Output};
 use crate::store::{
-    CommitId, CommitKind, CommitRequest, CommitResult, Outcome, Store, StoreError, TestStore,
+    CommitId, CommitKind, CommitRequest, CommitResult, Outcome, Registration, Store, StoreError,
+    TestStore,
 };
 use crate::types::{Alert, Deferred, DeviceKey, Lsn, Reply, SessionId};
 
@@ -113,13 +114,8 @@ impl<S: Store> SyncGateway<S> {
         &self.report_errors
     }
 
-    pub fn register(
-        &mut self,
-        device: DeviceKey,
-        public_key: [u8; 32],
-        state: DeviceState,
-    ) -> Result<(), StoreError> {
-        self.store.register(device, public_key, state)?;
+    pub fn register(&mut self, device: DeviceKey, reg: Registration) -> Result<(), StoreError> {
+        self.store.register(device, reg)?;
         self.core.forget_unknown(&device);
         Ok(())
     }
@@ -386,8 +382,8 @@ impl<S: Store> SyncGateway<S> {
 }
 
 impl<S: TestStore> SyncGateway<S> {
-    pub fn publish(&mut self, manifest: &Manifest, body: &[u8]) -> Result<(), StoreError> {
-        self.store.publish(manifest, body)
+    pub fn publish(&mut self, signed: &[u8], body: &[u8]) -> Result<(), StoreError> {
+        self.store.publish(signed, body)
     }
 
     /// Set the fleet default in the store, then tell the core what the store now holds.
@@ -395,16 +391,17 @@ impl<S: TestStore> SyncGateway<S> {
     pub fn set_fleet(
         &mut self,
         kind: ArtifactKind,
+        hardware_id: &str,
         version: Option<u32>,
     ) -> Result<(), StoreError> {
-        self.store.set_fleet(kind, version)?;
-        let manifest = self.store.fleet()?.remove(&kind);
-        self.core.on_fleet(kind, manifest);
+        self.store.set_fleet(kind, hardware_id, version)?;
+        let default = self.store.fleet()?.remove(&(kind, hardware_id.into()));
+        self.core.on_fleet(kind, hardware_id, default);
         self.route(None);
         Ok(())
     }
 
-    /// Set the device's pin or configuration in the store, then hand the core the device's
+    /// Set the device's pin in the store, then hand the core the device's
     /// whole set as the store now holds it. Offers it causes go to `take_deferred`.
     pub fn set_device_artifact(
         &mut self,

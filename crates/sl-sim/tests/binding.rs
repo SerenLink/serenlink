@@ -80,7 +80,8 @@ fn handshake<S: NewServer>(
 fn an_auth_for_another_channel_is_refused<S: NewServer>() {
     let mut server = S::with_grant(HOSTNAME, [1_000; 3]);
     let mut boat = Boat::new(0, 1 << 20);
-    server.register(boat.device_id, boat.public_key(), DeviceState::Active);
+    let reg = test_identity::registration(&boat.device_id, boat.public_key(), DeviceState::Active);
+    server.register(boat.device_id, reg);
 
     // A relay: the boat's TLS channel ends at the relay (binding A), the relay's own channel
     // to the server is another (binding B). The server's Challenge proves its identity for B,

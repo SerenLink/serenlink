@@ -41,16 +41,29 @@ every_server!(the_welcome_anchors_the_boat);
 // The impostor scenarios: a boat that checks the server's proof refuses these.
 use sl_core::session::SessionError;
 use sl_core::trust::OfferError;
-use sl_proto::trust::{SignedTrustStore, TrustError, TrustStore};
+use sl_proto::v2::refusal::Refusal;
+use sl_proto::v2::trust::TrustStore;
 use sl_proto::wire::{Body, DeviceState, Envelope};
-use sl_server_core::test_identity::{self, ROGUE_SEED};
+use sl_server_core::test_identity::{self, RELEASE_SEED, ROGUE_SEED};
 use sl_sim::boat::{Boat, HOSTNAME};
 use sl_sim::refserver::RefServer;
+
+fn register(server: &mut RefServer, boat: &Boat) {
+    let reg = test_identity::registration(&boat.device_id, boat.public_key(), DeviceState::Active);
+    server.register(boat.device_id, reg);
+}
+
+/// The store after the baseline, changed by `change` and signed by `signer`.
+fn next_store(signer: [u8; 32], change: impl FnOnce(&mut TrustStore)) -> Vec<u8> {
+    let mut next = test_identity::store_of(2, &[RELEASE_SEED]);
+    change(&mut next);
+    test_identity::sign_store(&next, &[signer])
+}
 
 /// A boat registered on `server`, and the Challenge the server answers its Hello with, the two
 /// on the same channel.
 fn challenge_for(server: &mut RefServer, boat: &mut Boat) -> Envelope {
-    server.register(boat.device_id, boat.public_key(), DeviceState::Active);
+    register(server, boat);
     let hello = boat.connect([0xB1; 32]).unwrap();
     let sid = server.connect([0xB1; 32]);
     server
@@ -64,7 +77,7 @@ fn challenge_for(server: &mut RefServer, boat: &mut Boat) -> Envelope {
 /// Connect `boat` to `server` over two different channels, as a relay does, and hand the boat
 /// the server's Challenge.
 fn relay(server: &mut RefServer, boat: &mut Boat) -> Result<Vec<Envelope>, SessionError> {
-    server.register(boat.device_id, boat.public_key(), DeviceState::Active);
+    register(server, boat);
     let hello = boat.connect([0xB1; 32]).unwrap();
     let sid = server.connect([0xB2; 32]);
     let challenge = server
@@ -97,7 +110,7 @@ fn a_rogue_server_is_refused() {
 
 #[test]
 fn a_server_for_another_host_is_refused() {
-    let other = test_identity::identity_with(1, &["elsewhere.sim"], &test_identity::RELEASE_SEED);
+    let other = test_identity::identity_with(1, &["elsewhere.sim"], &RELEASE_SEED);
     let mut server = RefServer::with_identity(HOSTNAME, [1 << 20; 3], other);
     let mut boat = Boat::new(0, 1 << 20);
     let challenge = challenge_for(&mut server, &mut boat);
@@ -108,17 +121,10 @@ fn a_server_for_another_host_is_refused() {
 fn a_store_that_revokes_the_server_takes_effect() {
     let baseline = test_identity::trust_store();
     let mut boat = Boat::with_trust(0, 1 << 20, &baseline);
-    let mut next: TrustStore = baseline.open_baseline().unwrap();
-    next.version = 2;
-    next.min_serial = 2;
-    boat.offer_trust(&SignedTrustStore::sign(
-        &next,
-        test_identity::RELEASE_KEY_ID,
-        &test_identity::RELEASE_SEED,
-    ))
-    .unwrap();
+    boat.offer_trust(&next_store(RELEASE_SEED, |s| s.min_identity_serial = 2))
+        .unwrap();
     let mut server = RefServer::new(HOSTNAME, [1 << 20; 3]); // serial 1
-    server.register(boat.device_id, boat.public_key(), DeviceState::Active);
+    register(&mut server, &boat);
     let hello = boat.connect([0xB1; 32]).unwrap();
     let Some(Body::Hello(h)) = &hello.body else {
         panic!()
@@ -153,14 +159,10 @@ fn hello_trust_version(boat: &mut Boat) -> u32 {
 fn a_rogue_store_is_refused() {
     let baseline = test_identity::trust_store();
     let mut boat = Boat::with_trust(0, 1 << 20, &baseline);
-    let mut next = baseline.open_baseline().unwrap();
-    next.version = 2;
-    let result = boat.offer_trust(&SignedTrustStore::sign(
-        &next,
-        test_identity::RELEASE_KEY_ID,
-        &ROGUE_SEED,
-    ));
-    assert!(matches!(result, Err(OfferError::Refused(_))), "{result:?}");
+    assert_eq!(
+        boat.offer_trust(&next_store(ROGUE_SEED, |_| {})),
+        Err(OfferError::Refused(Refusal::ThresholdNotMet))
+    );
     assert_eq!(hello_trust_version(&mut boat), 1);
 }
 
@@ -170,7 +172,7 @@ fn a_store_that_is_not_newer_is_refused() {
     let mut boat = Boat::with_trust(0, 1 << 20, &baseline);
     assert_eq!(
         boat.offer_trust(&baseline),
-        Err(OfferError::Refused(TrustError::NotNewer))
+        Err(OfferError::Refused(Refusal::NotNewer))
     );
     assert_eq!(hello_trust_version(&mut boat), 1);
 }
@@ -179,14 +181,7 @@ fn a_store_that_is_not_newer_is_refused() {
 fn a_clone_keeps_the_trust_store_in_the_image() {
     let baseline = test_identity::trust_store();
     let mut boat = Boat::with_trust(0, 1 << 20, &baseline);
-    let mut next = baseline.open_baseline().unwrap();
-    next.version = 2;
-    boat.offer_trust(&SignedTrustStore::sign(
-        &next,
-        test_identity::RELEASE_KEY_ID,
-        &test_identity::RELEASE_SEED,
-    ))
-    .unwrap();
+    boat.offer_trust(&next_store(RELEASE_SEED, |_| {})).unwrap();
     let mut clone = boat.clone_device();
     assert_eq!(hello_trust_version(&mut clone), 2);
 }

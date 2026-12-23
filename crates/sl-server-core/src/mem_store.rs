@@ -3,14 +3,16 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-use sl_proto::artifact::{ArtifactKind, Manifest, body_matches};
+use sl_proto::artifact::ArtifactKind;
 use sl_proto::ids::Class;
+use sl_proto::v2::manifest::{MAX_MANIFEST_BYTES, Manifest};
+use sl_proto::v2::signed;
 use sl_proto::wire::DeviceState;
 
 use crate::check::{Body, read_body};
 use crate::store::{
-    Archived, ArtifactReport, ArtifactSet, BatchStatus, ClassRecord, CommitKind, CommitRequest,
-    CommitResult, DeviceRecord, Outcome, Store, StoreError, TestStore,
+    Archived, ArtifactReport, BatchStatus, ClassRecord, CommitKind, CommitRequest, CommitResult,
+    DeviceRecord, Fleet, Outcome, Published, Registration, Store, StoreError, TestStore,
 };
 use crate::types::{DeviceKey, Epoch, Lsn, StoredBlock};
 
@@ -30,6 +32,8 @@ struct ClassRows {
 #[derive(Clone)]
 struct DeviceRow {
     public_key: [u8; 32],
+    hardware_id: String,
+    certificate: Vec<u8>,
     state: DeviceState,
     epoch: Option<Epoch>,
     retired: bool,
@@ -40,10 +44,12 @@ struct DeviceRow {
 }
 
 impl DeviceRow {
-    fn new(public_key: [u8; 32], state: DeviceState) -> Self {
+    fn new(reg: Registration) -> Self {
         Self {
-            public_key,
-            state,
+            public_key: reg.public_key,
+            hardware_id: reg.hardware_id,
+            certificate: reg.certificate,
+            state: reg.state,
             epoch: None,
             retired: false,
             issued_ms: Vec::new(),
@@ -190,10 +196,9 @@ pub struct MemStore {
     /// Published bodies with their manifests, by artifact id (the index here).
     /// One body may be published more than once. Like the registry, these and the fleet, pins
     /// and reports below are outside the snapshot: a restore keeps them.
-    artifacts: Vec<(Manifest, Vec<u8>)>,
-    fleet: BTreeMap<ArtifactKind, usize>,
-    /// Pins (release kinds) and configuration, by device and kind. Kept when a device
-    /// registers again.
+    artifacts: Vec<(Published, Vec<u8>)>,
+    fleet: BTreeMap<(ArtifactKind, String), usize>,
+    /// Pins, by device and kind. Kept when a device registers again.
     device_artifacts: BTreeMap<(DeviceKey, ArtifactKind), usize>,
     reports: BTreeMap<(DeviceKey, ArtifactKind), ArtifactReport>,
 }
@@ -203,24 +208,30 @@ impl MemStore {
         Self::default()
     }
 
-    /// The published `version` of `kind`: a release, or `device`'s configuration.
-    fn published(&self, device: &DeviceKey, kind: ArtifactKind, version: u32) -> Option<usize> {
-        self.artifacts.iter().position(|(m, _)| {
-            m.kind() == Some(kind)
-                && m.version == version
-                && (kind.is_release() || m.device_id.as_slice() == device.as_slice())
-        })
+    /// The published `version` of `kind` for `hardware_id`.
+    fn published(
+        &self,
+        kind: ArtifactKind,
+        hardware_id: &str,
+        version: u32,
+    ) -> Result<usize, StoreError> {
+        self.artifacts
+            .iter()
+            .position(|(p, _)| {
+                let m = &p.manifest;
+                (m.kind, m.hardware_id.as_str(), m.version) == (kind, hardware_id, version)
+            })
+            .ok_or_else(|| {
+                StoreError(format!(
+                    "{kind:?} version {version} is not published for {hardware_id}"
+                ))
+            })
     }
 }
 
 impl Store for MemStore {
-    fn register(
-        &mut self,
-        device: DeviceKey,
-        public_key: [u8; 32],
-        state: DeviceState,
-    ) -> Result<(), StoreError> {
-        let row = DeviceRow::new(public_key, state);
+    fn register(&mut self, device: DeviceKey, reg: Registration) -> Result<(), StoreError> {
+        let row = DeviceRow::new(reg);
         self.live.insert(device, row.clone());
         self.backup.insert(device, row);
         Ok(())
@@ -242,6 +253,8 @@ impl Store for MemStore {
     ) -> Result<Option<DeviceRecord>, StoreError> {
         Ok(self.live.get(device).map(|row| DeviceRecord {
             public_key: row.public_key,
+            hardware_id: row.hardware_id.clone(),
+            certificate: row.certificate.clone(),
             state: row.state,
             epoch: row.epoch,
             retired: row.retired,
@@ -257,7 +270,7 @@ impl Store for MemStore {
                 .device_artifacts
                 .range((*device, ArtifactKind::Configuration)..=(*device, ArtifactKind::Trust))
                 .filter_map(|((_, kind), id)| {
-                    self.artifacts.get(*id).map(|(m, _)| (*kind, m.clone()))
+                    self.artifacts.get(*id).map(|(p, _)| (*kind, p.clone()))
                 })
                 .collect(),
         }))
@@ -346,7 +359,7 @@ impl Store for MemStore {
         let (_, body) = self
             .artifacts
             .iter()
-            .find(|(m, _)| m.sha256.as_slice() == sha256.as_slice())
+            .find(|(p, _)| p.manifest.sha256 == *sha256)
             .ok_or_else(|| StoreError("no artifact with that sha256 is published".into()))?;
         let start = usize::try_from(offset)
             .ok()
@@ -365,11 +378,15 @@ impl Store for MemStore {
         Ok(())
     }
 
-    fn fleet(&mut self) -> Result<ArtifactSet, StoreError> {
+    fn fleet(&mut self) -> Result<Fleet, StoreError> {
         Ok(self
             .fleet
             .iter()
-            .filter_map(|(kind, id)| self.artifacts.get(*id).map(|(m, _)| (*kind, m.clone())))
+            .filter_map(|(key, id)| {
+                self.artifacts
+                    .get(*id)
+                    .map(|(p, _)| (key.clone(), p.clone()))
+            })
             .collect())
     }
 }
@@ -426,62 +443,47 @@ impl TestStore for MemStore {
             .collect()
     }
 
-    fn publish(&mut self, manifest: &Manifest, body: &[u8]) -> Result<(), StoreError> {
-        let kind = manifest
-            .kind()
-            .ok_or_else(|| StoreError(format!("no artifact kind {}", manifest.kind)))?;
-        if manifest.sha().is_none() {
-            return Err(StoreError("the manifest's sha256 is not 32 bytes".into()));
-        }
-        if manifest.version == 0 {
+    fn publish(&mut self, signed: &[u8], body: &[u8]) -> Result<(), StoreError> {
+        let m =
+            signed::payload_unverified(signed, signed::Kind::ReleaseManifest, MAX_MANIFEST_BYTES)
+                .and_then(|payload| Manifest::from_payload(&payload))
+                .map_err(|e| StoreError(format!("the manifest cannot be read: {e:?}")))?;
+        if m.version == 0 {
             return Err(StoreError("version 0 is never published".into()));
         }
-        if body.is_empty() || !body_matches(manifest, body) {
+        if !m.body_matches(body) {
             return Err(StoreError(
                 "the body is not the one the manifest describes".into(),
             ));
         }
-        let device: DeviceKey = if kind.is_release() {
-            if !manifest.device_id.is_empty() {
-                return Err(StoreError("a release kind names no device".into()));
-            }
-            [0; 16]
-        } else {
-            let device: DeviceKey = manifest
-                .device_id
-                .as_slice()
-                .try_into()
-                .map_err(|_| StoreError("a configuration names one device".into()))?;
-            if !self.live.contains_key(&device) {
-                return Err(StoreError(
-                    "a configuration for a device never registered".into(),
-                ));
-            }
-            device
-        };
-        if self.published(&device, kind, manifest.version).is_some() {
+        if self.published(m.kind, &m.hardware_id, m.version).is_ok() {
             return Err(StoreError(format!(
-                "{kind:?} version {} is already published",
-                manifest.version
+                "{:?} version {} is already published for {}",
+                m.kind, m.version, m.hardware_id
             )));
         }
-        self.artifacts.push((manifest.clone(), body.to_vec()));
+        let published = Published {
+            manifest: m,
+            signed: signed.to_vec(),
+        };
+        self.artifacts.push((published, body.to_vec()));
         Ok(())
     }
 
-    fn set_fleet(&mut self, kind: ArtifactKind, version: Option<u32>) -> Result<(), StoreError> {
-        if !kind.is_release() {
-            return Err(StoreError(format!("{kind:?} has no fleet default")));
-        }
+    fn set_fleet(
+        &mut self,
+        kind: ArtifactKind,
+        hardware_id: &str,
+        version: Option<u32>,
+    ) -> Result<(), StoreError> {
+        let key = (kind, hardware_id.to_string());
         match version {
             None => {
-                self.fleet.remove(&kind);
+                self.fleet.remove(&key);
             }
             Some(v) => {
-                let id = self
-                    .published(&[0; 16], kind, v)
-                    .ok_or_else(|| StoreError(format!("{kind:?} version {v} is not published")))?;
-                self.fleet.insert(kind, id);
+                let id = self.published(kind, hardware_id, v)?;
+                self.fleet.insert(key, id);
             }
         }
         Ok(())
@@ -493,17 +495,16 @@ impl TestStore for MemStore {
         kind: ArtifactKind,
         version: Option<u32>,
     ) -> Result<(), StoreError> {
-        if !self.live.contains_key(device) {
-            return Err(StoreError("a device never registered".into()));
-        }
+        let row = self
+            .live
+            .get(device)
+            .ok_or_else(|| StoreError("a device never registered".into()))?;
         match version {
             None => {
                 self.device_artifacts.remove(&(*device, kind));
             }
             Some(v) => {
-                let id = self
-                    .published(device, kind, v)
-                    .ok_or_else(|| StoreError(format!("{kind:?} version {v} is not published")))?;
+                let id = self.published(kind, &row.hardware_id, v)?;
                 self.device_artifacts.insert((*device, kind), id);
             }
         }

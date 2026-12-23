@@ -2,7 +2,8 @@
 //! spec 2.2, 2.3). `Control` decides what to fetch and checks what arrived; the sink only holds
 //! bytes, so keeping them across a reboot (an A/B slot for firmware, a file on a Linux device)
 //! is the sink's choice and `Control` resumes from whatever `progress` reports.
-use sl_proto::artifact::{ArtifactKind, Manifest};
+use sl_proto::artifact::ArtifactKind;
+use sl_proto::v2::manifest::Manifest;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SinkError {
