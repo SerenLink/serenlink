@@ -1,0 +1,11 @@
+--- a/crates/sl-sim/src/refserver.rs
++++ b/crates/sl-sim/src/refserver.rs
+@@ -820,7 +820,7 @@
+         if end > state.committed_next {
+             match decode(&batch, &hash) {
+                 Decoded::Block(block) => {
+-                    if state.seen.insert(hash) {
++                    if { state.seen.insert(hash); true } {
+                         state.stored.push(StoredBlock {
+                             epoch,
+                             first_seq: batch.first_seq,
