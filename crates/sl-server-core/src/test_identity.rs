@@ -134,13 +134,16 @@ pub fn identity_with(serial: u64, hostnames: &[&str], release_seed: &[u8; 32]) -
     ServerIdentity::new(IDENTITY_SEED, signed).expect("the test certificate names the test key")
 }
 
-/// The certificate of `device`, issued by the test identity key.
+/// The certificate of `device`, issued by the test identity key. Serials are unique under a trust
+/// chain (format spec 1.5), so each device id has its own, taken from its hash.
 pub fn device_cert(device: &DeviceKey, public_key: &[u8; 32]) -> Vec<u8> {
+    let hash = Sha256::digest(device);
+    let serial = u64::from_be_bytes(hash[..8].try_into().expect("8 bytes"));
     let cert = DeviceCert {
         public_key: *public_key,
         device_id: *device,
         hardware_id: HARDWARE_ID.into(),
-        serial: 1,
+        serial,
     };
     cert.sign(&KeySigner::from_seed(IDENTITY_SEED))
         .expect("the test certificate is well formed")
