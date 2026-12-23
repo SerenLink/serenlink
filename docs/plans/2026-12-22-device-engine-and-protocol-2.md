@@ -2557,6 +2557,15 @@ Run in parallel: `nix develop -c scripts/ci-checks.sh rust`, `nix develop -c scr
 git add -A crates && git commit -m "protocol: version 2, with an update-only session and a Hold that pauses every class"
 ```
 
+> **Amended 2026-12-23 (#169).** Built as above. What was added or had to be settled:
+> 1. **Reading a device certificate (added).** The Hello's hardware id is compared with the one in the certificate, as spec 5.2 says, not with the registry's own field. `sl-proto` could read a one-signer object only by verifying it, so it gains `signed::payload_one_unverified` and `DeviceCert::read_unverified`, held to the same form and size. The certificate is the server's own record (spec 6), so neither server checks its signature at `Auth`: checked against today's identity key, every device certified under an earlier one would be refused. A certificate that cannot be read matches no hardware.
+> 2. **`min_full_version`** is 0 in both constructors: no version is retired. A server's shell sets it from the trust store it serves.
+> 3. **What is skipped.** On a server: a message with no body it knows, and a `Report` of unknown kind or outcome. Each is counted and changes nothing else, so a `Resync` may still follow. A known message that does not belong, such as a `Frame` or a `Resync` in an update-only session, closes. A device skips more: in an active session also a message about a class it does not know, a `Frame` and an `UpdateRequired`; in an update-only session everything but `Offer` and `Chunk`.
+> 4. **Entropy and slots.** A revoked device, wrong hardware and an update-only session draw no epoch, in both servers, so they go on drawing alike. An update-only session ends the device's earlier session. It waits for no commit, but closes if the cached record no longer holds (`reload`).
+> 5. **The hunt (added).** `SetState` revokes devices, and refusing one now raises `RevokedDevice`. The oracle takes that alert, in every profile, for a device id an op revoked, and for no other.
+> 6. **Names.** `Phase::is_open()` is `Active` or `UpdateOnly`, for the shells that route the control lane. `ProtocolServer::skipped` and `NewServer::with_versions` let one test drive both servers. `world.rs` and `limits.rs` needed no change.
+> 7. **Open: unknown fields are skipped but not counted.** Spec 4.5 has a device count an unknown message, field or enum value. The protobuf decoder drops an unknown field without a word, before the session sees the message, so `skipped` counts messages and classes only.
+
 ---
 
 ### Task 11: The hunt learns the new faults
