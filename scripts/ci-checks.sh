@@ -46,8 +46,9 @@ verifier() {
 # Seeded faults against both servers. A seed that fails here fails on every machine: replay it
 # with `sl-hunt replay --profile <p> --seed <n> --trace`. crates/sl-hunt/HUNTING.md says how.
 hunt() {
+  # local-ci.sh builds into a target dir of its own.
   echo "[1/3] build"; cargo build --release -p sl-hunt
-  local h=target/release/sl-hunt pids=() rc=0
+  local h=${CARGO_TARGET_DIR:-target}/release/sl-hunt pids=() rc=0
   echo "[2/3] differential"
   "$h" run --profile everything --seeds 0..300 --differential
   echo "[3/3] each profile"
