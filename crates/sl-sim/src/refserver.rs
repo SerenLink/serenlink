@@ -38,7 +38,8 @@ const FRAME_BYTES: usize = 264 * 1024;
 const CHECK_BYTES: usize = 8;
 /// What the smallest frame costs of its class's credit.
 const MIN_CHARGE: usize = 4096;
-/// Most quarantined bytes kept per device and class before the class gets no more credit.
+/// Most quarantined bytes kept per device and class before the class gets no more credit, unless
+/// `with_quarantine_quota` says otherwise.
 pub const QUARANTINE_QUOTA: usize = 8 << 20;
 /// A Hello names one cursor per class.
 const MAX_CURSORS: usize = 3;
@@ -67,9 +68,9 @@ impl ClassState {
     }
 
     /// Whether one more whole frame fits in the quota. Without that the class gets no credit.
-    fn has_room(&self) -> bool {
+    fn has_room(&self, quota: usize) -> bool {
         let kept: usize = self.quarantined().map(|row| row.frame.len()).sum();
-        kept + FRAME_BYTES <= QUARANTINE_QUOTA
+        kept + FRAME_BYTES <= quota
     }
 }
 
@@ -148,6 +149,8 @@ pub struct RefServer {
     versions: Vec<u32>,
     /// A device that shares none this high may only update.
     min_full_version: u32,
+    /// Quarantined bytes kept per device and class before the class gets no more credit.
+    quarantine_quota: usize,
     /// Every accepted frame, in arrival order.
     pub arrivals: Vec<(DeviceKey, Class)>,
     /// Artifact bodies by their sha256. Artifacts, the fleet, pins and reports are kept apart
@@ -189,6 +192,7 @@ impl RefServer {
             skipped: 0,
             versions: vec![PROTOCOL_VERSION],
             min_full_version: 0,
+            quarantine_quota: QUARANTINE_QUOTA,
             arrivals: Vec::new(),
             bodies: BTreeMap::new(),
             published: Vec::new(),
@@ -819,7 +823,7 @@ impl RefServer {
             if !takes_data(dev.state) {
                 continue;
             }
-            if dev.classes[class.index()].has_room() {
+            if dev.classes[class.index()].has_room(self.quarantine_quota) {
                 allowed[class.index()] = 0i64.saturating_add_unsigned(grant);
                 out.push(credit(class, grant));
             } else {
@@ -1030,7 +1034,7 @@ impl RefServer {
         .with_check();
         let mut out = vec![Envelope::of(Body::Ack(ack))];
         // The frame is dealt with, so all it cost goes back, unless the quarantine is full.
-        if state.has_room() {
+        if state.has_room(self.quarantine_quota) {
             out.push(credit(class, cost));
         } else {
             active.credit[i] = active.credit[i].saturating_sub_unsigned(cost);
@@ -1200,6 +1204,13 @@ impl NewServer for RefServer {
         RefServer {
             versions: protocol_versions,
             min_full_version,
+            ..RefServer::new(hostname, grant)
+        }
+    }
+
+    fn with_quarantine_quota(hostname: &str, grant: [u64; 3], quota: u64) -> Self {
+        RefServer {
+            quarantine_quota: usize::try_from(quota).unwrap_or(usize::MAX),
             ..RefServer::new(hostname, grant)
         }
     }
