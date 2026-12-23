@@ -867,6 +867,14 @@ impl Core {
     /// still keeps. Every class that has room again is sent, in class order, the credit its
     /// session was not given. A device being loaded takes `kept` over the record the load
     /// returns; one not cached reads it at its load.
+    ///
+    /// The shell keeps the order. When it reads `kept`, the core has been told the outcome of
+    /// every commit the store has counted, and no other outcome reaches the core before this
+    /// call. Frames still in flight in the core are added to `kept` here: one the store counts
+    /// already would count twice, and its class would wait for credit it has room for until the
+    /// next release or load. One committed and answered after the read would not count at all.
+    /// A shell that commits and reads in turn, as `SyncGateway` does, keeps this order anyway;
+    /// one whose commits run on their own has to hold the device's back meanwhile.
     pub fn on_quarantine_released(&mut self, device: &DeviceKey, kept: [u64; 3]) {
         let Some(dev) = self.devices.get_mut(device) else {
             if self.loads_in_flight.contains(device) {
