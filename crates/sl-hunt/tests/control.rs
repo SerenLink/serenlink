@@ -742,7 +742,7 @@ mod wrapper {
     use sl_proto::artifact::ArtifactKind;
     use sl_proto::ids::Class;
     use sl_proto::wire::{DeviceState, Envelope};
-    use sl_server_core::store::{ArtifactReport, Registration};
+    use sl_server_core::store::{ArtifactReport, FrameRow, Registration};
     use sl_server_core::types::Deferred;
     use sl_sim::refserver::{Alert, DeviceKey, Reply, SessionId, StoredBlock};
     use sl_sim::server::{Fault, ProtocolServer};
@@ -779,6 +779,16 @@ mod wrapper {
         }
         fn quarantined(&self, device: &DeviceKey, class: Class) -> usize {
             ProtocolServer::quarantined(&self.0, device, class)
+        }
+        fn frames(&self, device: &DeviceKey, class: Class) -> Vec<FrameRow> {
+            ProtocolServer::frames(&self.0, device, class)
+        }
+        fn release_quarantined(
+            &mut self,
+            device: &DeviceKey,
+            class: Class,
+        ) -> Vec<(SessionId, Envelope)> {
+            ProtocolServer::release_quarantined(&mut self.0, device, class)
         }
         fn committed_next(&self, device: &DeviceKey, class: Class) -> u64 {
             ProtocolServer::committed_next(&self.0, device, class)

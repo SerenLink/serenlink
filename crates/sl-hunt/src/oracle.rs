@@ -29,6 +29,11 @@ pub struct Snapshot {
     /// session waiting for it was cut or evicted while the commit was on its way). See the
     /// mark check in `Oracle::observe` for what that relies on.
     pub epochs: BTreeMap<DevKey, Option<[u8; 16]>>,
+    /// Blocks in the frames the server keeps in quarantine, for those that open under their
+    /// device's key: the server has the bytes, though none of them is `stored`. A whole frame of
+    /// an earlier epoch, played again into a new one, ends here.
+    /// Looked at only after the heal: until then they are not `stored`.
+    pub quarantined: BTreeMap<DevKey, [Vec<BlockKey>; 3]>,
     pub alerts: usize,
     /// The server's alerts, in order: what the differential compares.
     pub alert_log: Vec<Alert>,
@@ -537,11 +542,11 @@ impl Oracle {
                 .filter(|(_, d)| d.device_id == key)
                 .collect();
             for c in 0..3 {
-                let stored: HashSet<BlockKey> = snap
-                    .stored
-                    .get(&key)
-                    .map(|s| s[c].iter().copied().collect())
-                    .unwrap_or_default();
+                let kept: HashSet<BlockKey> = [&snap.stored, &snap.quarantined]
+                    .into_iter()
+                    .filter_map(|blocks| blocks.get(&key))
+                    .flat_map(|classes| classes[c].iter().copied())
+                    .collect();
                 let declared = merged(
                     snap.declared
                         .get(&key)
@@ -551,7 +556,7 @@ impl Oracle {
                 let mut checked = HashSet::new();
                 for (i, d) in &owners {
                     for rec in d.ledger.iter().filter(|r| r.class == c) {
-                        if stored.contains(&rec.key()) || !checked.insert(rec.key()) {
+                        if kept.contains(&rec.key()) || !checked.insert(rec.key()) {
                             continue;
                         }
                         if covers(&declared, rec.first_seq, rec.end_seq()) {
