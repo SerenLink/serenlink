@@ -1,6 +1,6 @@
 --- a/crates/sl-core/src/session.rs
 +++ b/crates/sl-core/src/session.rs
-@@ -287,7 +287,6 @@
+@@ -322,7 +322,6 @@
                          let (committed, backed_up) =
                              mark.map_or((0, 0), |m| (m.committed_next, m.backed_up_next));
                          log.ack(class, committed, backed_up)?;

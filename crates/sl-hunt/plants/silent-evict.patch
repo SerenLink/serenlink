@@ -1,22 +1,12 @@
 --- a/crates/sl-core/src/recorder.rs
 +++ b/crates/sl-core/src/recorder.rs
-@@ -386,18 +386,7 @@
-             // The declaration grew with the frames it names: plan for it and try again.
-             target = need;
-         };
--        if let Some((encoded, count)) = declaration {
--            match self.write_declaration(&encoded, count, log) {
--                Ok(declared) => sealed.push(declared),
--                // No room even for the declaration: nothing may be evicted undeclared.
--                Err(StorageError::Full) => return Ok(false),
--                Err(e) => return Err(e),
--            }
--            self.owed.clear();
--            for lost in pending {
--                log.release(lost);
--            }
--        }
-+        let _ = (declaration, &sealed, pending);
-         for (victim, frames) in &plan {
-             let lost = log.evict_through(*victim, frames[frames.len() - 1].next_offset)?;
-             self.forget_definitions(lost);
+@@ -710,7 +710,8 @@
+             let wrote = if log.used() + size(&declaration) > capacity {
+                 Err(StorageError::Full)
+             } else {
+-                self.write_declaration(&declaration, log, sealed)
++                let _ = &sealed;
++                Ok(())
+             };
+             match wrote {
+                 Ok(()) => {}
