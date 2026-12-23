@@ -813,14 +813,29 @@ def decode_block(buf, records):
     return b
 
 
+def zstd_frame_end(data, pos, checksum):
+    """Where the zstd frame whose first block is at pos ends (RFC 8878, 3.1.1 and 3.1.1.2): blocks
+    up to the one marked last, then 4 bytes of checksum if the header says so. Only the blocks'
+    headers are read; what is in them is for libzstd to judge. Past the data if the frame is cut."""
+    last = False
+    while not last and pos < len(data):
+        block = int.from_bytes(data[pos:pos + 3], "little")
+        last, kind, size = block & 1, block >> 1 & 3, block >> 3
+        need(kind != 3, "bad zstd payload: a block of the reserved type")
+        pos += 3 + (1 if kind == 1 else size)  # an RLE block is one byte, repeated size times
+    return pos + 4 * checksum if last else len(data) + 1
+
+
 def unzstd(data):
     """Spec 3.3: exactly one zstd frame, of at most MAX_BLOCKS bytes decompressed and a window of
     at most MAX_ZSTD_WINDOW, with nothing before or after it. The magic number is checked first,
     since libzstd skips a skippable frame. The window and the content size are read from the header
     here (RFC 8878, 3.1.1.1): python-zstandard has a window limit of its own and cannot read every
-    window a header can state, trusts a stated content size over max_output_size, and takes the
+    window a header can state, trusts a stated content size over a limit it is given, and takes the
     sizes 2^64 - 1 and 2^64 - 2 for "not stated" and "error". A single-segment frame has no window
-    byte: its window is its content size."""
+    byte: its window is its content size. The frame's end is found here too: python-zstandard says
+    nothing of data after a frame that states no content size, nor of a cut frame read as a stream.
+    It is read as a stream so that an output over the cap can be told from a malformed frame."""
     need(data[:4] == zstandard.FRAME_HEADER, "bad zstd payload: not a zstd frame")
     descriptor = data[4] if len(data) > 4 else 0
     single_segment = bool(descriptor & 0x20)
@@ -832,10 +847,15 @@ def unzstd(data):
     if len(data) >= at + length:  # a cut header is refused below
         size = int.from_bytes(data[at:at + length], "little") + (256 if length == 2 else 0)
         need(size <= MAX_BLOCKS, "zstd frame over 256 KiB")
+    end = zstd_frame_end(data, at + length, bool(descriptor & 4))
+    need(end <= len(data), "bad zstd payload: a cut zstd frame")
+    need(end == len(data), "bad zstd payload: data after the zstd frame")
     try:
-        return zstandard.ZstdDecompressor().decompress(data, max_output_size=MAX_BLOCKS, allow_extra_data=False)
+        out = zstandard.ZstdDecompressor().stream_reader(data).read(MAX_BLOCKS + 1)
     except zstandard.ZstdError as e:
         raise Refused(f"bad zstd payload: {e}") from None
+    need(len(out) <= MAX_BLOCKS, "zstd frame over 256 KiB")
+    return out
 
 
 def frame_blocks(frame):
