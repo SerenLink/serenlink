@@ -5,9 +5,9 @@
 - **Signature:** none of its own. The oracle allows alerts in any scenario with `Corrupt`; it showed
   up inside seed 378 (`OutOfOrder:Pump`, see HARNESS-001)
 - **Found with:** `sl-hunt run --profile storage --seeds 0..2000`, seed 378, while investigating it
-- **Test:** `tests/findings_storage.rs::stor_006_no_divergence` (hand-built; asserts the server
-  raised no `Diverged` alert)
-- **Accepted:** 2026-11-14, as residual 5 of declare before destroy (`README.md`). Its test stays `#[ignore]`.
+- **Test:** `tests/findings_storage.rs::stor_006_rot_at_the_mark_costs_one_alert_and_no_data`
+  (hand-built; asserts what was accepted: one `Diverged` alert, and nothing lost)
+- **Accepted:** 2026-11-14, as residual 5 of declare before destroy (`README.md`).
 
 ## Reproduction
 

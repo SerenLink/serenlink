@@ -10,8 +10,8 @@
   fail (`SilentLoss:Heal` 153, `PrematureTrim:Corrupt` 72, `PrematureTrim:Record` 25). At
   `--capacity 700`: 48 of 300. With `--without Corrupt` both are clean, and so are capacities from
   1000 up once STOR-005 and residual 2 are set aside (below).
-- **Test:** `tests/findings_storage.rs::stor_007_silentloss` (rebuilt with format 2: 1800 bytes, for a reserve of 1536)
-- **Accepted:** 2026-11-14, as residual 4 of declare before destroy (`README.md`): no real store is under 1 KiB, and a shell refuses to open one that small. Its test stays `#[ignore]`.
+- **Test:** `tests/findings_storage.rs::stor_007_the_smallest_store_declares_what_rots` (format 2: a store must hold twice the reserve of 1536 bytes, and in one that does it does not happen)
+- **Accepted:** 2026-11-14, as residual 4 of declare before destroy (`README.md`): no real store is under 1 KiB, and a shell refuses to open one that small.
 
 ## Reproduction
 

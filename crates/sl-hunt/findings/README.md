@@ -13,15 +13,20 @@ one are left out.
 
 ## Current status
 
-Known failing seeds, so a hunt does not report them as new:
+One known failing seed: `storage` 1071, STOR-008. Last run wide on 2026-12-23, with format 2,
+protocol 2 and their own faults in the hunt (`HUNTING.md`): `everything` 0..2000 on each server
+and compared, `storage` 0..3000, `byzantine` and `gateway` 0..2000 on the gateway, `identity`
+0..1000, `control` 0..500 and `credit` 0..500 on the gateway.
 
-The `everything` profile has one known failing seed in `0..2000`: 11 (`PrematureTrim:Corrupt`),
-residual 1 of declare-before-destroy (a newest frame header rotted in more than one bit reads as a
-torn write). It fails identically on `--server ref` and `--server gateway`, so `--differential`
-reports no failure for it: the servers agree. `credit` and `server-identity` over `0..300` on
-`--server gateway` fail none.
-The `storage` profile's three failures in `0..2000` (872, 917, 1139) are residual 1 as well.
-Seed 335 of `everything`, once seen failing on `--server ref`, passes.
+One finding is open, STOR-008 (`HiddenOutage:Heal`): the only record a log ever held rots in its
+header, and the outage after it is not declared. The spec does not say from when it should be. It
+takes a rot before the metadata is first written, so a wide enough `storage` run can meet it. Its
+test is the only one ignored.
+
+Residual 1's four seeds (`storage` 872, 917 and 1139, `everything` 11) are kept as shrunk
+scenarios in `tests/findings_storage.rs`, for the seeds themselves have come to mean other
+scenarios. The two accepted findings' tests hold what was accepted: STOR-006 costs one alert and
+no data, and STOR-007 does not happen in the smallest store allowed.
 
 `cargo mutants -p sl-server-core`, last run 2026-11-23: 451 mutants, 13 survivors, each recorded
 equivalent below; the killing tests are in `sl-server-core/tests/mutants.rs`.
@@ -34,11 +39,13 @@ and only then trims; rot found while the device runs is declared as well. Part o
 reserve that only declarations may use. What the rule does not cover, its residuals, by the
 numbers used below and in the finding files:
 
-- **Residual 1**: the header of the newest frame rots in more than one bit while the metadata's
-  `next_seq` is behind it. Its range cannot be known, so it is truncated as a torn write.
+- **Residual 1** (fixed by format 2, whose record ends in a trailer that names its range): the
+  header of the newest frame rots in more than one bit while the metadata's `next_seq` is behind
+  it. Its range could not be known, so it was truncated as a torn write. What is left is a newest
+  record rotted in both its header and its trailer.
 - **Residual 2** (fixed, last section): a P0 frame that carried declarations rots, and that is
   found after a reboot or in a device restored from an image.
-- **Residual 4**: STOR-007, a store under 1 KiB.
+- **Residual 4**: STOR-007, a store under twice the declaration reserve (3 KiB since format 2).
 - **Residual 5**: STOR-006, a frame whose header rots at the server's mark.
 
 ## Index
@@ -57,6 +64,13 @@ listed together and both kept, because each test covers a different path.
 | ADV-003 | data-loss | byzantine | `PrematureTrim:Pump`, `OutOfOrder:Pump` | Two batches swapped in flight: the later one is taken as an eviction gap, and the earlier one is acked but never stored. |
 | ADV-004 | data-loss | byzantine | `PrematureTrim:Deliver`, `PrematureTrim:Heal` | A batch damaged in flight fails its hash and is quarantined, the mark advances anyway, and the device trims its intact copy. |
 | ADV-002 | panic | bug | hand-built | A 62-byte batch that understates its record count makes `RefServer` allocate about 33 MiB. The `MAX_RECORDS` limit checks the claimed count, not the real one. |
+
+With the faults of protocol 2, 2026-12-23:
+
+| ID | Severity | Class | Signature | Statement |
+|---|---|---|---|---|
+| STOR-008 | data-loss | spec-gap | `HiddenOutage:Heal` | The only record a log ever held rots in its header before the metadata names one. The record is declared lost, but not the time the device was off after it. Open. |
+| HARNESS-002 | none | harness | `OutOfOrder:Heal`, `OutOfOrder:Pump` | A block quarantined because the driver damaged its frame was judged by when its second copy was stored. Fixed. |
 
 Masking: STOR-003 and STOR-004 fail every run at small capacity, so eviction in every class order
 has not been judged. STOR-001 and STOR-002 trip 41% of `storage` seeds. Fix these first, then
