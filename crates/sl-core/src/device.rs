@@ -84,7 +84,9 @@ impl<S: Storage, K: ArtifactSink> Device<S, K> {
     /// Open the log on `storage` and the trust anchor over its slots, with `baseline` as the
     /// compiled-in store, and declare the time since the last boot and what the log lost. The
     /// device is then ready to record. The `Recovery` says what was lost, for the shell to
-    /// report; the blocks are those the declaration was sealed in.
+    /// report; the blocks are those the declaration was sealed in. A trust slot that cannot be
+    /// read does not keep the device from opening: it runs on the newest store it can read, and
+    /// `take_storage_fault` returns the error.
     ///
     /// A shell that keeps no boot counter of its own reads the newest id from
     /// `DurableLog::last_boot`, or from `OpenDeviceError::BootId`.
@@ -128,6 +130,7 @@ impl<S: Storage, K: ArtifactSink> Device<S, K> {
         // nothing until the declaration is durable, and returns the error.
         let _ = recorder.start(&recovery, cfg.restart, now_ms, &mut log, &mut sealed);
         let control = Control::new(cfg.hardware_id.clone(), cfg.running);
+        let storage_fault = anchor.fault();
         let device = Self {
             cfg,
             log,
@@ -138,7 +141,7 @@ impl<S: Storage, K: ArtifactSink> Device<S, K> {
             sink,
             gnss: None,
             server_anchors: 0,
-            storage_fault: None,
+            storage_fault,
         };
         Ok((device, recovery, sealed))
     }
@@ -309,6 +312,8 @@ impl<S: Storage, K: ArtifactSink> Device<S, K> {
         out
     }
 
+    /// The last storage error of `poll` reading frames or of `open` reading a trust slot, given
+    /// once, for the shell to report.
     pub fn take_storage_fault(&mut self) -> Option<StorageError> {
         self.storage_fault.take()
     }

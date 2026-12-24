@@ -1,12 +1,15 @@
 mod common;
 
 use common::keys;
+use common::unreadable::Unreadable;
 use sl_core::device::{Device, DeviceConfig, OpenDeviceError};
 use sl_core::framer::Limits;
 use sl_core::mem_sink::MemSink;
 use sl_core::mem_storage::MemStorage;
 use sl_core::recorder::{EntryError, RecorderConfig, Restart};
 use sl_core::session::{Phase, SessionError};
+use sl_core::storage::StorageError;
+use sl_core::trust::{OfferError, TRUST_SLOTS};
 use sl_proto::artifact::{ArtifactKind, MAX_CHUNK, Outcome, Reason};
 use sl_proto::auth::{KeySigner, Signer as _};
 use sl_proto::block::{Block, Define, Entry, EntryKind, Leap, TimeAnchor};
@@ -397,6 +400,36 @@ fn a_stale_trust_store_is_reported_and_still_used() {
     assert_eq!(d.trust_is_stale(1), Some(true));
     // It still verifies what its keys signed.
     assert_eq!(offered_tables(&mut d, 1), None);
+}
+
+#[test]
+fn an_unreadable_trust_slot_is_a_storage_fault_and_the_device_still_runs() {
+    let store =
+        |version| keys::sign_store(&keys::store_of(version, &[keys::RELEASE]), &[keys::RELEASE]);
+    let mut d = opened();
+    assert_eq!(d.take_storage_fault(), None);
+    d.offer_trust(&store(2)).unwrap();
+    d.offer_trust(&store(3)).unwrap();
+    let (storage, sink) = d.into_parts();
+    let storage = Unreadable::new(storage, &TRUST_SLOTS[1..]);
+    let (mut d, ..) = Device::open(cfg(2), storage, sink, &baseline(), 0).unwrap();
+    assert_eq!(d.trust().version, 2);
+    assert_eq!(d.take_storage_fault(), Some(StorageError::Io));
+    assert_eq!(d.take_storage_fault(), None);
+
+    // A store it cannot keep is not used either, nor named in the Hello.
+    assert_eq!(
+        d.offer_trust(&store(4)),
+        Err(OfferError::Storage(StorageError::Io))
+    );
+    let Some(Body::Hello(hello)) = d.connect([9; 32], 0).unwrap().body else {
+        panic!("not a hello")
+    };
+    assert_eq!(hello.trust_version, 2);
+    d.sample(Class::P1, &def(), false, 10, Value::F64(4.5));
+    let mut sealed = Vec::new();
+    d.flush(20, &mut sealed).unwrap();
+    assert!(!sealed.is_empty());
 }
 
 #[test]
