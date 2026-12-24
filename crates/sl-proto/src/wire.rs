@@ -1,4 +1,7 @@
 //! Protobuf messages. Field tags are the contract: never reuse or renumber one.
+//!
+//! "spec" in this file is the device engine spec,
+//! `docs/specs/2026-12-22-device-engine-and-protocol-2-design.md`.
 use alloc::string::String;
 use alloc::vec::Vec;
 

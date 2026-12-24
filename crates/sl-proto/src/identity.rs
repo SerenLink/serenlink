@@ -155,7 +155,8 @@ impl IdentityCert {
     }
 }
 
-/// What the server signs in its Challenge. Protocol 2 keeps it as it was (design 5.1).
+/// What the server signs in its Challenge. Protocol 2 keeps it as it was (section 5.1 of the
+/// device engine spec).
 pub fn server_message(
     binding: &[u8; 32],
     nonce: &[u8; 32],
