@@ -2228,6 +2228,8 @@ git add -A crates && git commit -m "protocol: trust stores, certificates and man
 > 9. **Deleted beyond Step 7's list:** `ArtifactKind::is_release`, true of every kind now that a configuration is one.
 >
 > **Amended 2026-12-24 (#198, owner's decision).** `Control` keeps no time of its own. Step 4's `self.now_utc_ms`, set by `on_offer` alone, missed an anchor that came, or a `fresh_until` that passed, after the Offer. `on_offer`, `poll`, `on_chunk`, `finish` and `report_failed` each take `now_utc_ms`, and `Device::finish` takes `now_ms`. What has gone stale is refused at the next `poll` or `Chunk`, or when a deferred apply finishes: `finish(Applied)` then returns `false`. The shell must call `finish` before it makes the artifact active, as the simulated boat and the hunt already did; two comments said after.
+>
+> **Amended 2026-12-24 (#199, owner's decision).** Step 3's anchor no longer takes a trust slot that cannot be read as empty. `Device::open` still succeeds, on the newest store that can be read, and `Device::take_storage_fault` returns the error (`TrustAnchor::fault`). That slot is not written until a later `open` reads it. A store whose only free slot it is changes nothing: `offer` gives `OfferError::Storage` and the server is told `Failed` with reason `Storage`, as when a write fails. A slot that is read but does not hold an intact store still counts as empty.
 
 ---
 
