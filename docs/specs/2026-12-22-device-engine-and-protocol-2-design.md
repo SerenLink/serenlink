@@ -192,7 +192,9 @@ anything, marks bounded by what was sent, lineage by chain, `Resync` on divergen
 - **Install check.** The control lane refuses a firmware manifest when none of its protocol
   versions is one the server speaks. The device knows those from `Welcome` or `UpdateRequired`.
 - **Freshness.** A manifest's `fresh_until` is checked against the latest valid GNSS anchor, never
-  against server time. With no such anchor it is not checked. A stale trust store is reported and
+  against server time. With no such anchor it is not checked. It is checked against the time as it
+  is then: at the offer, before a download starts and before an artifact is applied, a deferred
+  one included, and one found stale is refused as `Stale`. A stale trust store is reported and
   goes on being used: a device must not go dark because it was laid up.
 - **Configuration is a release kind.** In v2 the online identity key signed a configuration for one
   device. Format 2 gives configuration a release-key role and no device id, so the server offers a
