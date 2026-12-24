@@ -7,7 +7,7 @@ use sl_core::mem_sink::MemSink;
 use sl_core::mem_storage::MemStorage;
 use sl_core::recorder::{EntryError, RecorderConfig, Restart};
 use sl_core::session::{Phase, SessionError};
-use sl_proto::artifact::ArtifactKind;
+use sl_proto::artifact::{ArtifactKind, MAX_CHUNK, Outcome, Reason};
 use sl_proto::auth::{KeySigner, Signer as _};
 use sl_proto::block::{Block, Define, Entry, EntryKind, Leap, TimeAnchor};
 use sl_proto::compress::Compression;
@@ -18,7 +18,8 @@ use sl_proto::refusal::Refusal;
 use sl_proto::trust::TrustStore;
 use sl_proto::value::{Value, ValueType};
 use sl_proto::wire::{
-    Body, Challenge, DeviceState, Envelope, Offer, PROTOCOL_VERSION, UpdateRequired, Welcome,
+    Body, Challenge, Chunk, DeviceState, Envelope, Offer, PROTOCOL_VERSION, Report, UpdateRequired,
+    Welcome,
 };
 
 fn baseline() -> Vec<u8> {
@@ -413,4 +414,200 @@ fn a_manifest_for_other_hardware_is_refused() {
         panic!("{out:?}");
     };
     assert_eq!(r.reason, u32::from(Refusal::WrongHardware.code()));
+}
+
+const STALE_MS: u64 = keys::FRESH_UNTIL_MS + 1;
+
+/// Tables version `version`, fresh until `keys::FRESH_UNTIL_MS`, whose body is two chunks.
+fn tables(version: u32) -> (Vec<u8>, Vec<u8>) {
+    let body = vec![version as u8; MAX_CHUNK + 100];
+    let m = keys::manifest(ArtifactKind::Tables, version, &body);
+    (keys::sign_manifest(&m, &[keys::RELEASE]), body)
+}
+
+fn offer(d: &mut Device<MemStorage, MemSink>, signed: &[&Vec<u8>], now_ms: u64) {
+    let signed = signed.iter().map(|s| s.to_vec()).collect();
+    d.receive(Envelope::of(Body::Offer(Offer { signed })), now_ms)
+        .unwrap();
+}
+
+/// The offset of the one `Fetch` a poll at `now_ms` sends, which must be all it sends.
+fn fetched(d: &mut Device<MemStorage, MemSink>, version: u32, now_ms: u64) -> u64 {
+    let out = d.poll(now_ms);
+    let [
+        Envelope {
+            body: Some(Body::Fetch(f)),
+        },
+    ] = &out[..]
+    else {
+        panic!("not one fetch: {out:?}");
+    };
+    assert_eq!((f.kind, f.version), (ArtifactKind::Tables as u32, version));
+    f.offset
+}
+
+fn chunk(d: &mut Device<MemStorage, MemSink>, version: u32, body: &[u8], at: u64, now_ms: u64) {
+    let from = at as usize;
+    let chunk = Chunk {
+        kind: ArtifactKind::Tables as u32,
+        version,
+        offset: at,
+        bytes: body[from..(from + MAX_CHUNK).min(body.len())].to_vec(),
+    };
+    d.receive(Envelope::of(Body::Chunk(chunk)), now_ms).unwrap();
+}
+
+/// Fetch and answer until nothing more is asked for.
+fn download(d: &mut Device<MemStorage, MemSink>, version: u32, body: &[u8], now_ms: u64) {
+    for at in [0, MAX_CHUNK as u64] {
+        assert_eq!(fetched(d, version, now_ms), at);
+        chunk(d, version, body, at, now_ms);
+    }
+}
+
+fn report(version: u32, outcome: Outcome, reason: u32) -> Envelope {
+    Envelope::of(Body::Report(Report {
+        kind: ArtifactKind::Tables as u32,
+        version,
+        outcome: outcome as u32,
+        reason,
+    }))
+}
+
+fn stale(version: u32) -> Envelope {
+    report(version, Outcome::Refused, Refusal::Stale.code().into())
+}
+
+#[test]
+fn tables_found_stale_after_the_offer_are_never_fetched() {
+    // The first anchor comes after the Offer.
+    let (t, _) = tables(2);
+    let mut d = active();
+    offer(&mut d, &[&t], 0);
+    d.anchor(anchor(1, STALE_MS, AnchorSource::Gnss));
+    assert_eq!(d.poll(1), [stale(2)]);
+    assert!(d.poll(2).is_empty());
+    offer(&mut d, &[&t], 3);
+    assert!(d.poll(3).is_empty(), "reported once a session");
+
+    // Or the time passes with no new anchor.
+    let mut d = active();
+    d.anchor(anchor(0, keys::FRESH_UNTIL_MS, AnchorSource::Gnss));
+    offer(&mut d, &[&t], 0);
+    assert_eq!(d.poll(1), [stale(2)]);
+}
+
+#[test]
+fn tables_that_go_stale_between_the_fetch_and_the_last_chunk_are_not_applied() {
+    let (t, body) = tables(2);
+    let mut d = active();
+    offer(&mut d, &[&t], 0);
+    assert_eq!(fetched(&mut d, 2, 0), 0);
+    chunk(&mut d, 2, &body, 0, 0);
+    let at = fetched(&mut d, 2, 0);
+    d.anchor(anchor(1, STALE_MS, AnchorSource::Gnss));
+    chunk(&mut d, 2, &body, at, 1);
+    assert!(d.sink().applied().is_empty());
+    assert_eq!(d.running(ArtifactKind::Tables), 1);
+    assert_eq!(d.poll(1), [stale(2)]);
+    assert!(d.poll(2).is_empty());
+}
+
+#[test]
+fn a_fetch_in_flight_for_tables_gone_stale_still_holds_back_the_next() {
+    let (t2, body2) = tables(2);
+    let body3 = vec![3; MAX_CHUNK + 100];
+    let m3 = Manifest {
+        fresh_until_ms: Some(u64::MAX),
+        ..keys::manifest(ArtifactKind::Tables, 3, &body3)
+    };
+    let t3 = keys::sign_manifest(&m3, &[keys::RELEASE]);
+    let mut d = active();
+    offer(&mut d, &[&t2], 0);
+    assert_eq!(fetched(&mut d, 2, 0), 0);
+    chunk(&mut d, 2, &body2, 0, 0);
+    let at = fetched(&mut d, 2, 0);
+    d.anchor(anchor(1, STALE_MS, AnchorSource::Gnss));
+    assert_eq!(d.poll(1), [stale(2)], "reported while the Fetch is out");
+    offer(&mut d, &[&t3], 1);
+    assert!(d.poll(1).is_empty(), "one Fetch at a time");
+    chunk(&mut d, 2, &body2, at, 1);
+    // What the sink still held of version 2 is discarded.
+    download(&mut d, 3, &body3, 1);
+    assert_eq!(d.sink().applied(), [(m3, body3)]);
+    assert_eq!(d.poll(1), [report(3, Outcome::Applied, 0)]);
+}
+
+/// A device whose sink deferred tables version 2, fresh as far as it knows.
+fn deferring() -> (Device<MemStorage, MemSink>, Vec<u8>) {
+    let (t, body) = tables(2);
+    let mut d = active();
+    d.sink_mut().set_defer(true);
+    offer(&mut d, &[&t], 0);
+    download(&mut d, 2, &body, 0);
+    assert!(d.control().is_deferred(ArtifactKind::Tables, 2));
+    assert!(d.poll(0).is_empty());
+    (d, t)
+}
+
+fn finish(d: &mut Device<MemStorage, MemSink>, outcome: Outcome, reason: Reason, now: u64) -> bool {
+    d.finish(ArtifactKind::Tables, 2, outcome, reason, now)
+}
+
+#[test]
+fn a_deferred_apply_that_went_stale_is_refused_when_it_finishes() {
+    let (mut d, t) = deferring();
+    d.anchor(anchor(1, STALE_MS, AnchorSource::Gnss));
+    assert!(!finish(&mut d, Outcome::Applied, Reason::None, 1));
+    assert_eq!(d.running(ArtifactKind::Tables), 1);
+    assert!(!d.control().is_deferred(ArtifactKind::Tables, 2));
+    assert_eq!(d.poll(1), [stale(2)]);
+    assert!(!finish(&mut d, Outcome::Applied, Reason::None, 1));
+    offer(&mut d, &[&t], 1);
+    assert!(d.poll(1).is_empty(), "reported once a session");
+}
+
+#[test]
+fn a_deferred_apply_is_refused_as_soon_as_it_is_known_stale() {
+    let (mut d, _) = deferring();
+    d.anchor(anchor(1, STALE_MS, AnchorSource::Gnss));
+    assert_eq!(d.poll(1), [stale(2)]);
+    assert!(!finish(&mut d, Outcome::Applied, Reason::None, 1));
+    assert!(d.poll(1).is_empty());
+}
+
+#[test]
+fn a_deferred_apply_that_failed_is_reported_failed_though_stale() {
+    let (mut d, _) = deferring();
+    d.anchor(anchor(1, STALE_MS, AnchorSource::Gnss));
+    assert!(finish(&mut d, Outcome::Failed, Reason::Apply, 1));
+    let failed = report(2, Outcome::Failed, Reason::Apply as u32);
+    assert_eq!(d.poll(1), [failed]);
+}
+
+#[test]
+fn without_a_valid_anchor_freshness_is_not_checked() {
+    let (mut d, _) = deferring();
+    d.anchor(anchor(1, STALE_MS, AnchorSource::Server));
+    d.anchor(TimeAnchor {
+        valid: false,
+        ..anchor(1, STALE_MS, AnchorSource::Gnss)
+    });
+    assert!(d.poll(1).is_empty());
+    assert!(finish(&mut d, Outcome::Applied, Reason::None, 1));
+    assert_eq!(d.poll(1), [report(2, Outcome::Applied, 0)]);
+}
+
+#[test]
+fn what_already_runs_is_not_reported_stale_later() {
+    let (t, body) = tables(2);
+    let mut d = active();
+    offer(&mut d, &[&t], 0);
+    download(&mut d, 2, &body, 0);
+    assert_eq!(d.poll(0), [report(2, Outcome::Applied, 0)]);
+    d.anchor(anchor(1, STALE_MS, AnchorSource::Gnss));
+    assert!(d.poll(1).is_empty());
+    offer(&mut d, &[&t], 1);
+    assert!(d.poll(1).is_empty());
+    assert_eq!(d.running(ArtifactKind::Tables), 2);
 }

@@ -211,7 +211,7 @@ impl Boat {
 
     /// The device's gates open (or not) on an apply the sink deferred: the body is made active,
     /// or the apply fails. The report goes with the next `poll` of an active session. Nothing
-    /// happens unless the control lane deferred that apply.
+    /// happens unless the control lane deferred that apply and it is still fresh.
     pub fn finish_deferred(&mut self, kind: ArtifactKind, version: u32, applied: bool) {
         // Only what the sink holds: a partial a power cut lost cannot be applied.
         let held = self
@@ -224,7 +224,11 @@ impl Boat {
             (Some(_), true) => (Outcome::Applied, Reason::None),
             _ => (Outcome::Failed, Reason::Apply),
         };
-        if !self.dev_mut().finish(kind, version, outcome.0, outcome.1) {
+        let now = self.mono_ms;
+        if !self
+            .dev_mut()
+            .finish(kind, version, outcome.0, outcome.1, now)
+        {
             return;
         }
         if let (Some(m), Outcome::Applied) = (held, outcome.0) {

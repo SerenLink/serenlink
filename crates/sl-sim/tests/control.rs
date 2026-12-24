@@ -2,7 +2,7 @@
 //! or device changes, downloads a boat applies and reports, and what a server refuses.
 use std::collections::BTreeMap;
 
-use sl_proto::artifact::{ArtifactKind, Outcome, Reason};
+use sl_proto::artifact::{ArtifactKind, MAX_CHUNK, Outcome, Reason};
 use sl_proto::ids::Class;
 use sl_proto::manifest::Manifest;
 use sl_proto::refusal::Refusal;
@@ -649,6 +649,62 @@ fn a_reason_is_kept_as_the_device_sent_it<S: NewServer>() {
     );
 }
 
+/// A device that learns the time during a download refuses what it had begun to fetch: between
+/// two chunks, or after the last. The session goes on, and a Fetch is still answered.
+fn a_stale_refusal_during_a_download_is_kept_and_the_session_goes_on<S: NewServer>() {
+    let reason: u32 = Refusal::Stale.code().into();
+    let b = body(MAX_CHUNK + 100, 17);
+    for fetched in 1..=2 {
+        let mut w = World::<S>::new(1, ROOMY);
+        let device = w.boats[0].device_id;
+        fleet(&mut w.server, ArtifactKind::Tables, 2, &b);
+        let (sid, _, _) = handshake(&mut w.server, &mut w.boats[0]);
+        let at = [0, MAX_CHUNK];
+        let fetch = |server: &mut S, i: usize| {
+            let msg = Body::Fetch(Fetch {
+                kind: ArtifactKind::Tables as u32,
+                version: 2,
+                offset: at[i] as u64,
+            });
+            let reply = server.on_message(sid, Envelope::of(msg));
+            assert!(!reply.close);
+            let chunk = Chunk {
+                kind: ArtifactKind::Tables as u32,
+                version: 2,
+                offset: at[i] as u64,
+                bytes: b[at[i]..(at[i] + MAX_CHUNK).min(b.len())].to_vec(),
+            };
+            assert_eq!(reply.out, vec![Envelope::of(Body::Chunk(chunk))]);
+        };
+        for i in 0..fetched {
+            fetch(&mut w.server, i);
+        }
+        let report = Report {
+            kind: ArtifactKind::Tables as u32,
+            version: 2,
+            outcome: Outcome::Refused as u32,
+            reason,
+        };
+        let reply = w.server.on_message(sid, Envelope::of(Body::Report(report)));
+        assert!(!reply.close && reply.out.is_empty(), "{reply:?}");
+        assert_eq!(
+            reported(&w.server, &device),
+            vec![(ArtifactKind::Tables, 2, Outcome::Refused, reason)]
+        );
+        assert_eq!(
+            w.server.alerts(),
+            &[Alert::Artifact {
+                device,
+                kind: ArtifactKind::Tables,
+                version: 2,
+                outcome: Outcome::Refused,
+                reason,
+            }]
+        );
+        fetch(&mut w.server, 0);
+    }
+}
+
 fn a_big_download_leaves_the_durable_lane_alone<S: NewServer>() {
     let mut w = World::<S>::new(1, ROOMY);
     let device = w.boats[0].device_id;
@@ -803,6 +859,7 @@ sl_sim::every_server! {
     a_default_configuration_reaches_every_boat_of_its_hardware,
     a_boat_refuses_what_is_for_other_hardware,
     a_reason_is_kept_as_the_device_sent_it,
+    a_stale_refusal_during_a_download_is_kept_and_the_session_goes_on,
     a_big_download_leaves_the_durable_lane_alone,
     a_deferred_apply_reports_later,
 }

@@ -771,7 +771,8 @@ impl HuntDevice {
                 (Outcome::Failed, Reason::Apply)
             };
             // Only what the control lane deferred: nothing else is made active, or reported.
-            if !self.dev_mut().finish(kind, m.version, outcome, reason) {
+            let now = self.mono_ms;
+            if !self.dev_mut().finish(kind, m.version, outcome, reason, now) {
                 continue;
             }
             if held {
