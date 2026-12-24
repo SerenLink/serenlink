@@ -814,8 +814,7 @@ fn a_log_of_another_version_is_an_error_and_never_an_empty_log() {
 
 #[test]
 fn bytes_that_only_start_like_a_v1_log_are_a_torn_write() {
-    let mut raw = unhex(V1_FRAME);
-    raw[1] ^= 1;
+    let raw = [0xA5; 100];
     let mut storage = MemStorage::new(1 << 20);
     storage.append(Class::P0, &raw).unwrap();
     let (log, recovery) = DurableLog::open(storage).unwrap();
