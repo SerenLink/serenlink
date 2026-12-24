@@ -369,12 +369,24 @@ fn a_failed_commit_closes_the_session_and_nothing_moves() {
 #[test]
 fn a_fault_for_another_device_waits_for_a_group_that_holds_it() {
     let mut g = gateway(Witness::Snapshot);
+    g.register(
+        OTHER,
+        test_identity::registration(&OTHER, signer().public_key(), DeviceState::Active),
+    )
+    .unwrap();
     let (sid, _) = handshake(&mut g, &[], [0; 3]);
-    g.fail_next_commit(CommitFault::Device([0xee; 16]));
+    g.fail_next_commit(CommitFault::Device(OTHER));
     assert_eq!(
         acks(&send(&mut g, sid, frame(START, Class::P0, 0, 1)).out),
         [(0, 1, 0)]
     );
+    // Still armed: the next group is the other device's first epoch, and it fails.
+    let other = g.connect([0xB1; 32]);
+    let reply = handshake_as_on(&mut g, OTHER, other, &[], [0; 3]);
+    assert!(reply.close && reply.out.is_empty(), "{reply:?}");
+    assert_eq!(g.store().epoch(&OTHER), None);
+    let (_, out) = handshake_as(&mut g, OTHER, &[], [0; 3]);
+    assert_eq!(welcome_of(&out).epoch.len(), 16, "the fault was used up");
 }
 
 #[test]
