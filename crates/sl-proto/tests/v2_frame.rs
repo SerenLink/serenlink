@@ -808,7 +808,7 @@ fn a_stated_content_size_over_the_cap_is_too_large() {
 }
 
 /// RFC 8878, 3.1.1.2.4: a block decompresses to at most the smaller of the window and 128 KiB.
-/// libzstd's one-call decompression holds raw and RLE blocks to it only from 1.6.0 on.
+/// libzstd's one-call decompression holds every block to it only from 1.6.0 on.
 #[cfg(feature = "zstd")]
 #[test]
 fn a_zstd_block_is_at_most_the_window_and_128_kib() {
@@ -835,6 +835,39 @@ fn a_zstd_block_is_at_most_the_window_and_128_kib() {
                     "{case}"
                 );
             }
+            // A compressed block's own size is held to the limit too. Of `size` bytes, it is a
+            // 3-byte literals header (raw, 20-bit length), the literals, and no sequences: it
+            // decompresses to 4 bytes less than its size.
+            let compressed = |size: usize| {
+                let len = size - 4;
+                let mut content = ((len as u32) << 4 | 0b1100).to_le_bytes()[..3].to_vec();
+                content.resize(3 + len, b'a');
+                content.push(0);
+                let mut f = zstd_header(window, sized.then_some(len));
+                f.extend_from_slice(&zstd_block(2, size, &content, true));
+                decompress(Compression::Zstd, &f, MAX_FRAME_BLOCKS_BYTES).map(|out| out.len())
+            };
+            let case = format!("window {window:#x}, size stated {sized}, compressed");
+            assert_eq!(compressed(limit), Ok(limit - 4), "{case}");
+            assert_eq!(compressed(limit + 1), Err(DecodeError::Truncated), "{case}");
+            // So is what it decompresses to, however small it is: one literal, and one sequence
+            // that repeats it `len - 1` times (RLE codes: 1 literal, the last offset, and a match
+            // length code with its extra bits, below a 1 that ends the bitstream).
+            let repeated = |len: usize| {
+                let (code, base, bits) = match limit {
+                    1024 => (45, 515, 9),
+                    _ => (52, 65_539, 16),
+                };
+                let stream = (1u32 << bits | (len as u32 - 1 - base)).to_le_bytes();
+                let mut content = vec![1 << 3, b'a', 1, 0x54, 1, 0, code];
+                content.extend_from_slice(&stream[..bits / 8 + 1]);
+                let mut f = zstd_header(window, sized.then_some(len));
+                f.extend_from_slice(&zstd_block(2, content.len(), &content, true));
+                decompress(Compression::Zstd, &f, MAX_FRAME_BLOCKS_BYTES).map(|out| out.len())
+            };
+            let case = format!("window {window:#x}, size stated {sized}, a match");
+            assert_eq!(repeated(limit), Ok(limit), "{case}");
+            assert_eq!(repeated(limit + 1), Err(DecodeError::Truncated), "{case}");
         }
     }
 
