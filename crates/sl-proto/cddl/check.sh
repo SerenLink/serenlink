@@ -4,7 +4,8 @@
 #   nix shell --inputs-from . nixpkgs#cddl -c crates/sl-proto/cddl/check.sh
 # Everything in vectors/ needs a line in `checks` below, or in `not_cbor` if it is not one CBOR
 # item; one without fails the run. Then instances built here by hand, never committed, check the
-# rules for headers and envelopes both ways: each one broken in a single place is refused.
+# rules for headers and envelopes, a log key's roles and a log entry's kind both ways: each one
+# broken in a single place is refused.
 set -euo pipefail
 shopt -s nullglob
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -124,7 +125,7 @@ fmt=$(int -65538) size=$(int -65539) time=$(int -65540)
 ed=$(int -19) slh=$(int -65537) two=$(int 2)
 kid16=$(bstr "$(fill 16)") ed_sig=$(bstr "$(fill 64)") slh_sig=$(bstr "$(fill 7856)")
 crit_fmt=$(arr "$fmt")
-float2=f94000 float1=f93c00
+float2=f94000 float1=f93c00 float0=f90000 float32=f95000
 
 # header_cases <rule> <label value ...>: the protected header given is right. Then each of its
 # labels is left out, and labels that no header lists are added. (That each envelope holds its
@@ -209,6 +210,7 @@ for kind in trust-store release-manifest identity-cert device-cert frame; do
     "$(bstr "$(printf '%s' "$(content_type "$kind")" | od -An -v -tx1 | tr -d ' \n')")" "${body[@]}"
   bad_label "$protected" "crit empty" "$crit" "$(arr)" "${body[@]}"
   bad_label "$protected" "crit with a label no one knows" "$crit" "$(arr "$fmt" "$(int -65600)")" "${body[@]}"
+  bad_label "$protected" "crit of a label no one knows, alone" "$crit" "$(arr "$(int -65600)")" "${body[@]}"
   bad_label "$protected" "crit with a checkpoint's label" "$crit" "$(arr "$fmt" "$size")" "${body[@]}"
   bad_label "$protected" "crit twice the same label" "$crit" "$(arr "$fmt" "$fmt")" "${body[@]}"
   bad_label "$protected" "crit a label, not a list" "$crit" "$fmt" "${body[@]}"
@@ -289,6 +291,13 @@ bad_alg_and_kid "$rule" "${ed_header[@]}"
 good "$rule" "the SLH-DSA half" "$(map "${slh_header[@]}")"
 bad_label "$rule" "content type of another kind" "$type" "$(tstr "$(content_type frame)")" "${ed_header[@]}"
 bad_label "$rule" "crit of format only" "$crit" "$crit_fmt" "${ed_header[@]}"
+crit_labels=("$fmt" "$size" "$time") crit_names=(format "tree size" "checkpoint time")
+for i in 0 1 2; do
+  bad_label "$rule" "crit without ${crit_names[i]}" "$crit" \
+    "$(arr "${crit_labels[@]:0:i}" "${crit_labels[@]:i+1}")" "${ed_header[@]}"
+  bad_label "$rule" "crit with a label no one knows for ${crit_names[i]}" "$crit" \
+    "$(arr "${crit_labels[@]:0:i}" "$(int -65600)" "${crit_labels[@]:i+1}")" "${ed_header[@]}"
+done
 bad_label "$rule" "crit in another order" "$crit" "$(arr "$size" "$fmt" "$time")" "${ed_header[@]}"
 bad_label "$rule" "crit with vds" "$crit" "$(arr "$vds" "$fmt" "$size" "$time")" "${ed_header[@]}"
 bad_label "$rule" "crit with a label no one knows" "$crit" "$(arr "$fmt" "$size" "$time" "$(int -65600)")" "${ed_header[@]}"
@@ -361,6 +370,20 @@ bad anchor "the SLH-DSA checkpoint first" "$(anchor "$slh_checkpoint" "$ed_check
 bad anchor "the Ed25519 checkpoint alone" "$(anchor "$ed_checkpoint")"
 bad anchor "the Ed25519 checkpoint twice" "$(anchor "$ed_checkpoint" "$ed_checkpoint")"
 bad anchor "receipts for checkpoints" "$(anchor "$ed_receipt" "$slh_receipt")"
+
+# A log key's roles and a log entry's kind, each a single number.
+log_key() { map 01 "$hash" 02 "$hash" 03 "$1"; }
+good release-key "the log key the case below breaks" "$(log_key "$(int 32)")"
+bad release-key "roles 32.0, a float" "$(log_key "$float32")"
+genesis_entry() { arr "$1" "$hash" 05; }
+frame_entry() { arr "$1" "$hash" 05 "$kid16" "$kid16" 00 01 02; }
+device_cert_entry() { arr "$1" "$hash" 05 "$kid16" 01; }
+good log-entry "the genesis entry the case below breaks" "$(genesis_entry 00)"
+bad log-entry "genesis of kind 0.0, a float" "$(genesis_entry "$float0")"
+good log-entry "the frame entry the case below breaks" "$(frame_entry 01)"
+bad log-entry "frame of kind 1.0, a float" "$(frame_entry "$float1")"
+good log-entry "the device certificate entry the case below breaks" "$(device_cert_entry 02)"
+bad log-entry "device certificate of kind 2.0, a float" "$(device_cert_entry "$float2")"
 
 # The tool runs side by side, on a few instances each time. Few, because what it says of a list
 # that does not match quotes, escaped again, all it said of lists before, and soon runs to

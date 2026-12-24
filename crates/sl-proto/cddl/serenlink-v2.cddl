@@ -17,6 +17,10 @@
 ; A list that acts as a set (hostnames, scope, protocol versions, boot ids) is strictly
 ; ascending, so in order and without repeats: numbers by value, text bytewise over its UTF-8,
 ; never length first (spec section 1.5). CDDL cannot state it.
+;
+; A value that is one integer is written `uint .eq 2`, not `2`: the same rule, but the pinned
+; tool lets a float of that value (2.0) match a bare integer. A range and a map's key refuse
+; the float as they are.
 
 serenlink-v2 = signed-trust-store / signed-release-manifest / signed-identity-cert /
                signed-device-cert / signed-frame / checkpoint / receipt /
@@ -84,7 +88,7 @@ release-key = {
 ; the log key, alone. Only a log key carries a validity window (keys 4 and 5, UTC ms),
 ; and a valid from of 0 is written by leaving key 4 out (spec 1.5).
 key-roles = (
-  (3 => 32, ? 4 => uint .ge 1, ? 5 => uint) //
+  (3 => uint .eq 32, ? 4 => uint .ge 1, ? 5 => uint) //
   (3 => 1..31)
 )
 ; CDDL cannot state it, but a store refuses (spec 1.5) a window whose valid until is
@@ -160,12 +164,13 @@ frame = {
 ; SHA-256 of the object exactly as signed, and the UTC ms the gateway committed it.
 log-entry = genesis-entry / frame-entry / device-cert-entry
 ; Genesis is index 0 only, and its object hash is 32 zero bytes (spec 3.5).
-genesis-entry = [0, object-hash: h'0000000000000000000000000000000000000000000000000000000000000000',
+genesis-entry = [uint .eq 0,
+                 object-hash: h'0000000000000000000000000000000000000000000000000000000000000000',
                  registered-ms: uint]
-frame-entry = [1, object-hash: bstr .size 32, registered-ms: uint,
+frame-entry = [uint .eq 1, object-hash: bstr .size 32, registered-ms: uint,
                device-id: bstr .size 16, epoch: bstr .size 16, class: 0..2,
                first-seq: uint, end-seq: uint]
-device-cert-entry = [2, object-hash: bstr .size 32, registered-ms: uint,
+device-cert-entry = [uint .eq 2, object-hash: bstr .size 32, registered-ms: uint,
                      device-id: bstr .size 16, serial: uint]
 
 inclusion-proof = [                 ; RFC 9942 section 5.2
@@ -202,9 +207,6 @@ anchor = {
 ; - that two receipts, or an anchor's two checkpoints, are of one log key and one
 ;   checkpoint, and that a receipt's proof is of the tree size its header names;
 ; - the nesting bound, for each object, header and proof, and the caps on a whole object.
-;
-; Integers in a header are written `uint .eq 2`, not `2`: the same rule, but the pinned tool
-; lets a float of that value (2.0) match a bare integer.
 
 alg-ed25519 = nint .eq -19
 alg-slh-dsa = nint .eq -65537       ; SLH-DSA-SHA2-128s, a private-use id
