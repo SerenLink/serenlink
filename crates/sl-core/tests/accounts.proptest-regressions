@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc ac99dec9e7b9c7d650445be75150c1f4b7ea3fa78875e91a663fe57642b8df99 # shrinks to capacity = 3072, ops = [FailWrites(0, P0, 1), PowerCut(292, P0, 1)]
+cc c596d4e68e606704bc447be39ef5ee5b35415f8f94743f8e759430d496e406f1 # shrinks to capacity = 3072, ops = [FailWrites(0, P0, 1), FailWrites(292, P0, 1), PowerCut(0, P0, 1)]

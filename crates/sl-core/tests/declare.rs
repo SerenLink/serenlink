@@ -290,6 +290,9 @@ fn recovery_is_declared_at_boot_and_then_trimmed_normally() {
 #[test]
 fn a_declaration_with_no_room_is_owed_not_an_error() {
     let mut log = open(1_000 + DECLARATION_RESERVE);
+    // Started first, as in a device: what this boot writes is not from before it.
+    let mut rec = eager(1);
+    start(&mut log, &mut rec, 0);
     // Ordinary frames fill their room, and declarations the whole reserve.
     log.append(Class::P0, 1, 0, 1, &vec![1; 1_000 - OVERHEAD])
         .unwrap();
@@ -297,7 +300,6 @@ fn a_declaration_with_no_room_is_owed_not_an_error() {
         .unwrap();
 
     // A P2 block cannot evict P0, so it is dropped, and its loss cannot be written yet.
-    let mut rec = eager(1);
     let sealed = put(&mut rec, &mut log, Class::P2, 1, 100);
     assert!(sealed.is_empty());
     assert_eq!(
@@ -1726,6 +1728,126 @@ fn a_first_boot_has_no_outage() {
     let (mut log, mut rec) = rig(1 << 20);
     start(&mut log, &mut rec, 40);
     assert!(blocks(&log, Class::P0).is_empty());
+}
+
+/// The outages the log declares: the boot each ended in and when, and from when.
+fn outages(log: &DurableLog<MemStorage>) -> Vec<((u32, u64), (u32, u64))> {
+    let gaps = gaps_in(log)
+        .into_iter()
+        .filter(|(_, g)| g.lost_records == 0);
+    gaps.map(|(boot, g)| ((g.from_boot, g.from_mono_ms), (boot, g.to_mono_ms)))
+        .collect()
+}
+
+/// Nothing was sealed, so no number was used: boot 1 dies with a sample in RAM, then at each byte
+/// of its first record.
+#[test]
+fn a_log_that_never_held_a_record_declares_no_outage() {
+    let whole = {
+        let (log, _) = after_an_outage();
+        log.used()
+    };
+    for bytes in 0..whole {
+        let (mut log, mut rec) = rig(1 << 20);
+        start(&mut log, &mut rec, 40);
+        rec.sample(Class::P1, &speed(), false, 1_000, Value::F64(1.0));
+        log.storage_mut().cut_power_after(bytes);
+        rec.flush(5_000, &mut log, &mut vec![]).unwrap_err();
+        let (mut log, mut rec) = restart(log, 2);
+        start(&mut log, &mut rec, 40);
+        assert!(blocks(&log, Class::P0).is_empty(), "cut after {bytes}");
+    }
+}
+
+/// Boot 1 sealed one record in each of `classes`, and the headers of all of them rotted before
+/// the metadata named one. Only the trailers are left, and they name no boot.
+fn only_trailers_left(classes: &[Class]) -> MemStorage {
+    let (mut log, mut rec) = rig(1 << 20);
+    for &class in classes {
+        rec.sample(class, &speed(), false, 1_000, Value::F64(1.0));
+    }
+    rec.flush(5_000, &mut log, &mut vec![]).unwrap();
+    let mut storage = log.into_storage();
+    for &class in classes {
+        // Two bits, so that the header is not repaired.
+        storage.corrupt(class, 10);
+        storage.corrupt(class, 40);
+    }
+    storage
+}
+
+#[test]
+fn an_outage_no_record_dates_is_declared_from_the_start_of_time() {
+    for classes in [&[Class::P0][..], &[Class::P1], &[Class::P0, Class::P1]] {
+        let (mut log, recovery) = DurableLog::open(only_trailers_left(classes)).unwrap();
+        assert_eq!(
+            (log.last_boot(), recovery.corrupt.len()),
+            (None, classes.len())
+        );
+        let mut rec = eager(2);
+        rec.start(&recovery, Restart::PowerCut, 40, &mut log, &mut vec![])
+            .unwrap();
+        assert_eq!(outages(&log), [((0, 0), (2, 40))], "{classes:?}");
+        for &class in classes {
+            assert!(is_declared(&log, class, 0), "{classes:?}");
+        }
+
+        // The next boot measures from that declaration, and says nothing of the first outage.
+        let (mut log, mut rec) = restart(log, 3);
+        start(&mut log, &mut rec, 7);
+        let both = [((0, 0), (2, 40)), ((2, 40), (3, 7))];
+        assert_eq!(outages(&log), both, "{classes:?}");
+    }
+}
+
+/// Boot 2 dies at each byte of what it writes first. Either its declaration is durable, or boot 3
+/// declares both outages as one.
+#[test]
+fn a_second_power_cut_does_not_hide_an_outage_no_record_dates() {
+    let mut seen = [false; 2];
+    for bytes in 0..600 {
+        let (mut log, recovery) =
+            DurableLog::open(only_trailers_left(&[Class::P0, Class::P1])).unwrap();
+        log.storage_mut().cut_power_after(bytes);
+        let started = eager(2).start(&recovery, Restart::PowerCut, 40, &mut log, &mut vec![]);
+        let mut storage = log.into_storage();
+        storage.power_on();
+        let (mut log, recovery) = DurableLog::open(storage).unwrap();
+        eager(3)
+            .start(&recovery, Restart::PowerCut, 7, &mut log, &mut vec![])
+            .unwrap();
+        let expected = match started {
+            Ok(()) => vec![((0, 0), (2, 40)), ((2, 40), (3, 7))],
+            Err(_) => vec![((0, 0), (3, 7))],
+        };
+        assert_eq!(outages(&log), expected, "cut after {bytes}");
+        seen[usize::from(started.is_ok())] = true;
+    }
+    assert_eq!(seen, [true; 2]);
+}
+
+/// A block was dropped before any was stored: only the metadata says that its numbers are used.
+#[test]
+fn an_outage_after_only_dropped_blocks_is_declared_from_the_start_of_time() {
+    let (mut log, _) = rig(1 << 20);
+    log.skip(Class::P2, 3).unwrap();
+    let (mut log, mut rec) = restart(log, 2);
+    assert_eq!((log.last_boot(), log.used()), (None, 0));
+    start(&mut log, &mut rec, 40);
+    assert_eq!(outages(&log), [((0, 0), (2, 40))]);
+}
+
+/// The metadata names the newest record before the last one goes, so nothing is overstated.
+#[test]
+fn an_outage_after_every_record_was_uploaded_starts_at_the_newest_one() {
+    let (mut log, _) = after_an_outage();
+    upload(&mut log);
+    let end = log.next_seq(Class::P1);
+    log.ack(Class::P1, end, end).unwrap();
+    assert_eq!(log.used(), 0);
+    let (mut log, mut rec) = restart(log, 2);
+    start(&mut log, &mut rec, 40);
+    assert_eq!(outages(&log), [((1, 5_000), (2, 40))]);
 }
 
 #[test]

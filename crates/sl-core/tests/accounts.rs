@@ -118,7 +118,9 @@ impl Device {
         // Clocks start again.
         let now = 7;
         let mut off = self.off;
-        if let Some((from_boot, from_mono_ms)) = log.last_boot() {
+        // With no boot named, all the time before this one, if a number was ever used.
+        let used = Class::ALL.iter().any(|&class| log.next_seq(class) > 0);
+        if let Some((from_boot, from_mono_ms)) = log.last_boot().or(used.then_some((0, 0))) {
             off.push(Dated {
                 end_boot: boot,
                 gap: Gap {
