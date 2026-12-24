@@ -39,15 +39,11 @@ fn a_device_the_store_does_not_know_is_challenged_and_closed_on_its_auth() {
     core.take_outputs();
     core.on_loaded(DEVICE, Ok(None));
     let out = core.take_outputs();
-    assert!(challenge_in(&out, 1).is_some() && !closed(&out, 1));
-    core.on_message(
-        1,
-        Envelope::of(Body::Auth(Auth {
-            signature: vec![0; 64],
-        })),
-    );
-    let out = core.take_outputs();
-    assert!(closed(&out, 1) && alerts(&out).is_empty());
+    assert!(!closed(&out, 1));
+    let nonce = challenge_in(&out, 1).expect("a Challenge");
+    // Signed with the device's own key: that the store does not know it is all that is wrong.
+    auth(&mut core, 1, &nonce);
+    assert_eq!(core.take_outputs(), [Output::Close(1)], "and no alert");
     core.assert_load_invariants();
 }
 

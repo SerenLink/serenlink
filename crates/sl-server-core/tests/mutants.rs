@@ -366,42 +366,45 @@ impl TestStore for Broken {
     }
 }
 
+/// Each `should_panic` below names the assertion meant to catch its fault, so that a panic from
+/// anywhere else fails the test. Where that assertion has no message of its own, the values it
+/// prints stand for it.
 fn contract_on(fault: Fault) {
     check_store(|| Broken::new(fault));
 }
 
 #[test]
-#[should_panic]
+#[should_panic(expected = "left: Some(DeviceRecord { public_key: ")]
 fn the_contract_catches_an_unknown_device_that_loads() {
     contract_on(Fault::UnknownLoadsAsKnown);
 }
 
 #[test]
-#[should_panic]
+#[should_panic(expected = "left: ([0, 0, 0, 0, ")]
 fn the_contract_catches_a_lost_public_key() {
     contract_on(Fault::KeyLost);
 }
 
 #[test]
-#[should_panic]
+#[should_panic(expected = "left: \"\"\n right: \"sl-test\"")]
 fn the_contract_catches_a_lost_hardware_id() {
     contract_on(Fault::HardwareLost);
 }
 
 #[test]
-#[should_panic]
+#[should_panic(expected = "left: []\n right: [210, 132, ")]
 fn the_contract_catches_a_lost_certificate() {
     contract_on(Fault::CertificateLost);
 }
 
 #[test]
-#[should_panic]
+#[should_panic(expected = "left: {(Firmware, \"sl-other\"): Published ")]
 fn the_contract_catches_a_default_that_ignores_the_hardware() {
     contract_on(Fault::HardwareIgnored);
 }
 
 #[test]
-#[should_panic]
+#[should_panic(expected = "a mark's commit position Lsn(0) is before its commit at Lsn(1)")]
 fn the_contract_catches_a_mark_without_its_commit_position() {
     contract_on(Fault::NoCommitPosition);
 }
@@ -412,67 +415,67 @@ fn the_contract_takes_a_commit_position_later_than_the_commit() {
 }
 
 #[test]
-#[should_panic]
+#[should_panic(expected = "failed\n  left: [Committed { lsn: Lsn(2) }]\n right: [Stale]")]
 fn the_contract_catches_a_frame_taken_under_another_epoch() {
     contract_on(Fault::AnyCurrentEpochTakesFrames);
 }
 
 #[test]
-#[should_panic]
+#[should_panic(expected = "from 0, mark 1")]
 fn the_contract_catches_a_frame_taken_behind_the_mark() {
     contract_on(Fault::FrameBehindTheMarkTaken);
 }
 
 #[test]
-#[should_panic]
+#[should_panic(expected = "the device's good request falls with its bad one")]
 fn the_contract_catches_a_devices_frames_that_do_not_fall_together() {
     contract_on(Fault::FramesStandAlone);
 }
 
 #[test]
-#[should_panic]
+#[should_panic(expected = "second > first")]
 fn the_contract_catches_positions_that_do_not_grow() {
     contract_on(Fault::PositionsDoNotGrow);
 }
 
 #[test]
-#[should_panic]
+#[should_panic(expected = "left: (None, false, 3)\n right: (None, true, 3)")]
 fn the_contract_catches_a_retirement_that_does_not_load() {
     contract_on(Fault::NeverRetired);
 }
 
 #[test]
-#[should_panic]
+#[should_panic(expected = "left: [0, 0, 0]\n right: [0, 80, 40]")]
 fn the_contract_catches_quarantined_bytes_not_counted() {
     contract_on(Fault::QuarantinedBytesLost);
 }
 
 #[test]
-#[should_panic]
+#[should_panic(expected = "failed\n  left: 2\n right: 0")]
 fn the_contract_catches_a_release_that_keeps_the_frames() {
     contract_on(Fault::ReleaseIgnored);
 }
 
 #[test]
-#[should_panic]
+#[should_panic(expected = "only the class released\n  left: [0, 0, 0]\n right: [0, 0, 40]")]
 fn the_contract_catches_a_release_of_the_other_classes() {
     contract_on(Fault::ReleaseTakesEveryClass);
 }
 
 #[test]
-#[should_panic]
+#[should_panic(expected = "failed\n  left: 0\n right: 1")]
 fn the_contract_catches_a_block_not_stored() {
     contract_on(Fault::NoP2Stored);
 }
 
 #[test]
-#[should_panic]
+#[should_panic(expected = "never above the commit mark\n  left: 0\n right: 2")]
 fn the_contract_catches_backup_marks_not_written() {
     contract_on(Fault::NoBackupMarks);
 }
 
 #[test]
-#[should_panic]
+#[should_panic(expected = "failed\n  left: 2\n right: 1")]
 fn the_contract_catches_a_restore_that_returns_nothing() {
     contract_on(Fault::NoRestore);
 }
@@ -493,31 +496,31 @@ fn the_contract_catches_a_restore_that_keeps_the_archive() {
 }
 
 #[test]
-#[should_panic]
+#[should_panic(expected = "left: Hold\n right: Revoked")]
 fn the_contract_catches_a_state_change_that_does_not_apply() {
     contract_on(Fault::RevocationLost);
 }
 
 #[test]
-#[should_panic]
+#[should_panic(expected = "the state changed since it was checked")]
 fn the_contract_catches_a_state_change_not_checked_against_its_from() {
     contract_on(Fault::StateChangeUnchecked);
 }
 
 #[test]
-#[should_panic]
+#[should_panic(expected = "failed\n  left: [100, 200]\n right: [200]")]
 fn the_contract_catches_old_epochs_loaded() {
     contract_on(Fault::EveryEpochLoaded);
 }
 
 #[test]
-#[should_panic]
+#[should_panic(expected = "left: [Committed { lsn: Lsn(0) }]\n right: [Stale]")]
 fn the_contract_catches_an_unknown_device_that_commits() {
     contract_on(Fault::UnknownDevicesCommit);
 }
 
 #[test]
-#[should_panic]
+#[should_panic(expected = "the current epoch cannot be issued again")]
 fn the_contract_catches_an_epoch_issued_twice() {
     contract_on(Fault::HeldEpochIssuedAgain);
 }
