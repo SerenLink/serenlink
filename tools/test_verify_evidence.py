@@ -22,6 +22,7 @@ from pathlib import Path
 
 import cbor2
 import zstandard
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 TOOLS = Path(__file__).resolve().parent
 VECTORS = TOOLS.parent / "crates" / "sl-proto" / "vectors"
@@ -784,6 +785,49 @@ class OrderedSets(unittest.TestCase):
         self.held(ve.parse_frame, payload, 9, self.NUMBERS, "boot ids")
 
 
+class FieldCaps(unittest.TestCase):
+    """Spec 1.5 and 3.3: the sizes and counts of a frame header's and an identity certificate's
+    fields, as v2_frame.rs and v2_certs.rs check the Rust side. A device certificate's are in
+    Evidence: it is only read there."""
+
+    def held(self, parse, vector, accepted, refused):
+        payload = ve.canonical((VECTORS / vector).read_bytes())
+        for field, value in accepted:
+            with self.subTest(field=field, accepted=value):
+                self.assertEqual(ve.deterministic(parse(ve.deterministic({**payload, field: value}))[field]), ve.deterministic(value))
+        for field, value, why in refused:
+            with self.subTest(field=field, refused=value):
+                raises(self, why, parse, ve.deterministic({**payload, field: value}))
+
+    def test_frame_header(self):
+        sizes = ((1, 16, "frame device id"), (2, 16, "epoch"), (6, 32, "chain hash before"), (7, 32, "chain hash after"))
+        self.held(
+            ve.parse_frame, "frame.payload.cbor",
+            [*((3, c) for c in range(3)), *((8, c) for c in range(2)), (9, list(range(16))), (9, [2**32 - 1])],
+            [*((field, bytes(size + d), f"{what} is not a {size} byte string") for field, size, what in sizes for d in (-1, 1)),
+             # 257 is 1 in its low byte, which the Rust side holds these ids in.
+             *((3, c, "class is not an unsigned integer in range") for c in (3, 257)),
+             *((8, c, f"unsupported compression id {c}") for c in (2, 257)),
+             (9, [2**32], "boot id is not an unsigned integer in range"),
+             (9, [], "boot ids is not an array of 1 to 16"),
+             (9, list(range(17)), "boot ids is not an array of 1 to 16")],
+        )
+
+    def test_identity_certificate(self):
+        def names(n):
+            return [f"h{i:02}" for i in range(n)]
+        self.held(
+            ve.parse_identity, "identity-cert.payload.cbor",
+            [(2, names(1)), (2, names(8)), (2, ["a" * 253]), (4, []), (4, names(16)), (4, ["a" * 64])],
+            [*((1, bytes(n), "identity key is not a 32 byte string") for n in (31, 33)),
+             *((2, names(n), "hostnames is not an array of 1 to 8") for n in (0, 9)),
+             # Sizes are in bytes: 127 and 33 characters of two bytes each.
+             *((2, [h], "hostname is not a text string of 1 to 253 bytes") for h in ("", "a" * 254, "é" * 127)),
+             (4, names(17), "identity scope is not an array of 0 to 16"),
+             *((4, [h], "hardware id is not a text string of 1 to 64 bytes") for h in ("", "a" * 65, "é" * 33))],
+        )
+
+
 class Blocks(unittest.TestCase):
     """Spec 3.1: a block in its one encoding, or refused."""
 
@@ -1272,7 +1316,7 @@ class Report(unittest.TestCase):
 
 def store(keys, thresholds=(1, 1, 1, 1, 1), extra=None):
     payload = {1: 1, 2: 0, 3: keys, 4: {i + 1: t for i, t in enumerate(thresholds)}, 5: 0, 6: [], 7: 2, 9: []}
-    payload.update(extra or {})
+    payload = dict(sorted({**payload, **(extra or {})}.items()))
     protected = cbor2.dumps({2: [ve.FORMAT], 3: ve.CONTENT["trust-store"], ve.FORMAT: 2})
     return cbor2.dumps(cbor2.CBORTag(98, [protected, {}, cbor2.dumps(payload), []]))
 
@@ -1305,8 +1349,24 @@ class Store(unittest.TestCase):
         other[2] = key(1)[2]
         self.refuses(store([key(1), other]), "share a half")
 
-    def test_seven_keys(self):
-        self.refuses(store([key(n) for n in range(1, 8)]), "release keys")
+    def test_one_to_six_keys(self):
+        ve.parse_store(store([key(n) for n in range(1, 7)]))
+        for n in (0, 7):
+            with self.subTest(keys=n):
+                self.refuses(store([key(i) for i in range(1, n + 1)]), "release keys is not an array of 1 to 6")
+
+    def test_roles_none_or_unknown(self):
+        # 64 is the first bit no role has, alone and beside every role a release key may hold.
+        for roles in (0, 64, 64 | 31):
+            with self.subTest(roles=roles):
+                self.refuses(store([key(1), key(2, roles)]), "roles: a log key holds no other role")
+
+    def test_appliance_tls_root_of_1_to_2048_bytes(self):
+        for size in (1, 2048):
+            ve.parse_store(store([key(1)], extra={8: bytes(size)}))
+        for size in (0, 2049):
+            with self.subTest(size=size):
+                self.refuses(store([key(1)], extra={8: bytes(size)}), "appliance TLS root size")
 
     def test_over_cap(self):
         # Padded under an ignored key to the cap exactly, then one byte over.
@@ -1357,6 +1417,10 @@ class Store(unittest.TestCase):
             with self.subTest(devices=devices):
                 self.refuses(store([key(1)], extra={9: devices}), "revoked devices not strictly ascending")
         ve.parse_store(store([key(1)], extra={9: [[7, 2], [9, 1]]}))
+
+    def test_revoked_devices_over_the_cap(self):
+        ve.parse_store(store([key(1)], extra={9: [[i, 1] for i in range(256)]}))
+        self.refuses(store([key(1)], extra={9: [[i, 1] for i in range(257)]}), "revoked devices is not an array of 0 to 256")
 
     def test_device_floor_empty_or_at_serial_zero(self):
         # An empty floor, or a step at 0, revokes nothing: the store without it, another way.
@@ -2110,6 +2174,437 @@ class Merkle(unittest.TestCase):
         self.assertFalse(ve.consistent(0, empty, 5, root, [root]))
         self.assertTrue(ve.consistent(0, empty, 0, empty, []))
         self.assertFalse(ve.consistent(0, bytes(32), 0, bytes(32), []))
+
+
+T0 = 1_796_000_000_000
+CERT_MS, FRAME_MS, CHECKPOINT_MS, DAILY_MS = T0 + 500, T0 + 1_000, T0 + 60_000, T0 + 86_400_000
+BOTH = (ve.ED25519, ve.SLH_DSA)
+VERIFY = ve.verify
+
+
+def slh_stand_in(public, message):
+    """In place of an SLH-DSA signature, which takes seconds to make in Python: it fits one key and
+    one message, which is what these tests need of it. The vectors carry real ones."""
+    return hashlib.sha256(b"SLH-DSA stand-in" + public + message).digest()
+
+
+def verify_stand_in(alg, ed, slh, msg, sig):
+    return sig == slh_stand_in(slh, msg) if alg == ve.SLH_DSA else VERIFY(alg, ed, slh, msg, sig)
+
+
+class Pair:
+    """A key's two halves from a fixed seed. A server identity or a device has the first only."""
+
+    def __init__(self, n):
+        self.private = Ed25519PrivateKey.from_private_bytes(bytes([n]) * 32)
+        self.ed, self.slh = self.private.public_key().public_bytes_raw(), bytes([n + 100]) * 32
+        self.kid = ve.kid(self.ed, self.slh)
+
+    def sign(self, alg, *parts):
+        tbs = ve.deterministic(list(parts))
+        return self.private.sign(tbs) if alg == ve.ED25519 else slh_stand_in(self.slh, tbs)
+
+    def listed(self, roles, window=()):
+        return {1: self.ed, 2: self.slh, 3: roles, **dict(window)}
+
+
+RELEASE, RELEASE_2, LOG, LOG_2, IDENTITY, DEVICE = (Pair(n) for n in (1, 2, 9, 8, 11, 5))
+
+
+def signed_multi(kind, payload, signers):
+    body = cbor2.dumps({2: [ve.FORMAT], 3: ve.CONTENT[kind], ve.FORMAT: 2})
+    payload, signatures = ve.deterministic(payload), []
+    for pair in sorted(signers, key=lambda p: p.kid):
+        for alg in BOTH:
+            h = cbor2.dumps({1: alg, 4: pair.kid})
+            signatures.append([h, {}, pair.sign(alg, "Signature", body, h, b"", payload)])
+    return cbor2.dumps(cbor2.CBORTag(98, [body, {}, payload, signatures]))
+
+
+def signed_one(kind, payload, pair):
+    h, payload = protected({4: ve.kid(pair.ed)}, kind), ve.deterministic(payload)
+    return statement(h, {}, payload, pair.sign(ve.ED25519, "Signature1", h, b"", payload))
+
+
+def signed_store(version, listed, signers):
+    payload = {1: version, 2: 0, 3: listed, 4: {1: 1, 2: 1, 3: 1, 4: 1, 5: 1}, 5: 1, 6: [], 7: 2, 9: []}
+    return signed_multi("trust-store", payload, signers)
+
+
+def split(n):
+    return 1 << (n - 1).bit_length() - 1
+
+
+def tree_root(leaves):
+    """RFC 9162 2.1.1, over leaf hashes."""
+    if len(leaves) == 1:
+        return leaves[0]
+    k = split(len(leaves))
+    return ve.node(tree_root(leaves[:k]), tree_root(leaves[k:]))
+
+
+def tree_path(index, leaves):
+    """RFC 9162 2.1.3.1."""
+    if len(leaves) == 1:
+        return []
+    k = split(len(leaves))
+    if index < k:
+        return [*tree_path(index, leaves[:k]), tree_root(leaves[k:])]
+    return [*tree_path(index - k, leaves[k:]), tree_root(leaves[:k])]
+
+
+def tree_growth(first, leaves, whole=True):
+    """RFC 9162 2.1.4.1: the consistency proof from the first `first` leaves."""
+    if first == len(leaves):
+        return [] if whole else [tree_root(leaves)]
+    k = split(len(leaves))
+    if first <= k:
+        return [*tree_growth(first, leaves[:k], whole), tree_root(leaves[k:])]
+    return [*tree_growth(first - k, leaves[k:], False), tree_root(leaves[:k])]
+
+
+class Bundle:
+    """What a verifier is given, made and signed here: one release key, one log key, an identity,
+    a device, and a frame at leaf 2 of a log of three. The keywords change it before anything is
+    signed, so that all else about it holds; `files` is what the verifier reads."""
+
+    def __init__(self, identity=(), cert=(), frame_fields=(), cert_ms=CERT_MS, frame_ms=FRAME_MS, listed=None, log="gcf"):
+        self.cert_ms, self.frame_ms = cert_ms, frame_ms
+        cert = {1: DEVICE.ed, 2: bytes([7]) * 16, 3: "signalk-wasm", 4: 3, **dict(cert)}
+        f = {1: bytes([7]) * 16, 2: bytes([2]) * 16, 3: 1, **chained((1, ONE), first=100), **dict(frame_fields)}
+        self.cert, self.frame = signed_one("device-cert", cert, IDENTITY), signed_one("frame", f, DEVICE)
+        entries = {
+            "g": [0, bytes(32), T0],
+            "c": [2, hashlib.sha256(self.cert).digest(), cert_ms, cert[2], cert[4]],
+            "f": [1, hashlib.sha256(self.frame).digest(), frame_ms, *(f[k] for k in range(1, 6))],
+        }
+        self.leaves = [hashlib.sha256(b"\x00" + ve.deterministic(entries[e])).digest() for e in log]
+        self.cert_at, self.frame_at = log.index("c"), log.index("f")
+        store = signed_store(1, listed or [RELEASE.listed(31), LOG.listed(32)], [RELEASE])
+        self.pin = hashlib.sha256(store).hexdigest()
+        self.files = {
+            "trust-store.cose": store,
+            "identity-cert.cose": signed_multi("identity-cert", {1: IDENTITY.ed, 2: ["gateway.example"], 3: 2, 4: [], **dict(identity)}, [RELEASE]),
+        }
+        self.receipt_cert(self.both(self.cert_at))
+        self.receipt_frame(self.both(self.frame_at))
+
+    def receipt_cert(self, receipts, more=()):
+        self.files["device-cert.evidence.cose"] = self.receipted(self.cert, self.cert_ms, receipts, more)
+
+    def receipt_frame(self, receipts, more=()):
+        self.files["evidence.cose"] = self.receipted(self.frame, self.frame_ms, receipts, more)
+
+    @staticmethod
+    def receipted(signed, ms, receipts, more):
+        p, _, payload, sig = statement_parts(signed)
+        return statement(p, {ve.RECEIPTS: receipts, **dict(more), ve.REGISTERED_MS: ms}, payload, sig)
+
+    def checkpoint(self, alg, size=None, ms=CHECKPOINT_MS, pair=LOG, over=(), root=None):
+        """A checkpoint's protected header, root and signature by one half of `pair`."""
+        size = size or len(self.leaves)
+        root = root or tree_root(self.leaves[:size])
+        h = protected({**CHECKPOINT, ve.TREE_SIZE: size, ve.CHECKPOINT_MS: ms, 1: alg, 4: pair.kid, **dict(over)}, "receipt")
+        return h, root, pair.sign(alg, "Signature1", h, b"", root)
+
+    def receipt(self, alg, index, proof=None, proofs=lambda p: {-1: [p]}, attached=False, more=(), **cp):
+        h, root, sig = self.checkpoint(alg, **cp)
+        size = cp.get("size") or len(self.leaves)
+        proof = proof or [size, index, tree_path(index, self.leaves[:size])]
+        return statement(h, {ve.VDP: proofs(cbor2.dumps(proof)), **dict(more)}, root if attached else None, sig)
+
+    def both(self, index, **kw):
+        return [self.receipt(alg, index, **kw) for alg in BOTH]
+
+    def signed_checkpoint(self, alg, header=(), **cp):
+        h, root, sig = self.checkpoint(alg, **cp)
+        return statement(h, dict(header), root, sig)
+
+    def anchor(self, checkpoints, path=(), tokens=(b"token a", b"token b")):
+        self.files["anchor.cbor"] = cbor2.dumps({1: list(checkpoints), 2: list(path), 3: list(tokens)})
+
+
+class Evidence(unittest.TestCase):
+    """Spec 7's refusals of receipts, anchors and what they join, each through `main` with all else
+    in order, as v2_evidence.rs checks the Rust side."""
+
+    def verify(self, b):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(ve, "verify", verify_stand_in), \
+             contextlib.redirect_stdout(io.StringIO()) as out:
+            for name, data in b.files.items():
+                (Path(d) / name).write_bytes(data)
+            ve.main(Path(d), b.pin)
+        return out.getvalue()
+
+    def opens(self, b):
+        self.assertTrue(self.verify(b).endswith("OK\n"))
+
+    def refused(self, why, b):
+        raises(self, why, self.verify, b)
+
+    def receipts_refused(self, why, make):
+        """`make(bundle, leaf index)` gives receipts refused on the frame and on the certificate."""
+        for what in ("frame", "cert"):
+            with self.subTest(on=what):
+                b = Bundle()
+                getattr(b, f"receipt_{what}")(make(b, getattr(b, f"{what}_at")))
+                self.refused(why, b)
+
+    def test_evidence_verifies(self):
+        out = self.verify(Bundle())
+        self.assertIn(f"registered   {ve.utc(FRAME_MS)}, leaf 2 of 3; checkpoint {ve.utc(CHECKPOINT_MS)}; "
+                      f"device certificate {ve.utc(CERT_MS)}\n", out)
+
+    def test_exactly_two_receipts(self):
+        for algs in ((), BOTH[:1], BOTH[1:], (*BOTH, ve.ED25519)):
+            with self.subTest(algs=algs):
+                self.receipts_refused("receipts is not an array of 2 to 2", lambda b, i: [b.receipt(a, i) for a in algs])
+
+    def test_receipts_are_ed25519_then_slh_dsa_of_one_log_key(self):
+        why = "receipts are not Ed25519 then SLH-DSA of one log key"
+        for algs in (BOTH[::-1], (ve.ED25519,) * 2, (ve.SLH_DSA,) * 2):
+            with self.subTest(algs=algs):
+                self.receipts_refused(why, lambda b, i: [b.receipt(a, i) for a in algs])
+        # Two log keys, both listed: either's pair is evidence, a half of each is not.
+        listed = [RELEASE.listed(31), LOG.listed(32), LOG_2.listed(32)]
+        for first, second, stands in ((LOG_2, LOG_2, True), (LOG, LOG_2, False), (LOG_2, LOG, False)):
+            b = Bundle(listed=listed)
+            b.receipt_frame([b.receipt(ve.ED25519, 2, pair=first), b.receipt(ve.SLH_DSA, 2, pair=second)])
+            with self.subTest(first=first.ed[:2], second=second.ed[:2]):
+                self.opens(b) if stands else self.refused(why, b)
+
+    def test_both_receipts_are_of_one_checkpoint_and_one_leaf(self):
+        # The second half's checkpoint is a millisecond later, or one leaf smaller.
+        self.receipts_refused("receipts disagree", lambda b, i: [b.receipt(ve.ED25519, i), b.receipt(ve.SLH_DSA, i, ms=CHECKPOINT_MS + 1)])
+        b = Bundle(log="gcff")
+        b.receipt_frame([b.receipt(ve.ED25519, 2), b.receipt(ve.SLH_DSA, 2, size=3)])
+        self.refused("receipts disagree", b)
+        # One entry logged twice: each half proves it, at another leaf.
+        b.receipt_frame([b.receipt(ve.ED25519, 2), b.receipt(ve.SLH_DSA, 3)])
+        self.refused("receipts disagree", b)
+        b.receipt_frame(b.both(3))
+        self.opens(b)
+
+    def test_a_checkpoint_is_signed_by_a_listed_log_key(self):
+        # One the store does not list, and a listed key without the log role.
+        for pair in (LOG_2, RELEASE):
+            with self.subTest(pair=pair.ed[:2]):
+                self.receipts_refused("not signed by a listed log key", lambda b, i: b.both(i, pair=pair))
+                b = Bundle()
+                b.anchor([b.signed_checkpoint(a, pair=pair) for a in BOTH])
+                self.refused("not signed by a listed log key", b)
+
+    def test_a_checkpoint_within_its_log_keys_window(self):
+        for window, stands in (({4: CHECKPOINT_MS, 5: CHECKPOINT_MS}, True), ({5: CHECKPOINT_MS - 1}, False), ({4: CHECKPOINT_MS + 1}, False)):
+            with self.subTest(window=window):
+                b = Bundle(listed=[RELEASE.listed(31), LOG.listed(32, window)])
+                self.opens(b) if stands else self.refused("log key outside its window", b)
+
+    def test_receipts_of_another_frame_or_another_time(self):
+        # The leaf hashed is then not the one the checkpoint's root is over.
+        b = Bundle()
+        b.frame = signed_one("frame", {1: bytes([7]) * 16, 2: bytes([2]) * 16, 3: 1, **chained((1, ONE), first=101)}, DEVICE)
+        b.receipt_frame(b.both(2))
+        self.refused("bad checkpoint signature", b)
+        for what in ("frame", "cert"):
+            with self.subTest(later=what):
+                b = Bundle()
+                setattr(b, f"{what}_ms", getattr(b, f"{what}_ms") + 1)
+                getattr(b, f"receipt_{what}")(b.both(getattr(b, f"{what}_at")))
+                self.refused("bad checkpoint signature", b)
+
+    def test_an_inclusion_proof_reaches_the_signed_root(self):
+        def changed(change):
+            def make(b, i):
+                path = tree_path(i, b.leaves)
+                return b.both(i, proof=change(3, i, path))
+            return make
+        for name, change, why in (
+            ("another hash", lambda n, i, path: [n, i, [bytes(32), *path[1:]]], "bad checkpoint signature"),
+            ("a hash more", lambda n, i, path: [n, i, [*path, bytes(32)]], "inclusion path too long"),
+            ("no hash", lambda n, i, path: [n, i, []], "proof path is not an array of 1 to 64"),
+            ("the leaf at the size", lambda n, i, path: [n, n, path], "leaf index not below tree size"),
+            ("a leaf past the size", lambda n, i, path: [n, n + 1, path], "leaf index not below tree size"),
+        ):
+            with self.subTest(name):
+                self.receipts_refused(why, changed(change))
+        b = Bundle()
+        b.receipt_cert(b.both(1, proof=[3, 1, tree_path(1, b.leaves)[:1]]))
+        self.refused("inclusion path too short", b)
+
+    def test_a_proofs_tree_size_is_its_checkpoints(self):
+        # Leaf 4 of 5 takes one hash, on the left, as leaf 2 of 3 does: the root is reached.
+        b = Bundle()
+        b.receipt_frame(b.both(2, proof=[5, 4, tree_path(2, b.leaves)]))
+        self.refused("proof size differs from the checkpoint", b)
+
+    def test_a_receipts_shape(self):
+        self.receipts_refused("receipt payload not detached", lambda b, i: b.both(i, attached=True))
+        self.receipts_refused("receipt header", lambda b, i: b.both(i, more={1000: 0}))
+        # Its proofs are one inclusion proof, and no consistency proof (-2) beside it.
+        self.receipts_refused("receipt proofs", lambda b, i: b.both(i, proofs=lambda p: {-1: [p], -2: [p]}))
+        for n in (0, 2):
+            with self.subTest(proofs=n):
+                self.receipts_refused("inclusion proofs is not an array of 1 to 1", lambda b, i: b.both(i, proofs=lambda p: {-1: [p] * n}))
+        for what in ("frame", "cert"):
+            with self.subTest(on=what):
+                b = Bundle()
+                getattr(b, f"receipt_{what}")(b.both(getattr(b, f"{what}_at")), more={1000: 0})
+                self.refused("statement header incomplete", b)
+
+    def test_a_checkpoints_header(self):
+        """Its labels and no other, `crit` naming the format, the size and the time in order."""
+        f, size, ms = CHECKPOINT[2]
+        for over, why in (
+            ({2: [f, f, size, ms]}, "critical labels repeated or not in deterministic order"),
+            ({2: [size, f, ms]}, "critical labels repeated or not in deterministic order"),
+            ({2: [f, size]}, "unexpected critical labels"),
+            ({-65600: None}, "receipt header holds a label its kind does not list"),
+            ({ve.VDS: 2}, "not RFC9162_SHA256"),
+            ({2: [f, size, ms, -65600], ve.FORMAT: 3}, "unsupported format 3"),
+        ):
+            with self.subTest(over=over):
+                self.receipts_refused(why, lambda b, i: b.both(i, over=over))
+                b = Bundle()
+                b.anchor([b.signed_checkpoint(a, over=over) for a in BOTH])
+                self.refused(why, b)
+
+    def test_a_registration_after_its_checkpoint(self):
+        self.opens(Bundle(frame_ms=CHECKPOINT_MS))
+        self.refused("registered after its checkpoint", Bundle(frame_ms=CHECKPOINT_MS + 1))
+        self.refused("registered after its checkpoint", Bundle(cert_ms=CHECKPOINT_MS + 1, frame_ms=CHECKPOINT_MS))
+
+    def test_the_device_certificate_is_logged_before_the_frame(self):
+        why = "device certificate not logged before the frame"
+        # Under another checkpoint: a smaller one, and one that differs in its time alone.
+        for cp in ({"size": 2}, {"ms": CHECKPOINT_MS + 1}):
+            with self.subTest(cp=cp):
+                b = Bundle()
+                b.receipt_cert(b.both(1, **cp))
+                self.refused(why, b)
+        # Registered later than the frame, though logged before it.
+        self.opens(Bundle(cert_ms=FRAME_MS))
+        self.refused(why, Bundle(cert_ms=FRAME_MS + 1))
+        # Logged after the frame, though its registration says before.
+        self.refused(why, Bundle(log="gfc"))
+
+    def test_the_frame_is_the_certificates_device_and_hardware_in_scope(self):
+        self.refused("frame from another device", Bundle(frame_fields={1: bytes([8]) * 16}))
+        self.opens(Bundle(identity={4: ["pi-linux-arm64", "signalk-wasm"]}))
+        self.refused("device hardware outside the identity's scope", Bundle(identity={4: ["pi-linux-arm64"]}))
+
+    def test_a_device_certificates_fields(self):
+        self.opens(Bundle(cert={3: "a" * 64}))
+        for field, value, why in (
+            *((1, bytes(n), "device key is not a 32 byte string") for n in (31, 33)),
+            *((2, bytes(n), "device id is not a 16 byte string") for n in (15, 17)),
+            *((3, h, "hardware id is not a text string of 1 to 64 bytes") for h in ("", "a" * 65, "é" * 33)),
+        ):
+            with self.subTest(field=field, value=value):
+                self.refused(why, Bundle(cert={field: value}))
+
+    def test_a_certificates_size(self):
+        # At its cap a certificate is refused for what it holds, one byte over for its size.
+        spare = ve.MAX_DEVICE_CERT - len(Bundle(cert={3: "a" * 256}).cert) + 256
+        for size, why in ((spare, "hardware id is not a text string"), (spare + 1, "device certificate over 1 KiB")):
+            with self.subTest(size=size):
+                b = Bundle(cert={3: "a" * size})
+                self.assertEqual(len(b.cert), ve.MAX_DEVICE_CERT + size - spare)
+                self.refused(why, b)
+        b = Bundle()
+        signed = b.files["identity-cert.cose"]
+        for size, why in ((ve.MAX_IDENTITY_CERT, "not deterministic CBOR"), (ve.MAX_IDENTITY_CERT + 1, "identity certificate over 32 KiB")):
+            with self.subTest(size=size):
+                b.files["identity-cert.cose"] = signed + bytes(size - len(signed))
+                self.refused(why, b)
+
+    def grown(self):
+        """Evidence at three leaves, and the log a day later, at four."""
+        b, later = Bundle(), Bundle()
+        later.leaves.append(hashlib.sha256(b"\x00later").digest())
+        return b, later
+
+    def test_an_anchor_is_a_later_checkpoint_consistent_with_the_evidence(self):
+        why = "anchor not consistent with the evidence"
+        b, later = self.grown()
+        daily = [later.signed_checkpoint(a, ms=DAILY_MS) for a in BOTH]
+        b.anchor(daily, tree_growth(3, later.leaves))
+        self.assertIn(f"anchor       checkpoint 4 at {ve.utc(DAILY_MS)}", self.verify(b))
+        b.anchor(daily, [bytes(32), *tree_growth(3, later.leaves)[1:]])
+        self.refused(why, b)
+        # Another history, whose own proof is sound.
+        later.leaves[0] = bytes(32)
+        b.anchor([later.signed_checkpoint(a, ms=DAILY_MS) for a in BOTH], tree_growth(3, later.leaves))
+        self.refused(why, b)
+        # Of fewer leaves than the evidence's.
+        b.anchor([b.signed_checkpoint(a, size=2, ms=DAILY_MS) for a in BOTH])
+        self.refused(why, b)
+        # The evidence's own tree: consistent, so only its time can refuse it.
+        b.anchor([b.signed_checkpoint(a) for a in BOTH])
+        self.opens(b)
+        b.anchor([b.signed_checkpoint(a, ms=CHECKPOINT_MS - 1) for a in BOTH])
+        self.refused(why, b)
+
+    def test_an_anchor_is_both_halves_of_one_log_key_in_order(self):
+        b = Bundle()
+        ed, slh = (b.signed_checkpoint(a) for a in BOTH)
+        for checkpoints in ([], [ed], [ed, slh, ed]):
+            with self.subTest(count=len(checkpoints)):
+                b.anchor(checkpoints)
+                self.refused("anchor checkpoints is not an array of 2 to 2", b)
+        b = Bundle(listed=[RELEASE.listed(31), LOG.listed(32), LOG_2.listed(32)])
+        for name, checkpoints in (
+            ("the other order", [slh, ed]),
+            ("one half twice", [ed, ed]),
+            ("two log keys", [ed, b.signed_checkpoint(ve.SLH_DSA, pair=LOG_2)]),
+            ("two checkpoints", [ed, b.signed_checkpoint(ve.SLH_DSA, ms=CHECKPOINT_MS + 1)]),
+        ):
+            with self.subTest(name):
+                b.anchor(checkpoints)
+                self.refused("anchor halves disagree", b)
+        b.anchor([ed, slh])
+        self.opens(b)
+
+    def test_an_anchor_checkpoints_shape(self):
+        b = Bundle()
+        b.anchor([b.signed_checkpoint(a, header={1000: 0}) for a in BOTH])
+        self.refused("anchor checkpoint header not empty", b)
+        detached = []
+        for a in BOTH:
+            h, _, sig = b.checkpoint(a)
+            detached.append(statement(h, {}, None, sig))
+        b.anchor(detached)
+        self.refused("checkpoint root is not a 32 byte string", b)
+        b.anchor([b.signed_checkpoint(a, root=bytes(31)) for a in BOTH])
+        self.refused("checkpoint root is not a 32 byte string", b)
+
+    def test_an_anchor_holds_two_to_four_tokens(self):
+        b = Bundle()
+        checkpoints = [b.signed_checkpoint(a) for a in BOTH]
+        for n in range(6):
+            with self.subTest(tokens=n):
+                b.anchor(checkpoints, tokens=[b"token"] * n)
+                self.opens(b) if 2 <= n <= 4 else self.refused("time-stamp tokens is not an array of 2 to 4", b)
+        b.anchor(checkpoints, tokens=[b"token", "token"])
+        self.refused("time-stamp token is not a", b)
+
+    def test_a_successor_store_is_signed_to_the_old_threshold_and_its_own(self):
+        why = "trust-store: threshold not met"
+        listed = [RELEASE_2.listed(31), LOG.listed(32)]
+        for name, signers, stands in (
+            ("both", [RELEASE, RELEASE_2], True),
+            ("its own key alone", [RELEASE_2], False),
+            ("the old key alone", [RELEASE], False),
+        ):
+            with self.subTest(name):
+                b = Bundle()
+                b.files["trust-store.1.cose"] = signed_store(2, listed, signers)
+                b.files["identity-cert.cose"] = signed_multi(
+                    "identity-cert", {1: IDENTITY.ed, 2: ["gateway.example"], 3: 2, 4: []}, [RELEASE_2])
+                if stands:
+                    self.assertIn("trust store  version 2\n", self.verify(b))
+                else:
+                    self.refused(why, b)
 
 
 if __name__ == "__main__":
