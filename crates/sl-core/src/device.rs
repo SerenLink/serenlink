@@ -245,11 +245,13 @@ impl<S: Storage, K: ArtifactSink> Device<S, K> {
                 return Ok(Vec::new());
             }
             Some(Body::Chunk(chunk)) if lane => {
+                let utc = self.now_utc_ms(now_ms);
                 let event = self.control.on_chunk(
                     chunk,
                     &mut self.sink,
                     &mut self.anchor,
                     self.log.storage_mut(),
+                    utc,
                 );
                 match event {
                     Event::None => {}
@@ -301,7 +303,8 @@ impl<S: Storage, K: ArtifactSink> Device<S, K> {
             }
         };
         if self.cfg.control_lane && self.session.phase().is_open() {
-            out.extend(self.control.poll(&mut self.sink));
+            let utc = self.now_utc_ms(now_ms);
+            out.extend(self.control.poll(&mut self.sink, utc));
         }
         out
     }
@@ -317,15 +320,18 @@ impl<S: Storage, K: ArtifactSink> Device<S, K> {
         Ok(())
     }
 
-    /// `Control::finish`: the shell's word on a deferred apply.
+    /// `Control::finish`: the shell's word on a deferred apply, given before it makes the
+    /// artifact active, which it does only if this returns `true`.
     pub fn finish(
         &mut self,
         kind: ArtifactKind,
         version: u32,
         outcome: Outcome,
         reason: Reason,
+        now_ms: u64,
     ) -> bool {
-        self.control.finish(kind, version, outcome, reason)
+        let utc = self.now_utc_ms(now_ms);
+        self.control.finish(kind, version, outcome, reason, utc)
     }
 
     /// What the Hello names for `kind` from now on.
