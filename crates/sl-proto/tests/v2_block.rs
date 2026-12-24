@@ -50,6 +50,207 @@ fn raw_columns_of_every_type_round_trip_exactly() {
     assert_eq!(round_trip(&b), b);
 }
 
+/// Spec 3.1, worked out by hand: a raw F64 or F32 is its IEEE 754 bit pattern XORed with the
+/// previous sample's (zero for the first), little-endian. The other tests write and read with
+/// the same code, so they pass when both sides change together; this one does not.
+#[test]
+fn raw_float_bytes_are_frozen() {
+    let mut b = Block::new(3, 1, 1_000);
+    for (t, x) in [(1_000, 1.5), (1_001, -2.0), (1_002, 0.1)] {
+        b.push_sample(1, None, t, Value::F64(x));
+    }
+    for (t, x) in [(1_000, 1.5), (1_001, 0.1)] {
+        b.push_sample(2, None, t, Value::F32(x));
+    }
+    #[rustfmt::skip]
+    let bytes = [
+        // Version 2, boot 3, table 1, base 1,000; no defines, anchors, gaps or entries.
+        0x02, 0x03, 0x01, 0xe8, 0x07, 0x00, 0x00, 0x00, 0x00,
+        // Two columns. Signal 1, F64, three samples, raw.
+        0x02, 0x01, 0x02, 0x03, 0x00,
+        // Times: offset 0, then two deltas of 1 (zigzag 2) at width 2.
+        0x00, 0x02, 0x0a,
+        // 1.5 is 3ff8000000000000.
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf8, 0x3f,
+        // -2.0 is c000000000000000; with 1.5's bits, fff8000000000000.
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf8, 0xff,
+        // 0.1 is 3fb999999999999a; with -2.0's bits, ffb999999999999a.
+        0x9a, 0x99, 0x99, 0x99, 0x99, 0x99, 0xb9, 0xff,
+        // Signal 2, F32, two samples, raw. Times: offset 0, then one delta of 1 at width 2.
+        0x02, 0x01, 0x02, 0x00, 0x00, 0x02, 0x02,
+        // 1.5 is 3fc00000.
+        0x00, 0x00, 0xc0, 0x3f,
+        // 0.1 is 3dcccccd; with 1.5's bits, 020ccccd.
+        0xcd, 0xcc, 0x0c, 0x02,
+    ];
+    assert_eq!(encoded(&b), bytes);
+    assert_eq!(Block::decode_bounded(&bytes, 5), Ok(b));
+}
+
+/// Hold a byte of a block to its meanings: `block(value)` is written as `bytes(code)`, and reads
+/// back, for each pair of `codes`; every other byte there is refused. The tests below give the
+/// numbers of spec 3.1's tables as literals. Their blocks are version 2, boot 1, table 1, base 0,
+/// one record and four empty sections.
+fn assert_codes<T: Copy>(
+    codes: &[(u8, T)],
+    block: impl Fn(T) -> Block,
+    bytes: impl Fn(u8) -> Vec<u8>,
+) {
+    for &(code, value) in codes {
+        let b = block(value);
+        assert_eq!(encoded(&b), bytes(code), "{b:?}");
+        assert_eq!(Block::decode_bounded(&bytes(code), 1), Ok(b), "{code}");
+    }
+    for code in (0..=u8::MAX).filter(|c| codes.iter().all(|(known, _)| known != c)) {
+        assert_eq!(
+            Block::decode_bounded(&bytes(code), 1),
+            Err(DecodeError::BadTag(code))
+        );
+    }
+}
+
+#[test]
+fn value_types_have_the_specs_numbers() {
+    assert_codes(
+        &[
+            (1, ValueType::F32),
+            (2, ValueType::F64),
+            (3, ValueType::I64),
+            (4, ValueType::Bool),
+            (5, ValueType::Enum),
+            (6, ValueType::Position),
+            (7, ValueType::Blob),
+        ],
+        |t| with_define(bare_define(t, Kind::Linear)),
+        |code| vec![2, 1, 1, 0, 1, 1, 0, 0, 0, code, 0, 0, 0x80, 0, 0, 0, 0, 0],
+    );
+}
+
+#[test]
+fn signal_kinds_have_the_specs_numbers() {
+    assert_codes(
+        &[
+            (0, Kind::Linear),
+            (1, Kind::WrappingAngle),
+            (2, Kind::SignedAngle),
+            (3, Kind::Enum),
+            (4, Kind::Bitfield),
+            (5, Kind::Counter),
+        ],
+        |kind| with_define(bare_define(ValueType::I64, kind)),
+        |code| vec![2, 1, 1, 0, 1, 1, 0, 0, 0, 3, 0, code, 0x80, 0, 0, 0, 0, 0],
+    );
+}
+
+#[test]
+fn anchor_sources_have_the_specs_numbers() {
+    assert_codes(
+        &[
+            (1, AnchorSource::Gnss),
+            (2, AnchorSource::N2k),
+            (3, AnchorSource::Nmea0183),
+            (4, AnchorSource::Ntp),
+            (5, AnchorSource::Server),
+            (6, AnchorSource::Rtc),
+        ],
+        |source| with_anchor(source, false, Leap::None),
+        |code| vec![2, 1, 1, 0, 0, 1, 0, 0, code, 0, 0, 0, 0, 0],
+    );
+}
+
+/// Bit 0 is validity; bits 1 and 2 are the leap second, 0 none, 1 inserted, 2 deleted.
+#[test]
+fn anchor_flags_have_the_specs_numbers() {
+    assert_codes(
+        &[
+            (0b000, (false, Leap::None)),
+            (0b001, (true, Leap::None)),
+            (0b010, (false, Leap::Insert)),
+            (0b011, (true, Leap::Insert)),
+            (0b100, (false, Leap::Delete)),
+            (0b101, (true, Leap::Delete)),
+        ],
+        |(valid, leap)| with_anchor(AnchorSource::Gnss, valid, leap),
+        |code| vec![2, 1, 1, 0, 0, 1, 0, 0, 1, 0, code, 0, 0, 0],
+    );
+}
+
+#[test]
+fn gap_reasons_have_the_specs_numbers() {
+    assert_codes(
+        &[
+            (1, GapReason::PowerOff),
+            (2, GapReason::BufferEvicted),
+            (3, GapReason::SourceSilent),
+            (4, GapReason::OverQuotaDrop),
+            (5, GapReason::UpdateReboot),
+            (6, GapReason::Corrupt),
+            (7, GapReason::Quarantined),
+            (8, GapReason::HardwareSwap),
+        ],
+        |reason| {
+            let mut b = with_gap(0, 0, 0, 0);
+            b.gaps[0].reason = reason;
+            b
+        },
+        |code| vec![2, 1, 1, 0, 0, 0, 1, code, 0, 0, 0, 0, 0, 0, 0, 0],
+    );
+}
+
+#[test]
+fn entry_kinds_have_the_specs_numbers() {
+    assert_codes(
+        &[
+            (1, EntryKind::Note),
+            (2, EntryKind::Service),
+            (3, EntryKind::Crew),
+            (4, EntryKind::LaidUpStart),
+            (5, EntryKind::LaidUpEnd),
+            (6, EntryKind::Incident),
+        ],
+        |kind| {
+            let mut b = Block::new(1, 1, 0);
+            b.entries.push(Entry {
+                mono_ms: 0,
+                utc_ms: 0,
+                kind,
+                text: String::new(),
+                attachments: Vec::new(),
+            });
+            b
+        },
+        |code| vec![2, 1, 1, 0, 0, 0, 0, 1, 0, 0, code, 0, 0, 0],
+    );
+}
+
+/// A define of signal 1 with every other field empty or zero.
+fn bare_define(value_type: ValueType, kind: Kind) -> Define {
+    Define {
+        local_id: 1,
+        stable_key: 0,
+        path: String::new(),
+        source: 0,
+        value_type,
+        unit: String::new(),
+        kind,
+        scale: None,
+        heartbeat_ms: 0,
+    }
+}
+
+fn with_anchor(source: AnchorSource, valid: bool, leap: Leap) -> Block {
+    let mut b = Block::new(1, 1, 0);
+    b.anchors.push(TimeAnchor {
+        mono_ms: 0,
+        utc_ms: 0,
+        source,
+        quality: 0,
+        valid,
+        leap,
+    });
+    b
+}
+
 #[test]
 fn scaled_columns_keep_values_within_half_their_resolution_and_shrink() {
     let mut scaled = Block::new(1, 1, 0);
