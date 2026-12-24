@@ -45,8 +45,6 @@ use crate::value::{Value, ValueType};
 use crate::varint::{get_u64, put_u64};
 
 pub const BLOCK_VERSION: u8 = 2;
-/// Largest encoded block, before and after compression.
-pub const MAX_BLOCK_BYTES: usize = 1024 * 1024;
 pub const DEFAULT_HEARTBEAT_MS: u32 = 60_000;
 /// 10^18 is the largest power of ten an i64 holds.
 pub const MAX_SCALE: i8 = 18;

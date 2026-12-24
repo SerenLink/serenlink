@@ -2972,6 +2972,8 @@ git commit -m "sl-proto: bit packing and zigzag for block codec v2"
 
 > **Amended 2026-12-22 (#132 and #48, owner's decisions of 2026-12-15 and 2026-12-18).** Spec 3.1 states a v2 block's complete byte layout, derived from `block.rs`, `bitpack.rs`, `varint.rs` and `value.rs`, so a third party can write a decoder from it. It also says what the code does with a column's scale: each float column carries its own scale flag and byte, which say how it is written, the define holds the signal's scale, a column with a value that is not finite or does not fit falls back to raw and decodes with `scale: None`, and the decoder does not compare the two. Text only; no format, code or vector change.
 
+> **Amended 2026-12-24 (#211).** `MAX_BLOCK_BYTES` is removed. It was v1's 1 MiB limit, carried over here and written out in `block.rs` by Task 12 of `2026-12-22-device-engine-and-protocol-2.md`, and nothing enforced it. What bounds a block is `MAX_FRAME_BLOCKS_BYTES` (Task 10, 256 KiB for all of a frame's blocks): `seal` and `open` hold a frame to it, and the device's log takes no block over `MAX_RECORD_BLOCK`, 6 bytes less. `Block::encode` and `decode_bounded` have no byte limit of their own.
+
 - [ ] **Step 1: Write the failing test**
 
 Create `crates/sl-proto/tests/v2_block.rs`:

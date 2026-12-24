@@ -1,9 +1,10 @@
 //! Tests written to kill cargo-mutants survivors in `sl-proto`: every enum tag decodes to
-//! its own variant, the block size limit, and the build without zstd.
+//! its own variant, the cap on what a codec decompresses to, and the build without zstd.
 
-use sl_proto::block::{Block, Define, Leap, MAX_BLOCK_BYTES, TimeAnchor};
+use sl_proto::block::{Block, Define, Leap, TimeAnchor};
 use sl_proto::compress::{Compression, compress, decompress};
 use sl_proto::error::DecodeError;
+use sl_proto::frame::MAX_FRAME_BLOCKS_BYTES;
 use sl_proto::ids::Class;
 use sl_proto::record::{AnchorSource, Gap, GapReason, Kind};
 use sl_proto::value::ValueType;
@@ -115,12 +116,6 @@ fn a_block_with_every_record_variant_round_trips() {
 }
 
 #[test]
-fn the_block_limit_is_one_mebibyte() {
-    // The delivery-spine plan: no encoded block is larger than 1 MiB.
-    assert_eq!(MAX_BLOCK_BYTES, 1024 * 1024);
-}
-
-#[test]
 fn no_compression_is_the_identity() {
     let data = [1, 2, 3, 4];
     let packed = compress(Compression::None, &data).unwrap();
@@ -140,7 +135,7 @@ fn without_zstd_the_codec_is_refused_not_faked() {
         Err(DecodeError::Unsupported)
     );
     assert_eq!(
-        decompress(Compression::Zstd, b"data", MAX_BLOCK_BYTES),
+        decompress(Compression::Zstd, b"data", MAX_FRAME_BLOCKS_BYTES),
         Err(DecodeError::Unsupported)
     );
 }
@@ -152,7 +147,7 @@ fn with_zstd_the_codec_round_trips() {
     let packed = compress(Compression::Zstd, &data).unwrap();
     assert!(packed.len() < data.len());
     assert_eq!(
-        decompress(Compression::Zstd, &packed, MAX_BLOCK_BYTES),
+        decompress(Compression::Zstd, &packed, MAX_FRAME_BLOCKS_BYTES),
         Ok(data)
     );
     assert_eq!(
