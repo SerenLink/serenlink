@@ -93,9 +93,21 @@ impl<S: ProtocolServer> Checked for World<S> {
         }
     }
 
-    /// The log has room for the whole week, so there is no loss to declare.
+    /// The log has room for the whole week, so there is no loss to declare, and every block the
+    /// boat sealed is stored. Samples lost before they were sealed do not show here.
     fn assert_nothing_was_lost(&self) {
         let boat = &self.boats[0];
+        for class in Class::ALL {
+            let sealed = &boat.truth[class.index()];
+            let stored = self.server.stored_hashes(&boat.device_id, class);
+            assert!(
+                stored == *sealed,
+                "{class:?}: {} blocks sealed, {} stored, first difference at {:?}",
+                sealed.len(),
+                stored.len(),
+                sealed.iter().zip(&stored).position(|(x, y)| x != y)
+            );
+        }
         for block in self.server.stored(&boat.device_id, Class::P0).iter() {
             let lost = block.block.gaps.iter().find(|g| g.lost_records > 0);
             assert_eq!(lost, None, "declared in the block at {}", block.first_seq);
@@ -135,7 +147,7 @@ impl<S: ProtocolServer> Checked for World<S> {
     }
 
     /// Every restart of the boat, and nothing else, is one gap without lost records, declared in
-    /// the boot it began. It covers all the time nothing was recorded in.
+    /// the boot it began. It covers all the time in which no class recorded anything.
     fn assert_outages(&self, expected: usize) {
         let boat = &self.boats[0];
         // Time of the first and last sample of each boot, over the classes.
