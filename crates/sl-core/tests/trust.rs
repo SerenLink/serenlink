@@ -1,11 +1,14 @@
 mod common;
 
-use common::keys::{OTHER as K2, RELEASE as K1, baseline, sign_store, store_of};
+use common::keys::{OTHER as K2, RELEASE as K1, baseline, public, sign_store, store_of};
+use common::unreadable::Unreadable;
 use sha2::{Digest, Sha256};
 use sl_core::mem_storage::MemStorage;
 use sl_core::storage::{META_SLOTS, Storage, StorageError};
 use sl_core::trust::{OfferError, OpenError, TRUST_SLOTS, TrustAnchor};
 use sl_proto::refusal::Refusal;
+use sl_proto::signed::{self, Kind};
+use sl_proto::trust::{MAX_TRUST_STORE_BYTES, TrustStore};
 
 #[test]
 fn a_fresh_device_trusts_its_baseline() {
@@ -120,62 +123,105 @@ fn the_log_metadata_slots_are_untouched() {
     assert_eq!(s.read_meta(1).unwrap(), None);
 }
 
-/// Wraps `MemStorage`; reads of the trust slots fail.
-struct Unreadable(MemStorage);
+/// A storage whose trust slots hold stores 2 and 3, in that order.
+fn holding_2_and_3() -> MemStorage {
+    let mut s = MemStorage::new(1 << 16);
+    let mut a = TrustAnchor::open(&s, &baseline()).unwrap();
+    for version in [2, 3] {
+        a.offer(&mut s, &sign_store(&store_of(version, &[K1]), &[K1]))
+            .unwrap();
+    }
+    s
+}
 
-impl Storage for Unreadable {
-    fn capacity(&self) -> u64 {
-        self.0.capacity()
-    }
-    fn start(&self, class: sl_proto::ids::Class) -> u64 {
-        self.0.start(class)
-    }
-    fn end(&self, class: sl_proto::ids::Class) -> u64 {
-        self.0.end(class)
-    }
-    fn append(&mut self, class: sl_proto::ids::Class, data: &[u8]) -> Result<(), StorageError> {
-        self.0.append(class, data)
-    }
-    fn read(
-        &self,
-        class: sl_proto::ids::Class,
-        offset: u64,
-        buf: &mut [u8],
-    ) -> Result<(), StorageError> {
-        self.0.read(class, offset, buf)
-    }
-    fn trim_front(
-        &mut self,
-        class: sl_proto::ids::Class,
-        new_start: u64,
-    ) -> Result<(), StorageError> {
-        self.0.trim_front(class, new_start)
-    }
-    fn truncate(&mut self, class: sl_proto::ids::Class, new_end: u64) -> Result<(), StorageError> {
-        self.0.truncate(class, new_end)
-    }
-    fn read_meta(&self, slot: usize) -> Result<Option<Vec<u8>>, StorageError> {
-        if TRUST_SLOTS.contains(&slot) {
-            return Err(StorageError::Io);
-        }
-        self.0.read_meta(slot)
-    }
-    fn write_meta(&mut self, slot: usize, data: &[u8]) -> Result<(), StorageError> {
-        self.0.write_meta(slot, data)
+#[test]
+fn an_unreadable_slot_is_reported_and_the_newest_readable_store_is_used() {
+    let s = holding_2_and_3();
+    assert_eq!(TrustAnchor::open(&s, &baseline()).unwrap().fault(), None);
+    let [first, second] = TRUST_SLOTS;
+    let cases = [
+        (vec![first], 3),
+        (vec![second], 2),
+        (vec![first, second], 1),
+    ];
+    for (slots, version) in cases {
+        let s = Unreadable::new(s.clone(), &slots);
+        let a = TrustAnchor::open(&s, &baseline()).unwrap();
+        assert_eq!(a.active().version, version, "{slots:?}");
+        assert_eq!(a.fault(), Some(StorageError::Io), "{slots:?}");
     }
 }
 
 #[test]
-fn an_unreadable_slot_is_an_empty_one() {
+fn a_store_is_refused_when_the_only_free_slot_is_unreadable() {
+    let held = holding_2_and_3();
+    let [first, second] = TRUST_SLOTS;
+    for (slots, version) in [
+        (vec![first], 3),
+        (vec![second], 2),
+        (vec![first, second], 1),
+    ] {
+        let mut s = Unreadable::new(held.clone(), &slots);
+        let mut a = TrustAnchor::open(&s, &baseline()).unwrap();
+        let next = sign_store(&store_of(4, &[K1]), &[K1]);
+        assert_eq!(
+            a.offer(&mut s, &next),
+            Err(OfferError::Storage(StorageError::Io)),
+            "{slots:?}"
+        );
+        assert_eq!(a.active().version, version, "{slots:?}");
+        for slot in TRUST_SLOTS {
+            assert_eq!(s.inner.read_meta(slot), held.read_meta(slot), "{slots:?}");
+        }
+        // Once the slots can be read again, a reopen finds what they held and takes the store.
+        let mut s = s.inner;
+        let mut a = TrustAnchor::open(&s, &baseline()).unwrap();
+        assert_eq!((a.active().version, a.fault()), (3, None));
+        a.offer(&mut s, &next).unwrap();
+        assert_eq!(a.active().version, 4);
+    }
+}
+
+#[test]
+fn a_store_goes_to_the_readable_slot_when_that_one_is_free() {
+    for bad in TRUST_SLOTS {
+        let mut s = Unreadable::new(MemStorage::new(1 << 16), &[bad]);
+        let mut a = TrustAnchor::open(&s, &baseline()).unwrap();
+        a.offer(&mut s, &sign_store(&store_of(2, &[K1]), &[K1]))
+            .unwrap();
+        assert_eq!(s.inner.read_meta(bad), Ok(None));
+        // It holds the only readable copy now, so the next store has nowhere to go.
+        assert_eq!(
+            a.offer(&mut s, &sign_store(&store_of(3, &[K1]), &[K1])),
+            Err(OfferError::Storage(StorageError::Io))
+        );
+        let a = TrustAnchor::open(&s, &baseline()).unwrap();
+        assert_eq!(a.active().version, 2, "slot {bad} unreadable");
+    }
+}
+
+#[test]
+fn a_rotted_slot_that_still_parses_is_not_believed() {
     let mut s = MemStorage::new(1 << 16);
     let mut a = TrustAnchor::open(&s, &baseline()).unwrap();
     a.offer(&mut s, &sign_store(&store_of(2, &[K1]), &[K1]))
         .unwrap();
-    let s = Unreadable(s);
-    assert_eq!(
-        TrustAnchor::open(&s, &baseline()).unwrap().active().version,
-        1
-    );
+    let mut bytes = s.read_meta(TRUST_SLOTS[0]).unwrap().unwrap();
+    let key = public(&K1).ed25519;
+    let at = bytes.windows(32).position(|w| w == key).unwrap();
+    bytes[at] ^= 1;
+    // Only the checksum can tell: what is left is a store, holding a key nobody signed.
+    let signed = &bytes[..bytes.len() - 32];
+    let payload =
+        signed::payload_unverified(signed, Kind::TrustStore, MAX_TRUST_STORE_BYTES).unwrap();
+    let rotted = TrustStore::from_payload(&payload).unwrap();
+    assert_eq!(rotted.version, 2);
+    assert_ne!(rotted, *a.active());
+    s.write_meta(TRUST_SLOTS[0], &bytes).unwrap();
+    let a = TrustAnchor::open(&s, &baseline()).unwrap();
+    assert_eq!(a.active().version, 1);
+    // It was read, so it is no fault, and the slot is free.
+    assert_eq!(a.fault(), None);
 }
 
 #[test]

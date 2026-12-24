@@ -6,11 +6,13 @@ use common::keys::{
     self, FRESH_UNTIL_MS, HARDWARE_ID, OTHER, RELEASE, manifest, read, sign_manifest, sign_store,
     store_of, tampered,
 };
+use common::unreadable::Unreadable;
 use sl_core::control::{Control, Event, MAX_REFUSED};
 use sl_core::mem_sink::MemSink;
 use sl_core::mem_storage::MemStorage;
 use sl_core::sink::ArtifactSink;
-use sl_core::trust::TrustAnchor;
+use sl_core::storage::Storage as _;
+use sl_core::trust::{TRUST_SLOTS, TrustAnchor};
 use sl_proto::artifact::{ArtifactKind, MAX_CHUNK, Outcome, Reason};
 use sl_proto::manifest::Manifest;
 use sl_proto::refusal::Refusal;
@@ -688,6 +690,23 @@ fn refusals_held_for_a_trust_store_are_reported_once_it_fails() {
             "case {case}"
         );
         assert!(r.sink.applied().is_empty());
+    }
+}
+
+#[test]
+fn a_store_with_no_readable_slot_to_go_to_is_reported_failed() {
+    let mut r = Rig::new();
+    let unreadable = Unreadable::new(r.storage.clone(), &TRUST_SLOTS);
+    r.anchor = TrustAnchor::open(&unreadable, &keys::baseline()).unwrap();
+    let s = store_with(&mut r, 2, &[RELEASE]);
+    r.offer(vec![s]);
+    assert_eq!(
+        reports(&r.pump()),
+        vec![rep(Trust, 2, Outcome::Failed, Reason::Storage)]
+    );
+    assert_eq!(r.anchor.active().version, 1);
+    for slot in TRUST_SLOTS {
+        assert_eq!(r.storage.read_meta(slot), Ok(None));
     }
 }
 
