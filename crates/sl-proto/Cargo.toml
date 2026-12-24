@@ -15,8 +15,8 @@ zstd = ["std", "dep:zstd"]
 prost = { version = "0.13", default-features = false, features = ["derive"] }
 sha2 = { version = "0.10", default-features = false }
 ed25519-dalek = { version = "2", default-features = false, features = ["zeroize"] }
-# 0.13.6 is the first with libzstd 1.6.0, whose one-call decompression refuses a raw or RLE block
-# over the maximum block size (RFC 8878, 3.1.1.2.4).
+# 0.13.6 is the first with libzstd 1.6.0, whose one-call decompression refuses a block
+# that decompresses to more than the maximum block size (RFC 8878, 3.1.1.2.4).
 zstd = { version = "0.13.6", optional = true }
 coset = { version = "0.4", default-features = false }
 # coset's CBOR crate is ciborium 0.2; `cbor::read` decodes with its low-level half directly.

@@ -528,6 +528,14 @@ class Chain(unittest.TestCase):
         self.assertEqual(ve.unzstd(empty + piece(raw, 0, b"", last=True)), b"")
         raises(self, "a cut zstd frame", ve.unzstd, empty)
         raises(self, "bad zstd payload", ve.unzstd, empty + piece(raw, 3, b"abc", last=True))
+        # A stated size must match, also when the last block is empty.
+        for size, refused in ((2, True), (3, False), (4, True)):
+            packed = zstd_header(0x38, size) + piece(raw, 3, b"abc") + piece(raw, 0, b"", last=True)
+            with self.subTest(size=size):
+                if refused:
+                    raises(self, "bad zstd payload", ve.unzstd, packed)
+                else:
+                    self.assertEqual(ve.unzstd(packed), b"abc")
         # A checksum is part of the frame, and must match.
         summed = zstandard.ZstdCompressor(write_content_size=False, write_checksum=True).compress(b"abc")
         self.assertEqual(ve.unzstd(summed), b"abc")
@@ -595,8 +603,7 @@ class Chain(unittest.TestCase):
 
     def test_a_zstd_block_is_at_most_the_window_and_128_kib(self):
         """RFC 8878, 3.1.1.2.4, the cases of a_zstd_block_is_at_most_the_window_and_128_kib in
-        v2_frame.rs, but for a block over the limit in a frame that states its content size:
-        python-zstandard 0.25.0 (libzstd 1.5.7) accepts it, and so does unzstd (#176)."""
+        v2_frame.rs."""
         for window, limit in ((0, 1024), (0x38, 128 * 1024), (0x68, 128 * 1024)):
             for rle in (False, True):
                 def packed(size, sized):
@@ -605,22 +612,42 @@ class Chain(unittest.TestCase):
                 with self.subTest(window=window, rle=rle):
                     for sized in (False, True):
                         self.assertEqual(ve.unzstd(packed(limit, sized)), b"a" * limit)
-                    raises(self, "bad zstd payload", ve.unzstd, packed(limit + 1, False))
+                        raises(self, "bad zstd payload", ve.unzstd, packed(limit + 1, sized))
+            # A compressed block's own size is held to the limit too. Of `size` bytes, it is a 3-byte
+            # literals header (raw, 20-bit length), the literals, and no sequences: it decompresses
+            # to 4 bytes less than its size.
+            def compressed(size, sized):
+                literals = (size - 4 << 4 | 0b1100).to_bytes(3, "little") + b"a" * (size - 4)
+                return zstd_header(window, size - 4 if sized else None) + zstd_block(2, size, literals + b"\0", last=True)
+            # So is what it decompresses to, however small it is: one literal, and one sequence that
+            # repeats it size - 1 times (RLE codes: 1 literal, the last offset, and a match length
+            # code with its extra bits, below a 1 that ends the bitstream).
+            def repeated(size, sized):
+                code, base, bits = (45, 515, 9) if limit == 1024 else (52, 65539, 16)
+                stream = (1 << bits | size - 1 - base).to_bytes(bits // 8 + 1, "little")
+                content = bytes([1 << 3, ord("a"), 1, 0x54, 1, 0, code]) + stream
+                return zstd_header(window, size if sized else None) + zstd_block(2, len(content), content, last=True)
+            for sized in (False, True):
+                with self.subTest(window=window, sized=sized, compressed=True):
+                    self.assertEqual(ve.unzstd(repeated(limit, sized)), b"a" * limit)
+                    raises(self, "bad zstd payload", ve.unzstd, repeated(limit + 1, sized))
+                    self.assertEqual(ve.unzstd(compressed(limit, sized)), b"a" * (limit - 4))
+                    raises(self, "bad zstd payload", ve.unzstd, compressed(limit + 1, sized))
         # A single-segment frame has no window byte: its window is its content size, here the block's.
         def single(size):
             return b"\x28\xb5\x2f\xfd\xa0" + size.to_bytes(4, "little") + zstd_block(1, size, b"a", last=True)
         self.assertEqual(ve.unzstd(single(128 * 1024)), b"a" * (128 * 1024))
+        raises(self, "bad zstd payload", ve.unzstd, single(128 * 1024 + 1))
 
     def test_a_zstd_compressed_block_is_at_least_2_bytes(self):
         """RFC 8878, 3.1.1.3, the cases of a_zstd_compressed_block_is_at_least_2_bytes in
-        v2_frame.rs, but for an empty one in a frame that states no content size: python-zstandard
-        0.25.0 (libzstd 1.5.7) skips it, and so does unzstd (#176)."""
+        v2_frame.rs."""
         def packed(content, sized):
             return (zstd_header(0, 2 if sized else None) + zstd_block(0, 1, b"a")
                     + zstd_block(2, len(content), content) + zstd_block(0, 1, b"b", last=True))
-        raises(self, "bad zstd payload", ve.unzstd, packed(b"", True))
         for sized in (False, True):
             with self.subTest(sized=sized):
+                raises(self, "bad zstd payload", ve.unzstd, packed(b"", sized))
                 raises(self, "bad zstd payload", ve.unzstd, packed(b"\0", sized))
                 self.assertEqual(ve.unzstd(packed(b"\0\0", sized)), b"ab")
 
