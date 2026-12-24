@@ -807,6 +807,115 @@ fn a_stated_content_size_over_the_cap_is_too_large() {
     }
 }
 
+/// RFC 8878, 3.1.1.2.4: a block decompresses to at most the smaller of the window and 128 KiB.
+/// libzstd's one-call decompression holds raw and RLE blocks to it only from 1.6.0 on.
+#[cfg(feature = "zstd")]
+#[test]
+fn a_zstd_block_is_at_most_the_window_and_128_kib() {
+    use sl_proto::compress::decompress;
+    use sl_proto::error::DecodeError;
+    use sl_proto::frame::MAX_FRAME_BLOCKS_BYTES;
+
+    // Each window byte, and the most a block in that window may hold.
+    for (window, limit) in [(0u8, 1024usize), (0x38, 128 * 1024), (0x68, 128 * 1024)] {
+        for sized in [false, true] {
+            // Frames of one block, its type and content, that decompress to `len` bytes.
+            let unpacked = |rle: bool, len: usize| {
+                let mut f = zstd_header(window, sized.then_some(len));
+                let content = vec![b'a'; if rle { 1 } else { len }];
+                f.extend_from_slice(&zstd_block(u32::from(rle), len, &content, true));
+                decompress(Compression::Zstd, &f, MAX_FRAME_BLOCKS_BYTES).map(|out| out.len())
+            };
+            for rle in [false, true] {
+                let case = format!("window {window:#x}, size stated {sized}, RLE {rle}");
+                assert_eq!(unpacked(rle, limit), Ok(limit), "{case}");
+                assert_eq!(
+                    unpacked(rle, limit + 1),
+                    Err(DecodeError::Truncated),
+                    "{case}"
+                );
+            }
+        }
+    }
+
+    // A single-segment frame has no window byte: its window is its content size, here the block's.
+    for (len, want) in [
+        (128 * 1024, Ok(128 * 1024)),
+        (128 * 1024 + 1, Err(DecodeError::Truncated)),
+    ] {
+        let mut f = vec![0x28, 0xb5, 0x2f, 0xfd, 0xa0];
+        f.extend_from_slice(&(len as u32).to_le_bytes());
+        f.extend_from_slice(&zstd_block(1, len, b"a", true));
+        let got = decompress(Compression::Zstd, &f, MAX_FRAME_BLOCKS_BYTES).map(|out| out.len());
+        assert_eq!(got, want, "single segment, {len} bytes");
+    }
+
+    // The same in a signed frame, where it is malformed: blocks over 1 KiB in a 1 KiB window.
+    let device = KeySigner::from_seed([5; 32]);
+    let bs = blocks(60, 100);
+    let body = body_of(&bs);
+    assert!(body.len() > 1025);
+    for sized in [false, true] {
+        let opened = |first: usize| {
+            let mut f = zstd_header(0, sized.then_some(body.len()));
+            f.extend_from_slice(&zstd_block(0, first, &body[..first], false));
+            let mut rest = body[first..].chunks(1024).peekable();
+            while let Some(part) = rest.next() {
+                f.extend_from_slice(&zstd_block(0, part.len(), part, rest.peek().is_none()));
+            }
+            let signed = hand_sealed_packed(&bs, &[1], Compression::Zstd, f, &device);
+            open(&signed, &device.public_key()).map(|f| f.blocks)
+        };
+        assert_eq!(opened(1024), Ok(bs.clone()), "size stated {sized}");
+        assert_eq!(opened(1025), Err(Refusal::Malformed), "size stated {sized}");
+    }
+}
+
+/// RFC 8878, 3.1.1.3: a compressed block has a literals and a sequences section, of at least a
+/// byte each.
+#[cfg(feature = "zstd")]
+#[test]
+fn a_zstd_compressed_block_is_at_least_2_bytes() {
+    use sl_proto::compress::decompress;
+    use sl_proto::error::DecodeError;
+
+    for sized in [false, true] {
+        for (content, want) in [
+            (&[][..], Err(DecodeError::Truncated)),
+            (&[0], Err(DecodeError::Truncated)),
+            (&[0, 0], Ok(b"ab".to_vec())),
+        ] {
+            let f = [
+                zstd_header(0, sized.then_some(2)),
+                zstd_block(0, 1, b"a", false),
+                zstd_block(2, content.len(), content, false),
+                zstd_block(0, 1, b"b", true),
+            ]
+            .concat();
+            let got = decompress(Compression::Zstd, &f, 1024);
+            assert_eq!(got, want, "{content:?}, size stated {sized}");
+        }
+    }
+}
+
+/// A zstd frame's magic and header: its window byte, and its content size if it states one.
+#[cfg(feature = "zstd")]
+fn zstd_header(window: u8, size: Option<usize>) -> Vec<u8> {
+    let mut h = vec![0x28, 0xb5, 0x2f, 0xfd, 0, window];
+    if let Some(size) = size {
+        h[4] = 2 << 6;
+        h.extend_from_slice(&(size as u32).to_le_bytes());
+    }
+    h
+}
+
+/// A zstd block of type `kind` (0 raw, 1 RLE, 2 compressed), its size field `size`.
+#[cfg(feature = "zstd")]
+fn zstd_block(kind: u32, size: usize, content: &[u8], last: bool) -> Vec<u8> {
+    let header = (size as u32) << 3 | kind << 1 | u32::from(last);
+    [&header.to_le_bytes()[..3], content].concat()
+}
+
 /// The blocks below, by hand: version 2, boot 1, table 1, base 0, four empty sections, then
 /// `columns` columns.
 fn raw_block(columns: u8, bytes: &[&[u8]]) -> Vec<u8> {

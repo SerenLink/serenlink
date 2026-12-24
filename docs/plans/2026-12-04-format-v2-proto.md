@@ -3895,6 +3895,8 @@ git commit -m "sl-proto: block codec v2 with bit packing, decimal scaling, heart
 
 > **Amended 2026-12-22 (#153, owner's decision).** A compressed frame's zstd window is at most 8 MiB (spec 3.3). `compress::decompress_one` (the #145 amendment above) reads the window byte from the frame's header before decompressing and `open` refuses a larger window as `TooLarge`; `decompress`, v1's, has no such limit. A single-segment frame has no window byte, its window being its content size, so the stated content size is read from the header too and held to the 256 KiB cap: libzstd's `ZSTD_getFrameContentSize` returns 2^64 - 1 and 2^64 - 2 for "not stated" and "error", so a header stating either passed the cap. The tests are `a_zstd_window_is_at_most_8_mib`, over every window byte, and `a_stated_content_size_over_the_cap_is_too_large`.
 
+> **Amended 2026-12-24 (#176).** `sl-proto` needs `zstd` 0.13.6 or later, not any 0.13: it is the first with libzstd 1.6.0, whose one-call decompression refuses a raw or RLE block over the smaller of the window and 128 KiB (RFC 8878, 3.1.1.2.4) as corrupt, so `open` refuses the frame as `Malformed`. libzstd 1.5.7 checked only compressed blocks there. The version is in `Cargo.toml` and not only in `Cargo.lock`, since what builds on these crates has a lockfile of its own. The tests are `a_zstd_block_is_at_most_the_window_and_128_kib` and `a_zstd_compressed_block_is_at_least_2_bytes`.
+
 - [ ] **Step 1: Write the failing test**
 
 Create `crates/sl-proto/tests/v2_frame.rs`:
