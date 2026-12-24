@@ -2,6 +2,8 @@ mod common;
 
 use common::secret;
 use sl_proto::auth::{KeySigner, Signer as _};
+use sl_proto::cbor::{self, bytes, map, uint};
+use sl_proto::coset::cbor::value::Value;
 use sl_proto::device_cert::{DeviceCert, MAX_DEVICE_CERT_BYTES};
 use sl_proto::identity::IdentityCert;
 use sl_proto::refusal::Refusal;
@@ -350,5 +352,37 @@ fn a_device_certificates_hardware_id_is_1_to_64_bytes_for_decoder_and_encoder() 
             Err(Refusal::Malformed)
         );
         assert_eq!(cert.sign(&issuer), Err(Refusal::Malformed));
+    }
+}
+
+/// Written by hand: a certificate's fields are of fixed length in Rust, so `sign` cannot make
+/// one of another.
+#[test]
+fn a_certificates_key_and_device_id_have_one_length() {
+    let list = |s: &str| Value::Array(vec![Value::Text(s.into())]);
+    let identity_of = |key: usize| {
+        IdentityCert::from_payload(&cbor::encode(&map(vec![
+            (1, bytes(&vec![9; key])),
+            (2, list("gateway.example")),
+            (3, uint(2)),
+            (4, list("signalk-wasm")),
+        ])))
+    };
+    let device_of = |key: usize, id: usize| {
+        DeviceCert::from_payload(&cbor::encode(&map(vec![
+            (1, bytes(&vec![5; key])),
+            (2, bytes(&vec![7; id])),
+            (3, Value::Text("signalk-wasm".into())),
+            (4, uint(10)),
+        ])))
+    };
+    assert_eq!(identity_of(32).unwrap().public_key, [9; 32]);
+    assert_eq!(device_of(32, 16).unwrap().device_id, [7; 16]);
+    for key in [0, 31, 33] {
+        assert_eq!(identity_of(key), Err(Refusal::Malformed), "{key}");
+        assert_eq!(device_of(key, 16), Err(Refusal::Malformed), "{key}");
+    }
+    for id in [0, 15, 17] {
+        assert_eq!(device_of(32, id), Err(Refusal::Malformed), "{id}");
     }
 }

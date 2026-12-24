@@ -468,11 +468,22 @@ fn hand_sealed_packed(
     packed: Vec<u8>,
     device: &KeySigner,
 ) -> Vec<u8> {
+    let fields = fields_of(bs, boot_ids, compression, &packed);
+    seal_one(Kind::Frame, cbor::encode(&map(fields)), device)
+}
+
+/// The payload of `hand_sealed_packed`, field by field: field `n` is at `n - 1`.
+fn fields_of(
+    bs: &[SealedBlock],
+    boot_ids: &[u32],
+    compression: Compression,
+    packed: &[u8],
+) -> Vec<(u64, sl_proto::coset::cbor::value::Value)> {
     let chain = bs.iter().fold([0; 32], |chain, b| {
         chain_hash(&chain, b.first_seq, b.count, &block_hash(&b.encoded))
     });
     let last = bs.last().unwrap();
-    let payload = cbor::encode(&map(vec![
+    vec![
         (1, bytes(&[7; 16])),
         (2, bytes(&[2; 16])),
         (3, uint(1)),
@@ -487,9 +498,85 @@ fn hand_sealed_packed(
                 boot_ids.iter().map(|b| uint(u64::from(*b))).collect(),
             ),
         ),
-        (10, bytes(&packed)),
-    ]));
-    seal_one(Kind::Frame, payload, device)
+        (10, bytes(packed)),
+    ]
+}
+
+/// Spec 3.3: each header field in its range, all else about the frame in order. The
+/// larger numbers are ones a cast to the field's type would take for an honest value.
+#[test]
+fn open_refuses_a_header_field_outside_its_range() {
+    use sl_proto::coset::cbor::value::Value as Cbor;
+
+    let device = KeySigner::from_seed([5; 32]);
+    let bs = blocks(2, 100);
+    let honest = || fields_of(&bs, &[1], Compression::None, &body_of(&bs));
+    let opened = |n: u64, value: Cbor| {
+        let mut fields = honest();
+        fields[n as usize - 1] = (n, value);
+        let signed = seal_one(Kind::Frame, cbor::encode(&map(fields)), &device);
+        open(&signed, &device.public_key()).map(|f| f.header)
+    };
+    for class in 0..3 {
+        let header = opened(3, uint(class)).unwrap();
+        assert_eq!(header.class as u64, class);
+    }
+    for class in [3, 257] {
+        assert_eq!(opened(3, uint(class)), Err(Refusal::Malformed), "{class}");
+    }
+    assert!(opened(8, uint(0)).is_ok());
+    for id in [2, 256] {
+        assert_eq!(opened(8, uint(id)), Err(Refusal::Unsupported), "{id}");
+    }
+    for n in [1, 2, 6, 7] {
+        let (_, Cbor::Bytes(whole)) = honest().swap_remove(n as usize - 1) else {
+            panic!("field {n} is not a byte string");
+        };
+        assert!(opened(n, bytes(&whole)).is_ok(), "field {n}");
+        let longer = [&whole[..], &[0]].concat();
+        for wrong in [&whole[..whole.len() - 1], &longer] {
+            assert_eq!(
+                opened(n, bytes(wrong)),
+                Err(Refusal::Malformed),
+                "field {n} of {} bytes",
+                wrong.len()
+            );
+        }
+    }
+    let boot = |id: u64| opened(9, Cbor::Array(vec![uint(id)]));
+    assert_eq!(boot(1).unwrap().boot_ids, [1]);
+    assert_eq!(boot((1 << 32) + 1), Err(Refusal::Malformed));
+}
+
+/// Every boot listed has its block, so only the count can refuse the seventeenth.
+#[test]
+fn a_frame_lists_at_most_16_boots_for_decoder_and_encoder() {
+    let device = KeySigner::from_seed([5; 32]);
+    let of_boots = |n: u32| {
+        let bs: Vec<_> = (0..n)
+            .map(|boot| block_of_boot(boot, 100 + 3 * u64::from(boot)))
+            .collect();
+        ((0..n).collect::<Vec<_>>(), bs)
+    };
+    let seal_with = |boot_ids: &[u32], bs: &[SealedBlock]| {
+        let mut h = header(Compression::None);
+        h.boot_ids = boot_ids.to_vec();
+        seal(&h, bs, &device)
+    };
+    let (boots, bs) = of_boots(16);
+    let signed = hand_sealed_with(&bs, &boots, &device);
+    let frame = open(&signed, &device.public_key()).unwrap();
+    assert_eq!(frame.header.boot_ids, boots);
+    assert_eq!(seal_with(&boots, &bs), Ok(signed));
+    let (boots, bs) = of_boots(17);
+    assert_eq!(
+        open(
+            &hand_sealed_with(&bs, &boots, &device),
+            &device.public_key()
+        ),
+        Err(Refusal::Malformed)
+    );
+    assert_eq!(seal_with(&boots, &bs), Err(Refusal::Malformed));
 }
 
 /// Spec 3.3: compressed blocks are exactly one zstd frame. libzstd's one-call decompression
