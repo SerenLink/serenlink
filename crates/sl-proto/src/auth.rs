@@ -5,8 +5,9 @@ use ed25519_dalek::{Signature, Signer as _, SigningKey, Verifier as _, Verifying
 const CONTEXT: &[u8] = b"serenlink-auth-v2";
 
 /// The bytes a device signs to prove its identity for one session, bound to the TLS channel
-/// it is on (spec 3.2), so an Auth captured on one channel is worthless on any other. Each
-/// field is length-prefixed so that no two different field sets produce the same message.
+/// it is on (`binding`, that channel's RFC 9266 `tls-exporter` value), so an Auth captured on one
+/// channel is worthless on any other. Each field is length-prefixed so that no two different
+/// field sets produce the same message.
 pub fn auth_message(nonce: &[u8], device_id: &[u8], hostname: &str, binding: &[u8; 32]) -> Vec<u8> {
     crate::lp::signed_message(CONTEXT, &[nonce, device_id, hostname.as_bytes(), binding])
 }

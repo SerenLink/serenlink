@@ -1,5 +1,5 @@
-//! The committed protocol 2 messages (spec 5.1). `SL_REGEN_VECTORS=1` rewrites them after an
-//! intended change; the diff is then part of the review.
+//! The committed protocol 2 messages (device engine spec 5.1). `SL_REGEN_VECTORS=1` rewrites them
+//! after an intended change; the diff is then part of the review.
 use std::path::PathBuf;
 
 use prost::Message;

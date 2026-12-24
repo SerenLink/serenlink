@@ -175,9 +175,9 @@ impl Control {
         self.gone.clear();
     }
 
-    /// Replace what is offered (spec 2.1). A manifest is believed only once it verifies; a
-    /// refusal is reported once per (kind, version) per session, so a server that keeps
-    /// offering the same bad manifest hears about it once.
+    /// Replace what is offered. A manifest is believed only once it verifies; a refusal is
+    /// reported once per (kind, version) per session, so a server that keeps offering the same
+    /// bad manifest hears about it once.
     ///
     /// `server_versions` are the protocol versions this server speaks.
     pub fn on_offer(
@@ -371,9 +371,9 @@ impl Control {
         self.current = None;
     }
 
-    /// Queued reports, then at most one `Fetch` (spec 2.2): nothing is fetched while one is
-    /// unanswered, and the next download is the first offered kind in `FETCH_ORDER`. What has
-    /// gone stale is refused first.
+    /// Queued reports, then at most one `Fetch`: nothing is fetched while one is unanswered, and
+    /// the next download is the first offered kind in `FETCH_ORDER`. What has gone stale is
+    /// refused first (spec 4.5, "Freshness").
     pub fn poll<K: ArtifactSink>(
         &mut self,
         sink: &mut K,
@@ -445,12 +445,11 @@ impl Control {
         }
     }
 
-    /// The answer to the `Fetch` in flight (spec 2.2, 2.3). Any chunk of the (kind, version)
-    /// in flight answers it; only one of the current download is used. A chunk at the wrong
-    /// offset, longer than `MAX_CHUNK` or past the size is dropped and the next `poll` asks
-    /// again; the body is believed only once all of it has been read back from the sink and its
-    /// hash matches the manifest. One gone stale meanwhile is refused and its chunk ignored, so
-    /// what is applied here is fresh now.
+    /// The answer to the `Fetch` in flight. Any chunk of the (kind, version) in flight answers it;
+    /// only one of the current download is used. A chunk at the wrong offset, longer than
+    /// `MAX_CHUNK` or past the size is dropped and the next `poll` asks again; the body is believed
+    /// only once all of it has been read back from the sink and its hash matches the manifest. One
+    /// gone stale meanwhile is refused and its chunk ignored, so what is applied here is fresh now.
     pub fn on_chunk<K: ArtifactSink, S: Storage>(
         &mut self,
         chunk: Chunk,
@@ -605,7 +604,7 @@ impl Control {
         }
     }
 
-    /// A verified body: make it active (spec 2.3).
+    /// A verified body: offer it to the trust anchor or the sink, and act on the answer.
     fn complete<K: ArtifactSink, S: Storage>(
         &mut self,
         done: Verified,
