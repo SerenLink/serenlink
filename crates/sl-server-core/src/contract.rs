@@ -247,8 +247,16 @@ fn load<S: TestStore>(store: &mut S, device: &DeviceKey) -> DeviceRecord {
 }
 
 fn unknown_device_loads_as_none<S: TestStore>(store: &mut S) {
-    assert_eq!(store.load_device(&DEVICE, 0).expect("load"), None);
-    assert_eq!(store.epoch(&DEVICE), None);
+    assert_eq!(
+        store.load_device(&DEVICE, 0).expect("load"),
+        None,
+        "a device never registered loads as none"
+    );
+    assert_eq!(
+        store.epoch(&DEVICE),
+        None,
+        "a device never registered has no epoch"
+    );
 }
 
 fn a_registered_device_starts_with_nothing<S: TestStore>(store: &mut S) {
@@ -256,13 +264,31 @@ fn a_registered_device_starts_with_nothing<S: TestStore>(store: &mut S) {
     let rec = load(store, &DEVICE);
     assert_eq!(
         (rec.public_key, rec.state, rec.epoch, rec.retired),
-        (key(), DeviceState::Active, None, false)
+        (key(), DeviceState::Active, None, false),
+        "a new device has its key and state, no epoch and no retirement"
     );
-    assert_eq!(rec.hardware_id, HARDWARE_ID);
-    assert_eq!(rec.certificate, test_identity::device_cert(&DEVICE, &key()));
-    assert_eq!(rec.classes, [ClassRecord::default(); 3]);
-    assert_eq!(rec.quarantined_bytes, [0; 3]);
-    assert!(rec.epochs_issued_ms.is_empty());
+    assert_eq!(
+        rec.hardware_id, HARDWARE_ID,
+        "a new device has the hardware id it was registered with"
+    );
+    assert_eq!(
+        rec.certificate,
+        test_identity::device_cert(&DEVICE, &key()),
+        "a new device has the certificate it was registered with"
+    );
+    assert_eq!(
+        rec.classes,
+        [ClassRecord::default(); 3],
+        "a new device's classes start from nothing"
+    );
+    assert_eq!(
+        rec.quarantined_bytes, [0; 3],
+        "a new device has no quarantined bytes"
+    );
+    assert!(
+        rec.epochs_issued_ms.is_empty(),
+        "a new device was never issued an epoch"
+    );
 }
 
 fn an_epoch_and_a_frame_move_the_marks<S: TestStore>(store: &mut S) {
@@ -282,8 +308,12 @@ fn an_epoch_and_a_frame_move_the_marks<S: TestStore>(store: &mut S) {
         "one group, one position"
     );
     let rec = load(store, &DEVICE);
-    assert_eq!(rec.epoch, Some(E1));
-    assert_eq!(store.epoch(&DEVICE), Some(E1));
+    assert_eq!(rec.epoch, Some(E1), "an issued epoch loads as the device's");
+    assert_eq!(
+        store.epoch(&DEVICE),
+        Some(E1),
+        "an issued epoch is the current one"
+    );
     // The commit position a load reports may be later than the one the commit returned, never
     // earlier: a store that writes it after its commit reads a later position.
     assert!(
@@ -298,11 +328,16 @@ fn an_epoch_and_a_frame_move_the_marks<S: TestStore>(store: &mut S) {
             backed_up_next: 0,
             chain: Some(r.chain_after),
             commit_lsn: rec.classes[0].commit_lsn,
-        }
+        },
+        "a frame moves its class's mark and chain, not the backup mark"
     );
-    assert_eq!(store.committed_next(&DEVICE, Class::P0), 2);
+    assert_eq!(
+        store.committed_next(&DEVICE, Class::P0),
+        2,
+        "the commit mark is one past the frame's last record"
+    );
     let stored = store.stored(&DEVICE, Class::P0);
-    assert_eq!(stored.len(), 1);
+    assert_eq!(stored.len(), 1, "a frame's one block is stored once");
     assert_eq!(
         (
             stored[0].epoch,
@@ -310,9 +345,14 @@ fn an_epoch_and_a_frame_move_the_marks<S: TestStore>(store: &mut S) {
             stored[0].hash,
             stored[0].block.record_count()
         ),
-        (E1, 0, block_hash_of(&r), 2)
+        (E1, 0, block_hash_of(&r), 2),
+        "a stored block has its epoch, first sequence, hash and records"
     );
-    assert_eq!(store.current_lsn(), lsn);
+    assert_eq!(
+        store.current_lsn(),
+        lsn,
+        "the store's position is that of the last commit"
+    );
 }
 
 fn a_frame_under_another_epoch_is_stale<S: TestStore>(store: &mut S) {
@@ -328,10 +368,25 @@ fn a_frame_under_another_epoch_is_stale<S: TestStore>(store: &mut S) {
             row(Class::P0, 0, 1, 5, FrameStatus::Stored),
         )],
     );
-    assert_eq!(got, [Outcome::Stale]);
-    assert_eq!(store.committed_next(&DEVICE, Class::P0), 0);
-    assert!(store.stored(&DEVICE, Class::P0).is_empty());
-    assert_eq!(store.frames(&DEVICE, Class::P0).len(), 0);
+    assert_eq!(
+        got,
+        [Outcome::Stale],
+        "a frame under an epoch that is not current is stale"
+    );
+    assert_eq!(
+        store.committed_next(&DEVICE, Class::P0),
+        0,
+        "a frame under another epoch moves no mark"
+    );
+    assert!(
+        store.stored(&DEVICE, Class::P0).is_empty(),
+        "a frame under another epoch stores no block"
+    );
+    assert_eq!(
+        store.frames(&DEVICE, Class::P0).len(),
+        0,
+        "a frame under another epoch leaves no row"
+    );
 }
 
 fn a_frame_off_the_mark_is_stale<S: TestStore>(store: &mut S) {
@@ -360,9 +415,17 @@ fn a_frame_off_the_mark_is_stale<S: TestStore>(store: &mut S) {
                 row(Class::P0, 1, 1, 6, FrameStatus::Stored),
             )],
         );
-        assert_eq!(got, [Outcome::Stale], "from {from_next}, mark 1");
+        assert_eq!(
+            got,
+            [Outcome::Stale],
+            "a frame sent from {from_next} when the mark is 1 is stale"
+        );
     }
-    assert_eq!(store.committed_next(&DEVICE, Class::P0), 1);
+    assert_eq!(
+        store.committed_next(&DEVICE, Class::P0),
+        1,
+        "a frame off the mark moves no mark"
+    );
 }
 
 fn a_devices_requests_stand_or_fall_together<S: TestStore>(store: &mut S) {
@@ -374,7 +437,10 @@ fn a_devices_requests_stand_or_fall_together<S: TestStore>(store: &mut S) {
             new_epoch(2, OTHER, None, E1, 0),
         ],
     );
-    assert!(matches!(setup[0], Outcome::Committed { .. }));
+    assert!(
+        matches!(setup[0], Outcome::Committed { .. }),
+        "the first device's epoch commits beside another's"
+    );
     assert_eq!(
         setup[0], setup[1],
         "devices applied in one group share one position"
@@ -414,17 +480,29 @@ fn a_devices_requests_stand_or_fall_together<S: TestStore>(store: &mut S) {
         matches!(got[2], Outcome::Committed { .. }),
         "another device is untouched"
     );
-    assert_eq!(store.committed_next(&DEVICE, Class::P0), 0);
-    assert_eq!(store.committed_next(&OTHER, Class::P0), 1);
+    assert_eq!(
+        store.committed_next(&DEVICE, Class::P0),
+        0,
+        "the good frame of a failed group moves no mark"
+    );
+    assert_eq!(
+        store.committed_next(&OTHER, Class::P0),
+        1,
+        "another device's frame in the same group moves its mark"
+    );
 }
 
 fn positions_only_grow<S: TestStore>(store: &mut S) {
     registered(store);
     let first = lsn_of(commit(store, &[new_epoch(1, DEVICE, None, E1, 0)])[0]);
     let second = lsn_of(commit(store, &[new_epoch(2, OTHER, None, E1, 0)])[0]);
-    assert!(second > first);
+    assert!(second > first, "a later commit takes a later position");
     let idle = commit(store, &[new_epoch(3, DEVICE, None, E2, 0)]);
-    assert_eq!(idle, [Outcome::Stale]);
+    assert_eq!(
+        idle,
+        [Outcome::Stale],
+        "a second epoch that replaces none is stale"
+    );
     assert_eq!(
         store.current_lsn(),
         second,
@@ -452,14 +530,15 @@ fn a_retired_epoch_keeps_its_marks_until_the_next<S: TestStore>(store: &mut S) {
         device: DEVICE,
         kind: CommitKind::RetireEpoch { epoch: E1 },
     };
-    assert!(matches!(
-        commit(store, &[retire])[0],
-        Outcome::Committed { .. }
-    ));
+    assert!(
+        matches!(commit(store, &[retire])[0], Outcome::Committed { .. }),
+        "a device's epoch can be retired"
+    );
     let rec = load(store, &DEVICE);
     assert_eq!(
         (rec.epoch, rec.retired, rec.classes[0].committed_next),
-        (None, true, 3)
+        (None, true, 3),
+        "a retired epoch loads as none, retired, with its commit mark"
     );
     assert_eq!(
         store.epoch(&DEVICE),
@@ -496,20 +575,44 @@ fn a_retired_epoch_keeps_its_marks_until_the_next<S: TestStore>(store: &mut S) {
         0,
         "no backup mark for a retired epoch"
     );
-    assert_eq!(store.committed_next(&DEVICE, Class::P0), 3);
-    assert_eq!(store.committed_next(&DEVICE, Class::P0), 3);
+    assert_eq!(
+        store.committed_next(&DEVICE, Class::P0),
+        3,
+        "a retired epoch keeps its commit mark"
+    );
+    assert_eq!(
+        store.committed_next(&DEVICE, Class::P0),
+        3,
+        "a retired epoch's commit mark reads the same again"
+    );
     assert_eq!(
         commit(store, &[new_epoch(4, DEVICE, Some(E1), E2, 0)]),
-        [Outcome::Stale]
+        [Outcome::Stale],
+        "a new epoch cannot name a retired one as the one it replaces"
     );
-    assert!(matches!(
-        commit(store, &[new_epoch(5, DEVICE, None, E2, 0)])[0],
-        Outcome::Committed { .. }
-    ));
+    assert!(
+        matches!(
+            commit(store, &[new_epoch(5, DEVICE, None, E2, 0)])[0],
+            Outcome::Committed { .. }
+        ),
+        "a new epoch that replaces none commits after a retirement"
+    );
     let rec = load(store, &DEVICE);
-    assert_eq!((rec.epoch, rec.retired), (Some(E2), false));
-    assert_eq!(rec.classes, [ClassRecord::default(); 3]);
-    assert_eq!(rec.epochs_issued_ms.len(), 2);
+    assert_eq!(
+        (rec.epoch, rec.retired),
+        (Some(E2), false),
+        "the epoch after a retirement is current and not retired"
+    );
+    assert_eq!(
+        rec.classes,
+        [ClassRecord::default(); 3],
+        "the epoch after a retirement starts its classes from nothing"
+    );
+    assert_eq!(
+        rec.epochs_issued_ms.len(),
+        2,
+        "a retired epoch still counts among those issued"
+    );
 }
 
 fn quarantined_bytes_count_what_is_kept_until_it_is_released<S: TestStore>(store: &mut S) {
@@ -530,15 +633,39 @@ fn quarantined_bytes_count_what_is_kept_until_it_is_released<S: TestStore>(store
             frame(5, DEVICE, E1, 0, row(Class::P2, 0, 1, 8, QUARANTINED)),
         ],
     );
-    assert_eq!(store.quarantined(&DEVICE, Class::P1), 2);
-    assert_eq!(load(store, &DEVICE).quarantined_bytes, [0, 80, 40]);
-    assert_eq!(store.stored(&DEVICE, Class::P1).len(), 1);
+    assert_eq!(
+        store.quarantined(&DEVICE, Class::P1),
+        2,
+        "every quarantined frame of a class is counted"
+    );
+    assert_eq!(
+        load(store, &DEVICE).quarantined_bytes,
+        [0, 80, 40],
+        "quarantined bytes are counted for each class"
+    );
+    assert_eq!(
+        store.stored(&DEVICE, Class::P1).len(),
+        1,
+        "a quarantined frame stores no block"
+    );
     let kept = store.frames(&DEVICE, Class::P1);
-    assert_eq!(kept.len(), 3);
-    assert_eq!(kept[0], row(Class::P1, 0, 1, 5, QUARANTINED), "as it came");
+    assert_eq!(
+        kept.len(),
+        3,
+        "quarantined frames are kept beside the stored one"
+    );
+    assert_eq!(
+        kept[0],
+        row(Class::P1, 0, 1, 5, QUARANTINED),
+        "a quarantined frame is kept as it came"
+    );
 
     store.release_quarantined(&DEVICE, Class::P1);
-    assert_eq!(store.quarantined(&DEVICE, Class::P1), 0);
+    assert_eq!(
+        store.quarantined(&DEVICE, Class::P1),
+        0,
+        "a release drops the quarantined frames of its class"
+    );
     assert_eq!(
         load(store, &DEVICE).quarantined_bytes,
         [0, 0, 40],
@@ -573,9 +700,17 @@ fn the_same_block_under_two_epochs_is_two_rows_and_one_block<S: TestStore>(store
             frame(4, DEVICE, E2, 0, r),
         ],
     );
-    assert_eq!(store.frames(&DEVICE, Class::P2).len(), 2);
+    assert_eq!(
+        store.frames(&DEVICE, Class::P2).len(),
+        2,
+        "one block under two epochs keeps both frame rows"
+    );
     let stored = store.stored(&DEVICE, Class::P2);
-    assert_eq!(stored.len(), 1);
+    assert_eq!(
+        stored.len(),
+        1,
+        "a P2 block under two epochs is stored once"
+    );
     assert_eq!(stored[0].epoch, E1, "first commit wins");
 }
 
@@ -600,7 +735,7 @@ fn the_backup_mark_follows_the_current_epoch<S: TestStore>(store: &mut S) {
     assert_eq!(
         load(store, &DEVICE).classes[0].backed_up_next,
         2,
-        "never above the commit mark"
+        "a backup mark is written, and never above the commit mark"
     );
     store
         .record_backup(&DEVICE, &E2, [1, 0, 0])
@@ -651,15 +786,26 @@ fn a_restore_returns_to_the_snapshot_and_keeps_the_registry<S: TestStore>(store:
         .set_state(&DEVICE, DeviceState::Hold)
         .expect("set state");
     store.restore();
-    assert_eq!(store.committed_next(&DEVICE, Class::P0), 1);
-    assert_eq!(store.stored(&DEVICE, Class::P0).len(), 1);
+    assert_eq!(
+        store.committed_next(&DEVICE, Class::P0),
+        1,
+        "a restore takes the commit mark back to the snapshot"
+    );
+    assert_eq!(
+        store.stored(&DEVICE, Class::P0).len(),
+        1,
+        "a restore takes the stored blocks back to the snapshot"
+    );
     let rec = load(store, &DEVICE);
     assert_eq!(
         (rec.epoch, rec.state),
         (Some(E1), DeviceState::Hold),
         "a restore keeps the registry's changes"
     );
-    assert!(store.load_device(&THIRD, 0).expect("load").is_some());
+    assert!(
+        store.load_device(&THIRD, 0).expect("load").is_some(),
+        "a restore keeps a device registered after the snapshot"
+    );
 }
 
 fn state_changes_reach_the_next_load<S: TestStore>(store: &mut S) {
@@ -667,7 +813,11 @@ fn state_changes_reach_the_next_load<S: TestStore>(store: &mut S) {
     store
         .set_state(&DEVICE, DeviceState::Hold)
         .expect("set state");
-    assert_eq!(load(store, &DEVICE).state, DeviceState::Hold);
+    assert_eq!(
+        load(store, &DEVICE).state,
+        DeviceState::Hold,
+        "a state set directly reaches the next load"
+    );
     let change = CommitRequest {
         id: 1,
         device: DEVICE,
@@ -676,11 +826,15 @@ fn state_changes_reach_the_next_load<S: TestStore>(store: &mut S) {
             state: DeviceState::Revoked,
         },
     };
-    assert!(matches!(
-        commit(store, &[change])[0],
-        Outcome::Committed { .. }
-    ));
-    assert_eq!(load(store, &DEVICE).state, DeviceState::Revoked);
+    assert!(
+        matches!(commit(store, &[change])[0], Outcome::Committed { .. }),
+        "a state change from the current state commits"
+    );
+    assert_eq!(
+        load(store, &DEVICE).state,
+        DeviceState::Revoked,
+        "a committed state change reaches the next load"
+    );
 }
 
 fn set_state(id: u64, from: DeviceState, state: DeviceState) -> CommitRequest {
@@ -713,7 +867,7 @@ fn a_state_change_applies_only_from_the_state_it_was_checked_against<S: TestStor
     assert_eq!(
         store.current_lsn(),
         before,
-        "nothing applied, no position taken"
+        "a stale state change takes no position"
     );
     assert_eq!(
         commit(
@@ -726,15 +880,26 @@ fn a_state_change_applies_only_from_the_state_it_was_checked_against<S: TestStor
         [Outcome::Stale; 2],
         "the device's epoch falls with its stale state change"
     );
-    assert_eq!(load(store, &DEVICE).epoch, None);
-    assert!(matches!(
-        commit(
-            store,
-            &[set_state(4, DeviceState::Revoked, DeviceState::Hold)]
-        )[0],
-        Outcome::Committed { .. }
-    ));
-    assert_eq!(load(store, &DEVICE).state, DeviceState::Hold);
+    assert_eq!(
+        load(store, &DEVICE).epoch,
+        None,
+        "an epoch that fell with a stale state change is not the device's"
+    );
+    assert!(
+        matches!(
+            commit(
+                store,
+                &[set_state(4, DeviceState::Revoked, DeviceState::Hold)]
+            )[0],
+            Outcome::Committed { .. }
+        ),
+        "a state change from revoked commits when the device is revoked"
+    );
+    assert_eq!(
+        load(store, &DEVICE).state,
+        DeviceState::Hold,
+        "a state change from revoked reaches the next load"
+    );
 }
 
 fn only_recent_epochs_are_loaded<S: TestStore>(store: &mut S) {
@@ -748,21 +913,34 @@ fn only_recent_epochs_are_loaded<S: TestStore>(store: &mut S) {
             .expect("known")
             .epochs_issued_ms
     };
-    assert_eq!(since(store, 0), [100, 200]);
-    assert_eq!(since(store, 150), [200]);
-    assert_eq!(since(store, 200), [200], "the boundary counts");
+    assert_eq!(
+        since(store, 0),
+        [100, 200],
+        "every epoch issued since the time asked for loads, oldest first"
+    );
+    assert_eq!(
+        since(store, 150),
+        [200],
+        "an epoch issued before the time asked for does not load"
+    );
+    assert_eq!(
+        since(store, 200),
+        [200],
+        "an epoch issued at the very time asked for loads"
+    );
 }
 
 fn unknown_devices_commit_nothing<S: TestStore>(store: &mut S) {
     let before = store.current_lsn();
     assert_eq!(
         commit(store, &[new_epoch(1, DEVICE, None, E1, 0)]),
-        [Outcome::Stale]
+        [Outcome::Stale],
+        "a device never registered commits nothing"
     );
     assert_eq!(
         store.current_lsn(),
         before,
-        "nothing applied, no position taken"
+        "a commit for a device never registered takes no position"
     );
 }
 
@@ -792,14 +970,22 @@ fn an_epoch_id_is_never_issued_twice<S: TestStore>(store: &mut S) {
         2,
         "its marks are untouched"
     );
-    assert_eq!(store.current_lsn(), before);
+    assert_eq!(
+        store.current_lsn(),
+        before,
+        "an epoch refused as already issued takes no position"
+    );
     commit(store, &[new_epoch(4, DEVICE, Some(E1), E2, 0)]);
     assert_eq!(
         commit(store, &[new_epoch(5, DEVICE, Some(E2), E1, 0)]),
         [Outcome::Stale],
         "nor one the device held before"
     );
-    assert_eq!(load(store, &DEVICE).epoch, Some(E2));
+    assert_eq!(
+        load(store, &DEVICE).epoch,
+        Some(E2),
+        "the device keeps its epoch when an earlier one is refused"
+    );
 }
 
 /// What a decoder reads: every frame that committed, numbered in commit order, and none
@@ -827,7 +1013,11 @@ fn the_archive_lists_what_committed<S: TestStore>(store: &mut S) {
             row(Class::P1, 7, 1, 3, FrameStatus::Stored),
         )],
     );
-    assert_eq!(off_the_mark, vec![Outcome::Stale]);
+    assert_eq!(
+        off_the_mark,
+        vec![Outcome::Stale],
+        "a frame past its class's mark is stale"
+    );
     let all: Vec<Archived> = store.archive_since(0);
     assert_eq!(
         all.iter()
@@ -836,7 +1026,10 @@ fn the_archive_lists_what_committed<S: TestStore>(store: &mut S) {
         vec![(DEVICE, E1, first), (DEVICE, E1, second)],
         "every committed frame, in commit order, and nothing stale"
     );
-    assert!(all[0].frame_no < all[1].frame_no);
+    assert!(
+        all[0].frame_no < all[1].frame_no,
+        "frame numbers grow in commit order"
+    );
     assert_eq!(
         store.archive_since(all[0].frame_no).len(),
         1,
@@ -862,7 +1055,11 @@ fn the_archive_lists_what_committed<S: TestStore>(store: &mut S) {
         "a frame after the restore commits"
     );
     let again = store.archive_since(0);
-    assert_eq!(again.len(), 1);
+    assert_eq!(
+        again.len(),
+        1,
+        "only the frame after the restore is in the archive"
+    );
     assert!(
         again[0].frame_no > all[1].frame_no,
         "frame numbers keep growing across a restore"
@@ -914,7 +1111,8 @@ fn a_published_artifact_reads_back_in_slices<S: TestStore>(store: &mut S) {
     let sha = m.manifest.sha256;
     assert_eq!(
         store.read_chunk(&sha, 0, 16_384).expect("read"),
-        b[..16_384]
+        b[..16_384],
+        "a chunk from the start is the body's first bytes"
     );
     assert_eq!(
         store.read_chunk(&sha, 32_768, 16_384).expect("read"),
@@ -923,7 +1121,8 @@ fn a_published_artifact_reads_back_in_slices<S: TestStore>(store: &mut S) {
     );
     assert_eq!(
         store.read_chunk(&sha, 39_999, 1).expect("read"),
-        b[39_999..]
+        b[39_999..],
+        "the last byte reads back alone"
     );
     assert!(
         store.read_chunk(&sha, 40_000, 1).is_err(),
@@ -957,17 +1156,20 @@ fn one_body_publishes_under_two_versions_and_for_two_hardware_ids<S: TestStore>(
     }
     assert_eq!(
         load(store, &DEVICE).artifacts,
-        ArtifactSet::from([(ArtifactKind::Tables, v2)])
+        ArtifactSet::from([(ArtifactKind::Tables, v2)]),
+        "a pinned version is the one published for the device's hardware"
     );
     assert_eq!(
         load(store, &OTHER).artifacts,
-        ArtifactSet::from([(ArtifactKind::Tables, theirs)])
+        ArtifactSet::from([(ArtifactKind::Tables, theirs)]),
+        "a device on other hardware is pinned what was published for that"
     );
     assert_eq!(
         store
             .read_chunk(&v1.manifest.sha256, 16_384, 16_384)
             .expect("read"),
-        b[16_384..]
+        b[16_384..],
+        "a body published three times still reads back"
     );
 }
 
@@ -1030,7 +1232,8 @@ fn a_forged_manifest_can_be_published_and_reads_back_as_it_was<S: TestStore>(sto
         .expect("set fleet");
     assert_eq!(
         store.fleet().expect("fleet"),
-        Fleet::from([default_for(&forged)])
+        Fleet::from([default_for(&forged)]),
+        "a forged manifest reads back in the fleet as it was published"
     );
 }
 
@@ -1039,23 +1242,32 @@ fn the_fleet_reads_back<S: TestStore>(store: &mut S) {
     for kind in [ArtifactKind::Configuration, ArtifactKind::Tables] {
         let p = release(kind, 1, &b);
         store.publish(&p.signed, &b).expect("publish");
-        assert_eq!(store.fleet().expect("fleet"), Fleet::new());
+        assert_eq!(
+            store.fleet().expect("fleet"),
+            Fleet::new(),
+            "publishing alone sets no default"
+        );
         assert!(
             store.set_fleet(kind, HARDWARE_ID, Some(2)).is_err(),
-            "a version not published"
+            "a default cannot be a version not published"
         );
         store
             .set_fleet(kind, HARDWARE_ID, Some(1))
             .expect("set fleet");
         assert_eq!(
             store.fleet().expect("fleet"),
-            Fleet::from([default_for(&p)])
+            Fleet::from([default_for(&p)]),
+            "a default reads back as what was published"
         );
         store
             .set_fleet(kind, HARDWARE_ID, None)
             .expect("clear fleet");
     }
-    assert_eq!(store.fleet().expect("fleet"), Fleet::new());
+    assert_eq!(
+        store.fleet().expect("fleet"),
+        Fleet::new(),
+        "a cleared default is gone"
+    );
 }
 
 /// Each board has defaults of its own, and neither is given what was published for the other.
@@ -1069,7 +1281,7 @@ fn a_default_is_for_one_hardware_id<S: TestStore>(store: &mut S) {
     }
     assert!(
         store.set_fleet(kind, HARDWARE_ID, Some(2)).is_err(),
-        "published for other hardware"
+        "a default cannot be a version published for other hardware"
     );
     store
         .set_fleet(kind, HARDWARE_ID, Some(1))
@@ -1079,14 +1291,16 @@ fn a_default_is_for_one_hardware_id<S: TestStore>(store: &mut S) {
         .expect("set fleet");
     assert_eq!(
         store.fleet().expect("fleet"),
-        Fleet::from([default_for(&mine), default_for(&theirs)])
+        Fleet::from([default_for(&mine), default_for(&theirs)]),
+        "each hardware id has a default of its own"
     );
     store
         .set_fleet(kind, HARDWARE_ID, None)
         .expect("clear fleet");
     assert_eq!(
         store.fleet().expect("fleet"),
-        Fleet::from([default_for(&theirs)])
+        Fleet::from([default_for(&theirs)]),
+        "clearing one hardware id's default leaves the other's"
     );
 }
 
@@ -1105,15 +1319,15 @@ fn a_device_loads_its_pins<S: TestStore>(store: &mut S) {
     };
     assert!(
         pin(&DEVICE, ArtifactKind::Firmware, Some(4)).is_err(),
-        "a version not published"
+        "a pin cannot be a version not published"
     );
     assert!(
         pin(&OTHER, ArtifactKind::Firmware, Some(3)).is_err(),
-        "published for other hardware"
+        "a pin cannot be a version published for other hardware"
     );
     assert!(
         pin(&THIRD, ArtifactKind::Firmware, Some(3)).is_err(),
-        "a device never registered"
+        "an unregistered device takes no pin"
     );
     pin(&DEVICE, ArtifactKind::Firmware, Some(3)).expect("pin");
     assert_eq!(
@@ -1121,13 +1335,19 @@ fn a_device_loads_its_pins<S: TestStore>(store: &mut S) {
         ArtifactSet::from([
             (ArtifactKind::Configuration, configuration.clone()),
             (ArtifactKind::Firmware, firmware),
-        ])
+        ]),
+        "a device loads every pin it has, one per kind"
     );
     assert_eq!(
         pin(&DEVICE, ArtifactKind::Firmware, None).expect("unpin"),
-        ArtifactSet::from([(ArtifactKind::Configuration, configuration)])
+        ArtifactSet::from([(ArtifactKind::Configuration, configuration)]),
+        "a pin that is removed is gone, and the other stays"
     );
-    assert_eq!(load(store, &OTHER).artifacts, ArtifactSet::new());
+    assert_eq!(
+        load(store, &OTHER).artifacts,
+        ArtifactSet::new(),
+        "one device's pins are not another's"
+    );
 }
 
 fn report(
@@ -1174,7 +1394,10 @@ fn a_report_is_kept_latest_per_kind<S: TestStore>(store: &mut S) {
         store.record_report(r).expect("record");
     }
     assert_eq!(store.reports(&DEVICE), vec![applied, refused], "by kind");
-    assert!(store.reports(&OTHER).is_empty());
+    assert!(
+        store.reports(&OTHER).is_empty(),
+        "one device's reports are not another's"
+    );
     let stranger = ArtifactReport {
         device: THIRD,
         ..report(
@@ -1216,15 +1439,22 @@ fn a_restore_keeps_artifacts<S: TestStore>(store: &mut S) {
         store
             .read_chunk(&m.manifest.sha256, 0, 10)
             .expect("still published"),
-        b[..10]
+        b[..10],
+        "a restore keeps a published body"
     );
     assert_eq!(
         store.fleet().expect("fleet"),
-        Fleet::from([default_for(&m)])
+        Fleet::from([default_for(&m)]),
+        "a restore keeps the fleet's defaults"
     );
     assert_eq!(
         load(store, &DEVICE).artifacts,
-        ArtifactSet::from([(ArtifactKind::Trust, m)])
+        ArtifactSet::from([(ArtifactKind::Trust, m)]),
+        "a restore keeps a device's pins"
     );
-    assert_eq!(store.reports(&DEVICE), vec![r]);
+    assert_eq!(
+        store.reports(&DEVICE),
+        vec![r],
+        "a restore keeps a device's reports"
+    );
 }
