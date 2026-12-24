@@ -541,7 +541,8 @@ impl<S: Storage> DurableLog<S> {
 
     /// The boot and seal time of the newest record ever written, read at `open` and kept so. A
     /// record of which only the trailer is left does not count, as the trailer names neither: an
-    /// outage measured from here then starts too early, never too late.
+    /// outage measured from here then starts too early, never too late. So `None` does not mean
+    /// that nothing was ever written: `next_seq` tells that.
     pub fn last_boot(&self) -> Option<(u32, u64)> {
         self.last_boot
     }

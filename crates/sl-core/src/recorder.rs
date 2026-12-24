@@ -259,7 +259,11 @@ impl Recorder {
         if !matches!(self.outage, Outage::Unmeasured) {
             return;
         }
-        self.outage = match log.last_boot() {
+        // Records whose headers all rotted before the metadata named one, or that were all dropped,
+        // leave no boot to measure from, but used up numbers. The start of time is then too
+        // early, never too late. This boot has used none yet: it appends nothing before this.
+        let used = Class::ALL.iter().any(|&class| log.next_seq(class) > 0);
+        self.outage = match log.last_boot().or(used.then_some((0, 0))) {
             None => Outage::Declared, // Nothing was ever recorded, so nothing was missed.
             Some((from_boot, from_mono_ms)) => {
                 // Two boots' clocks do not compare. A boot id used twice shares one, which may
