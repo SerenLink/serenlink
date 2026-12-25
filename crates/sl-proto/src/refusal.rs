@@ -62,4 +62,43 @@ impl Refusal {
             Refusal::NotPinned => 18,
         }
     }
+
+    /// The refusal `code` names, or `None` for a code of a later protocol.
+    pub fn from_code(code: u16) -> Option<Refusal> {
+        const ALL: [Refusal; 18] = [
+            Refusal::Malformed,
+            Refusal::NonCanonical,
+            Refusal::TooLarge,
+            Refusal::WrongContentType,
+            Refusal::UnsupportedFormat,
+            Refusal::UnknownCritical,
+            Refusal::UnknownAlgorithm,
+            Refusal::BadSignature,
+            Refusal::ThresholdNotMet,
+            Refusal::WrongHardware,
+            Refusal::Stale,
+            Refusal::NotNewer,
+            Refusal::BrokenChain,
+            Refusal::Revoked,
+            Refusal::WrongHost,
+            Refusal::Unsupported,
+            Refusal::WrongDevice,
+            Refusal::NotPinned,
+        ];
+        ALL.into_iter().find(|r| r.code() == code)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Refusal;
+
+    #[test]
+    fn a_code_reads_back_as_its_refusal() {
+        let known: Vec<Refusal> = (0..=u16::MAX).filter_map(Refusal::from_code).collect();
+        assert_eq!(known.len(), 18);
+        for code in 1..=18 {
+            assert_eq!(Refusal::from_code(code).map(Refusal::code), Some(code));
+        }
+    }
 }
