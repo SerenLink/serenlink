@@ -931,6 +931,100 @@ fn a_zstd_compressed_block_is_at_least_2_bytes() {
     }
 }
 
+/// A block that decompresses to more than the maximum block size is malformed, though libzstd
+/// reports some such blocks as it does an output with no room left. Over the cap is what passes
+/// it before anything malformed is met.
+#[cfg(feature = "zstd")]
+#[test]
+fn a_zstd_frame_is_too_large_only_when_its_output_passes_the_cap() {
+    use sl_proto::compress::decompress;
+    use sl_proto::error::DecodeError;
+    use sl_proto::frame::MAX_FRAME_BLOCKS_BYTES;
+
+    // Found by generating frames (#213): a 1 KiB window, a stated size of 2,130 bytes, and a
+    // compressed block, made for a larger window, that decompresses to more than 1 KiB.
+    let found = "28b52ffd800052080000940b0036581b8211101900190019009ca7e171ad2c5c4e9ad052785550a3eaf074ee\
+        97fca07f0d064a68cf8f50668301e1070e2130b1701f53d86b27f578908005f6f90312718c6f65222dce60b4\
+        ddb662a6f626eab13cccca0675731100a0a6034e0bcb67d3f47eedc459a9c2c7b4d54e7c018086a8a1a93415\
+        0c4993140ad3012002428c61300f10109575716cd317e0809a27d1238d0e1c54a3a223da93ab58805046e01e\
+        8a949f0e322046d52ca5f8fd99b6d7162377aa6740f86d1552984124d990830932cc298da79f5f017bcc4efd\
+        57d7a68115a6406244a185721dc694d5240758c49c84b502a3dd37f02945539f745bc1323f8e7b6eb33d0c6f\
+        07f0c341f1c9e55e62289784572d02887fe540acc5920401b67f5822c55e4580145263e83f98f9ecf52f88f7\
+        65e3891ca54ee53568c47763dd902b34067b81645705993427d7fbc82544715e36f936a783120b54e991e54f\
+        2df4b60ea99e1e30b0c810b523cfc573a852c05f7ba9e7af1557c911a2540103200072";
+    let found: Vec<u8> = (0..found.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&found[i..i + 2], 16).unwrap())
+        .collect();
+    let device = KeySigner::from_seed([5; 32]);
+    let bs = blocks(2, 100);
+    let opened = |packed: &[u8]| {
+        let signed = hand_sealed_packed(&bs, &[1], Compression::Zstd, packed.to_vec(), &device);
+        open(&signed, &device.public_key()).map(|f| f.blocks)
+    };
+    assert_eq!(opened(&found), Err(Refusal::Malformed));
+
+    // Its compressed block, in a frame of a given window, with `before` bytes ahead of it in RLE
+    // blocks and one byte after it.
+    const BLOCK_AT: usize = 10;
+    let size = u32::from_le_bytes([found[10], found[11], found[12], 0]) >> 3;
+    let block = &found[BLOCK_AT..BLOCK_AT + 3 + size as usize];
+    let max_block = |window: u8| if window == 0 { 1024 } else { 128 * 1024 };
+    let frame = |window: u8, stated: Option<usize>, before: usize| {
+        let mut f = zstd_header(window, stated);
+        let mut left = before;
+        while left > 0 {
+            let len = left.min(max_block(window));
+            f.extend_from_slice(&zstd_block(1, len, b"a", false));
+            left -= len;
+        }
+        f.extend_from_slice(block);
+        f.extend_from_slice(&zstd_block(1, 1, b"a", true));
+        f
+    };
+    let cap = MAX_FRAME_BLOCKS_BYTES;
+    let unpacked = |f: &[u8]| decompress(Compression::Zstd, f, cap).map(|out| out.len());
+    // In a window it fits, the block is sound: this is what it holds.
+    let len = unpacked(&frame(0x38, None, 0)).unwrap() - 1;
+    assert!(len > 1024);
+
+    for before in [0, 1, 1024, cap - len, cap - 1, cap] {
+        // The block is met with no more than the cap written, so the frame is malformed.
+        for stated in [None, Some((before + len + 1).min(cap))] {
+            let f = frame(0, stated, before);
+            let case = format!("{before} bytes before, size stated {stated:?}");
+            assert_eq!(unpacked(&f), Err(DecodeError::Truncated), "{case}");
+            assert_eq!(opened(&f), Err(Refusal::Malformed), "{case}");
+        }
+    }
+    // Past the cap by then, by one byte or more, the frame is over it: the block is not read.
+    for before in [cap + 1, cap + 2, cap + 1024, 2 * cap] {
+        let got = opened(&frame(0, None, before));
+        assert_eq!(got, Err(Refusal::TooLarge), "{before} bytes before");
+    }
+
+    // A well-formed frame, in every window from 128 KiB to 8 MiB: at the cap it is taken, over it
+    // it is over the cap, whether the last bytes are the block's or an RLE block's.
+    for window in 0x38..=0x68 {
+        assert_eq!(unpacked(&frame(window, None, cap - len - 1)), Ok(cap));
+        for before in [cap - len, cap - 1, cap, cap + 1, 4 * cap] {
+            let case = format!("window {window:#x}, {before} bytes before");
+            let total = before + len + 1;
+            for stated in [None, Some(total)] {
+                let f = frame(window, stated, before);
+                assert_eq!(opened(&f), Err(Refusal::TooLarge), "{case}, {stated:?}");
+            }
+            // One that states the cap and holds more is not the frame its header states.
+            let f = frame(window, Some(cap), before);
+            assert_eq!(
+                opened(&f),
+                Err(Refusal::Malformed),
+                "{case}, states the cap"
+            );
+        }
+    }
+}
+
 /// A zstd frame's magic and header: its window byte, and its content size if it states one.
 #[cfg(feature = "zstd")]
 fn zstd_header(window: u8, size: Option<usize>) -> Vec<u8> {

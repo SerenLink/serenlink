@@ -3897,6 +3897,8 @@ git commit -m "sl-proto: block codec v2 with bit packing, decimal scaling, heart
 
 > **Amended 2026-12-24 (#176).** `sl-proto` needs `zstd` 0.13.6 or later, not any 0.13: it is the first with libzstd 1.6.0, whose one-call decompression refuses a block that decompresses to more than the smaller of the window and 128 KiB (RFC 8878, 3.1.1.2.4) as corrupt, so `open` refuses the frame as `Malformed`. libzstd 1.5.7 did not check there what a block decompresses to. The version is in `Cargo.toml` and not only in `Cargo.lock`, since what builds on these crates has a lockfile of its own. The tests are `a_zstd_block_is_at_most_the_window_and_128_kib` and `a_zstd_compressed_block_is_at_least_2_bytes`.
 
+> **Amended 2026-12-25 (#213).** libzstd's `dstSize_tooSmall` does not only mean an output over `max_len`: it is also what some blocks that decompress to more than the maximum block size give, whatever room is left. `decompress` returned `BadLength` for both, so `open` refused such a frame as `TooLarge`; it is now `Malformed`. In a frame that states its size, already held to the cap, the error is always malformed: the block is over the maximum, or the output passes the stated size. One that states none is decompressed again, a block at a time, up to the first block that ends past the cap (`passes`), with the window lowered to 512 KiB so that no more is allocated than the cap needs; it is `TooLarge` only if it gets there before an error. So for a frame that is both malformed and over the cap, the first fault in the frame's order gives the reason. Which frames are refused is unchanged. The test is `a_zstd_frame_is_too_large_only_when_its_output_passes_the_cap`.
+
 - [ ] **Step 1: Write the failing test**
 
 Create `crates/sl-proto/tests/v2_frame.rs`:
