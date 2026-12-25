@@ -1,5 +1,5 @@
 //! Runs a scenario: devices, a server and the links between them, one op at a time, with the
-//! oracle checking after each. The server is the reference server or the gateway.
+//! oracle checking after each. The server is the reference server, the gateway, or the caller's own.
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -281,21 +281,15 @@ pub fn server_for<S: NewServer>(profile: Profile) -> S {
 
 fn run_with(s: &Scenario, target: Target, trace: bool) -> Result<Report, Failure> {
     match target {
-        Target::Ref => Driver::with_server(
-            server_for::<RefServer>(s.profile),
-            s.devices,
-            s.capacity,
-            s.zstd,
-        )
-        .run_ops(s, trace),
-        Target::Gateway => Driver::with_server(
-            server_for::<SimGateway>(s.profile),
-            s.devices,
-            s.capacity,
-            s.zstd,
-        )
-        .run_ops(s, trace),
+        Target::Ref => run_on_server::<RefServer>(s, trace),
+        Target::Gateway => run_on_server::<SimGateway>(s, trace),
     }
+}
+
+/// Run a scenario to the end and through the heal on a new `S`. For servers this crate does not
+/// know; `run_on` is the same for the two it does.
+pub fn run_on_server<S: NewServer>(s: &Scenario, trace: bool) -> Result<Report, Failure> {
+    Driver::with_server(server_for::<S>(s.profile), s.devices, s.capacity, s.zstd).run_ops(s, trace)
 }
 
 /// Run a scenario and panic with the failure, if any. What a finding's test calls.
