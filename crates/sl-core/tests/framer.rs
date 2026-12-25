@@ -1,5 +1,8 @@
 //! The framer (engine spec 4.3, 4.4): whatever the log holds, an unsent record always yields a
-//! signed frame that opens.
+//! signed frame that opens, once a gap declares whatever `seal` refused before it.
+mod common;
+
+use common::rig::{MemLog, eager, is_declared, rewrite};
 use proptest::prelude::*;
 use sl_core::framer::{Built, Limits, MAX_BOOTS, Signing, next, plan};
 use sl_core::log::{DurableLog, LostRange};
@@ -184,8 +187,6 @@ const EPOCH: [u8; 16] = [8; 16];
 fn key() -> KeySigner {
     KeySigner::from_seed([5; 32])
 }
-
-type MemLog = DurableLog<MemStorage>;
 
 fn next_as(
     log: &mut MemLog,
@@ -434,7 +435,7 @@ fn damage(log: &mut MemLog, class: Class, w: &Written, rot: Rot) {
                 Rot::Hash => w.header.hash,
                 _ => block_hash(&garbage),
             };
-            return rewrite(log, class, w, &garbage, hash);
+            return rewrite(log, class, w.offset, &w.header, &garbage, hash);
         }
     };
     for at in bytes {
@@ -442,34 +443,12 @@ fn damage(log: &mut MemLog, class: Class, w: &Written, rot: Rot) {
     }
 }
 
-/// Put `block` in the place of a record's own, under a checksum that fits it.
-fn rewrite(log: &mut MemLog, class: Class, w: &Written, block: &[u8], hash: [u8; 32]) {
-    let h = &w.header;
-    assert_eq!(block.len(), w.block.len());
-    let (_, record) = build(
-        h.boot_id,
-        h.sealed_at_ms,
-        h.first_seq,
-        h.count,
-        h.chain_before,
-        hash,
-        block,
-    );
-    let storage = log.storage_mut();
-    let end = storage.end(class);
-    let from = w.offset + record.len() as u64;
-    let mut after = vec![0; (end - from) as usize];
-    storage.read(class, from, &mut after).unwrap();
-    storage.truncate(class, w.offset).unwrap();
-    storage.append(class, &record).unwrap();
-    storage.append(class, &after).unwrap();
-}
-
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(48))]
 
     /// Every intact record comes out once, in order, in a frame that opens; every other is noted
-    /// as lost. A frame never hides that something is missing.
+    /// as lost. A frame never hides that something is missing, and none goes past a record that
+    /// only `seal` can tell is lost before a gap declares it.
     #[test]
     fn whatever_the_log_holds_every_unsent_record_goes_or_is_noted(
         classes in [puts(), puts(), puts()],
@@ -493,24 +472,49 @@ proptest! {
         for class in Class::ALL {
             let written = &written[class.index()];
             let mut lost = vec![false; written.len()];
+            let mut hit = vec![false; written.len()];
+            let mut noted: Vec<LostRange> = Vec::new();
+            let mut reopen = reopened;
             let mut sent: Vec<SealedBlock> = Vec::new();
             let (mut frames, mut cursor) = (0, 0);
             loop {
-                for ((w, p), lost) in written.iter().zip(&classes[class.index()]).zip(&mut lost) {
+                for (k, (w, p)) in written.iter().zip(&classes[class.index()]).enumerate() {
                     if let Some((rot, after)) = p.rot
                         && after == frames
                         && w.header.first_seq >= cursor
+                        && !hit[k]
                     {
                         damage(&mut log, class, w, rot);
-                        *lost = !matches!(rot, Rot::Trailer);
+                        hit[k] = true;
+                        lost[k] = !matches!(rot, Rot::Trailer);
                     }
                 }
-                if reopened && frames == 0 {
+                if core::mem::take(&mut reopen) {
                     log = DurableLog::open(log.into_storage()).unwrap().0;
                 }
                 let Some(built) = next_as(&mut log, class, &limits, compression) else {
-                    break;
+                    // At the end of the class, or held until a gap declares what was noted.
+                    let undeclared = log.undeclared();
+                    if undeclared.is_empty() {
+                        break;
+                    }
+                    for lost in undeclared {
+                        log.release(lost);
+                        noted.push(lost);
+                    }
+                    continue;
                 };
+                let undeclared = log.undeclared();
+                for (w, p) in written.iter().zip(&classes[class.index()]) {
+                    let range = LostRange {
+                        class,
+                        first_seq: w.header.first_seq,
+                        count: w.header.count.into(),
+                    };
+                    if matches!(p.rot, Some((Rot::Garbage, _))) && undeclared.contains(&range) {
+                        prop_assert!(built.end_seq <= range.first_seq, "past {range:?}");
+                    }
+                }
                 frames += 1;
                 prop_assert!(frames <= written.len(), "more frames than records");
                 let frame = opened(&built);
@@ -538,7 +542,6 @@ proptest! {
                 })
                 .collect();
             prop_assert!(sent == intact, "sent {:?}", sent.iter().map(|b| b.first_seq).collect::<Vec<_>>());
-            let noted = log.undeclared();
             for (w, _) in written.iter().zip(&lost).filter(|(_, lost)| **lost) {
                 let (first, end) = (w.header.first_seq, w.header.end_seq());
                 prop_assert!(
@@ -561,17 +564,24 @@ fn write(log: &mut MemLog, class: Class, boot: u32) -> Written {
     }
 }
 
-/// Every frame a class still has to send, each opened, as the first sequences of its blocks.
+/// Every frame a class sends before it holds or runs out, each opened, as the first sequences of
+/// its blocks.
 fn send_all(log: &mut MemLog, class: Class) -> Vec<Vec<u64>> {
-    let mut frames = Vec::new();
+    send_as_far(log, class).0
+}
+
+/// The same, and the end of the last frame: as far as the server's mark can be.
+fn send_as_far(log: &mut MemLog, class: Class) -> (Vec<Vec<u64>>, u64) {
+    let (mut frames, mut mark) = (Vec::new(), 0);
     while let Some(built) = next_as(log, class, &Limits::default(), Compression::None) {
         let frame = opened(&built);
         assert_eq!(built.chain_after, frame.header.chain_after);
         frames.push(frame.blocks.iter().map(|b| b.first_seq).collect());
-        log.mark_sent(class, built.end_seq).unwrap();
+        mark = built.end_seq;
+        log.mark_sent(class, mark).unwrap();
         assert!(frames.len() < 100, "the same records again and again");
     }
-    frames
+    (frames, mark)
 }
 
 fn lost(class: Class, first_seq: u64) -> LostRange {
@@ -584,15 +594,16 @@ fn lost(class: Class, first_seq: u64) -> LostRange {
 
 type Spoil = fn(&mut MemLog, Class, &Written);
 
-/// What makes a record one that no frame can carry, though its checksum is right.
-const UNCARRIABLE: [(&str, Spoil); 4] = [
-    ("a block that is not the one hashed", |log, class, w| {
-        // It still decodes: only the hash tells.
-        let mut other = w.block.clone();
-        *other.last_mut().unwrap() ^= 1;
-        assert!(Block::decode_bounded(&other, w.header.count).is_ok());
-        rewrite(log, class, w, &other, w.header.hash);
-    }),
+/// A block that is not the one hashed, though its checksum is right and it still decodes.
+fn swap_block(log: &mut MemLog, class: Class, w: &Written) {
+    let mut other = w.block.clone();
+    *other.last_mut().unwrap() ^= 1;
+    assert!(Block::decode_bounded(&other, w.header.count).is_ok());
+    rewrite(log, class, w.offset, &w.header, &other, w.header.hash);
+}
+
+/// What makes `seal` alone refuse a record: its checksum and its hash are right.
+const REFUSED: [(&str, Spoil); 3] = [
     ("a block that does not decode", |log, class, w| {
         damage(log, class, w, Rot::Garbage);
     }),
@@ -608,67 +619,262 @@ const UNCARRIABLE: [(&str, Spoil); 4] = [
                 })
                 .find(|two| two.len() == w.block.len())
                 .unwrap();
-            rewrite(log, class, w, &two, block_hash(&two));
+            rewrite(log, class, w.offset, &w.header, &two, block_hash(&two));
         },
     ),
     ("a block of another boot", |log, class, w| {
         let mut other = Block::decode_bounded(&w.block, w.header.count).unwrap();
         other.boot_id += 1;
         let other = encoded(&other).1;
-        rewrite(log, class, w, &other, block_hash(&other));
+        rewrite(log, class, w.offset, &w.header, &other, block_hash(&other));
     }),
 ];
 
 #[test]
-fn a_record_no_frame_can_carry_is_noted_as_lost_and_the_rest_goes() {
+fn a_block_that_is_not_the_one_hashed_does_not_hold_the_upload() {
+    // `open` finds it again, as it does any rot, so nothing waits for its gap.
     let class = Class::P1;
     let sent: [&[&[u64]]; 3] = [&[&[1, 2]], &[&[0], &[2]], &[&[0, 1]]];
-    for (what, spoil) in UNCARRIABLE {
-        for (bad, sent) in (0u64..).zip(sent) {
+    for (bad, sent) in (0u64..).zip(sent) {
+        let mut log = mem_log();
+        let written: Vec<Written> = (0..3).map(|_| write(&mut log, class, 1)).collect();
+        swap_block(&mut log, class, &written[bad as usize]);
+        assert_eq!(send_all(&mut log, class), sent, "record {bad}");
+        assert_eq!(log.undeclared(), [lost(class, bad)], "record {bad}");
+    }
+}
+
+#[test]
+fn the_upload_stops_at_a_refused_record_until_a_gap_declares_it() {
+    let class = Class::P1;
+    let before: [&[&[u64]]; 3] = [&[], &[&[0]], &[&[0, 1]]];
+    let after: [&[&[u64]]; 3] = [&[&[1, 2, 3]], &[&[2, 3]], &[&[3]]];
+    for (what, spoil) in REFUSED {
+        for bad in 0..3 {
             let mut log = mem_log();
             let written: Vec<Written> = (0..3).map(|_| write(&mut log, class, 1)).collect();
-            spoil(&mut log, class, &written[bad as usize]);
+            spoil(&mut log, class, &written[bad]);
+            let loss = lost(class, bad as u64);
 
-            assert_eq!(send_all(&mut log, class), sent, "{what}, record {bad}");
-            assert_eq!(log.undeclared(), [lost(class, bad)], "{what}, record {bad}");
-
-            // Nothing from the loss on is trimmed until a gap declares it.
-            log.ack(class, 3, 3).unwrap();
-            assert_eq!(log.first_retained_seq(class), Ok(bad), "{what}");
-            assert_eq!(log.backed_up_next(class), bad, "{what}");
-            log.release(lost(class, bad));
-            log.ack(class, 3, 3).unwrap();
-            assert_eq!(log.used(), 0, "{what}, record {bad}");
-
-            // And the class goes on.
+            let (sent, mark) = send_as_far(&mut log, class);
+            assert_eq!(sent, before[bad], "{what}, record {bad}");
+            assert_eq!(log.undeclared(), [loss], "{what}, record {bad}");
+            // What is sealed meanwhile waits too, and so does what is asked for again.
             write(&mut log, class, 1);
-            assert_eq!(send_all(&mut log, class), [[3]], "{what}, record {bad}");
+            log.ack(class, mark, 0).unwrap();
+            assert!(send_all(&mut log, class).is_empty(), "{what}, record {bad}");
+            log.rewind(class, 0).unwrap();
+            assert_eq!(send_all(&mut log, class), before[bad], "{what}, again");
+            assert_eq!(log.undeclared(), [loss], "{what}, record {bad}");
+
+            log.release(loss);
+            assert_eq!(
+                send_all(&mut log, class),
+                after[bad],
+                "{what}, record {bad}"
+            );
+            log.ack(class, 4, 4).unwrap();
+            assert_eq!(log.used(), 0, "{what}, record {bad}");
+            // Once declared, it is passed over whatever is asked for again.
+            write(&mut log, class, 1);
+            log.rewind(class, 0).unwrap();
+            assert_eq!(send_all(&mut log, class), [[4]], "{what}, record {bad}");
         }
     }
 }
 
 #[test]
-fn records_no_frame_can_carry_are_noted_one_by_one() {
-    let class = Class::P2;
-    for (what, spoil) in UNCARRIABLE {
+fn a_new_epoch_does_not_end_the_hold() {
+    let class = Class::P1;
+    for (what, spoil) in REFUSED {
         let mut log = mem_log();
-        let written: Vec<Written> = (0..6).map(|_| write(&mut log, class, 1)).collect();
-        for bad in [0, 1, 3, 4] {
+        let written: Vec<Written> = (0..3).map(|_| write(&mut log, class, 1)).collect();
+        spoil(&mut log, class, &written[1]);
+        assert_eq!(send_all(&mut log, class), [[0]], "{what}");
+        log.set_epoch([9; 16]).unwrap();
+        assert_eq!(send_all(&mut log, class), [[0]], "{what}");
+        log.release(lost(class, 1));
+        log.set_epoch([10; 16]).unwrap();
+        assert_eq!(send_all(&mut log, class), [[0], [2]], "{what}");
+    }
+}
+
+#[test]
+fn refused_records_are_noted_a_frame_at_a_time() {
+    let class = Class::P2;
+    for (what, spoil) in REFUSED {
+        let mut log = mem_log();
+        let written: Vec<Written> = (0..9).map(|_| write(&mut log, class, 1)).collect();
+        for bad in [0, 1, 3, 4, 7] {
             spoil(&mut log, class, &written[bad]);
         }
-        assert_eq!(send_all(&mut log, class), [[2], [5]], "{what}");
+        let limits = Limits {
+            max_records: 6,
+            ..Limits::default()
+        };
+        // One gap can declare the four that one frame would have held.
+        assert_eq!(next_as(&mut log, class, &limits, Compression::None), None);
         let noted = [0, 1, 3, 4].map(|bad| lost(class, bad));
         assert_eq!(log.undeclared(), noted, "{what}");
-        // Uploaded again from the start, they are passed over as before.
-        log.rewind(class, 0).unwrap();
-        assert_eq!(send_all(&mut log, class), [[2], [5]], "{what}");
-        assert_eq!(log.undeclared(), noted, "{what}");
+        // The hold ends only when the first of them is declared, and stops at the next.
+        log.release(noted[1]);
+        assert!(send_all(&mut log, class).is_empty(), "{what}");
+        log.release(noted[0]);
+        assert_eq!(send_all(&mut log, class), [[2]], "{what}");
+        for loss in noted {
+            log.release(loss);
+        }
+        assert_eq!(send_all(&mut log, class), [[5, 6]], "{what}");
+        assert_eq!(log.undeclared(), [lost(class, 7)], "{what}");
+        log.release(lost(class, 7));
+        assert_eq!(send_all(&mut log, class), [[8]], "{what}");
     }
+}
+
+#[test]
+fn rot_before_a_refused_record_is_passed_and_the_record_holds() {
+    let class = Class::P1;
+    for rot in [Rot::Block(3), Rot::Header] {
+        let mut log = mem_log();
+        let written: Vec<Written> = (0..3).map(|_| write(&mut log, class, 1)).collect();
+        damage(&mut log, class, &written[0], rot);
+        damage(&mut log, class, &written[1], Rot::Garbage);
+        assert!(send_all(&mut log, class).is_empty(), "{rot:?}");
+        assert_eq!(
+            log.undeclared(),
+            [lost(class, 0), lost(class, 1)],
+            "{rot:?}"
+        );
+        log.release(lost(class, 0));
+        assert!(send_all(&mut log, class).is_empty(), "{rot:?}");
+        log.release(lost(class, 1));
+        assert_eq!(send_all(&mut log, class), [[2]], "{rot:?}");
+    }
+}
+
+/// The note of a refused record is in RAM, and `open` does not find such a record again (#226). So
+/// the server's mark, as far as it can be, must not be past it when the note is forgotten.
+#[test]
+fn a_restart_before_the_gap_is_durable_does_not_hide_a_refused_record() {
+    let cases = REFUSED
+        .iter()
+        .flat_map(|spoil| Class::ALL.map(|class| (spoil, class)))
+        .flat_map(|case| [0, 1, 2].map(|bad| (case, bad)));
+    for (((what, spoil), class), bad) in cases {
+        let at = format!("{what}, {class:?} {bad}");
+        let mut log = mem_log();
+        let written: Vec<Written> = (0..3).map(|_| write(&mut log, class, 1)).collect();
+        spoil(&mut log, class, &written[bad]);
+        let loss = lost(class, bad as u64);
+        let (mut arrived, mut mark) = send_as_far(&mut log, class);
+        assert_eq!(log.undeclared(), [loss], "{at}");
+        log.ack(class, mark, mark).unwrap();
+
+        let (mut log, recovery) = DurableLog::open(log.into_storage()).unwrap();
+        assert!(recovery.corrupt.is_empty(), "{at}: `open` found it");
+        // Not boot 2: with a record of that boot in the frame, `seal` would take the block of
+        // another boot.
+        let (mut rec, mut sealed) = (eager(3), Vec::new());
+        rec.start(&recovery, Restart::PowerCut, 0, &mut log, &mut sealed)
+            .unwrap();
+        let mut declared = false;
+        for t in 1..4 {
+            // The Welcome, then what the server takes and backs up at once.
+            log.ack(class, mark, mark).unwrap();
+            log.rewind(class, mark).unwrap();
+            let (sent, end) = send_as_far(&mut log, class);
+            arrived.extend(sent);
+            mark = mark.max(end);
+            log.ack(class, mark, mark).unwrap();
+            let kept = log.first_retained_seq(class).unwrap() <= loss.first_seq;
+            assert!(kept || declared, "{at}: trimmed undeclared");
+            rec.tick(t, &mut log, &mut sealed).unwrap();
+            declared |= is_declared(&log, class, loss.first_seq);
+        }
+        assert!(declared, "{at}");
+        let mut whole: Vec<u64> = (0..log.next_seq(class)).collect();
+        whole.remove(bad);
+        assert_eq!(arrived.concat(), whole, "{at}");
+    }
+}
+
+#[test]
+fn a_hold_on_p0_ends_with_the_gap_that_goes_into_p0() {
+    for (what, spoil) in REFUSED {
+        let mut log = mem_log();
+        let written: Vec<Written> = (0..2).map(|_| write(&mut log, Class::P0, 1)).collect();
+        write(&mut log, Class::P1, 1);
+        let (mut rec, mut sealed) = (eager(1), Vec::new());
+        rec.tick(0, &mut log, &mut sealed).unwrap();
+        let gap_at = log.next_seq(Class::P0);
+        spoil(&mut log, Class::P0, &written[0]);
+        assert!(send_all(&mut log, Class::P0).is_empty(), "{what}");
+        assert_eq!(send_all(&mut log, Class::P1), [[0]], "{what}: P1 waits too");
+
+        rec.tick(1_000, &mut log, &mut sealed).unwrap();
+        assert!(is_declared(&log, Class::P0, 0), "{what}");
+        let sent = send_all(&mut log, Class::P0).concat();
+        assert_eq!(sent, (1..=gap_at).collect::<Vec<_>>(), "{what}");
+    }
+}
+
+#[test]
+fn a_gap_that_cannot_be_written_keeps_the_hold_until_it_can() {
+    let class = Class::P1;
+    let mut log = mem_log();
+    let written: Vec<Written> = (0..2).map(|_| write(&mut log, class, 1)).collect();
+    let (mut rec, mut sealed) = (eager(1), Vec::new());
+    rec.tick(0, &mut log, &mut sealed).unwrap();
+    damage(&mut log, class, &written[0], Rot::Garbage);
+    assert!(send_all(&mut log, class).is_empty());
+    for t in 1..4 {
+        log.storage_mut().cut_power_after(20);
+        assert!(rec.tick(t, &mut log, &mut sealed).is_err());
+        log.storage_mut().power_on();
+        assert!(send_all(&mut log, class).is_empty(), "tick {t}");
+    }
+    rec.tick(4, &mut log, &mut sealed).unwrap();
+    assert!(is_declared(&log, class, 0));
+    assert_eq!(send_all(&mut log, class), [[1]]);
+}
+
+/// The hardest full store: what may be evicted for the gap, P2 alone, frees too little for it.
+/// The classes above go on, and their trims make the room.
+#[test]
+fn a_full_store_does_not_keep_a_class_held_for_ever() {
+    let mut log = DurableLog::open(MemStorage::new(20_000)).unwrap().0;
+    let written: Vec<Written> = (0..2).map(|_| write(&mut log, Class::P2, 1)).collect();
+    let (mut rec, mut sealed) = (eager(1), Vec::new());
+    rec.tick(0, &mut log, &mut sealed).unwrap();
+    // A declaration may fill the store to the last byte, an ordinary record may not.
+    for shape in [Shape::Blob(1_000), Shape::Blob(1)] {
+        loop {
+            let (count, block) = block(1, shape, log.next_seq(Class::P0));
+            if log.append_declaration(1, 0, count, &block).is_err() {
+                break;
+            }
+        }
+    }
+    damage(&mut log, Class::P2, &written[0], Rot::Garbage);
+    assert!(send_all(&mut log, Class::P2).is_empty());
+    let loss = lost(Class::P2, 0);
+    for t in 1..4 {
+        rec.tick(t, &mut log, &mut sealed).unwrap();
+        assert_eq!(log.undeclared(), [loss], "tick {t}: there was room");
+        assert!(send_all(&mut log, Class::P2).is_empty(), "tick {t}");
+    }
+    let (sent, mark) = send_as_far(&mut log, Class::P0);
+    assert_eq!(mark, log.next_seq(Class::P0), "{sent:?}");
+    log.ack(Class::P0, mark, mark).unwrap();
+    rec.tick(4, &mut log, &mut sealed).unwrap();
+    assert!(is_declared(&log, Class::P2, 0));
+    assert_eq!(send_all(&mut log, Class::P2), [[1]]);
 }
 
 #[test]
 fn a_record_no_frame_can_carry_is_declared_as_a_gap() {
-    for (what, spoil) in UNCARRIABLE {
+    let swapped: (&str, Spoil) = ("a block that is not the one hashed", swap_block);
+    for (what, spoil) in REFUSED.into_iter().chain([swapped]) {
         let mut log = mem_log();
         let written = write(&mut log, Class::P1, 1);
         write(&mut log, Class::P1, 1);
@@ -677,10 +883,12 @@ fn a_record_no_frame_can_carry_is_declared_as_a_gap() {
         rec.start(&recovery, Restart::PowerCut, 0, &mut log, &mut sealed)
             .unwrap();
         spoil(&mut log, Class::P1, &written);
-        assert_eq!(send_all(&mut log, Class::P1), [[1]], "{what}");
+        let mut sent = send_all(&mut log, Class::P1);
 
         rec.tick(1_000, &mut log, &mut sealed).unwrap();
         assert!(log.undeclared().is_empty(), "{what}");
+        sent.extend(send_all(&mut log, Class::P1));
+        assert_eq!(sent, [[1]], "{what}");
         let declared = log.read_all(Class::P0).unwrap();
         let gaps = declared.iter().flat_map(|record| {
             Block::decode_bounded(&record.block, record.header.count)

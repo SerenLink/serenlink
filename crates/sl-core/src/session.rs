@@ -569,6 +569,8 @@ impl<G: Signer> Session<G> {
                 out.push(Envelope::of(Body::Frame(frame.with_check())));
                 marked?;
             }
+            // What is behind a loss that no gap declares yet goes in a later poll.
+            all_sent &= !log.is_held(class);
         }
         if all_sent {
             self.send_all = false;

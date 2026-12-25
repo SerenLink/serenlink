@@ -2,7 +2,8 @@
 //! What goes and when is decided from record headers alone, so asking costs no block reads.
 //!
 //! Whatever rots in the log, and whatever the limits, a class with an unsent record gets a frame
-//! that opens: a framer that failed here would block the class for ever.
+//! that opens: a framer that failed here would block the class for ever. Only an intact record
+//! that `seal` refuses makes it wait, until the recorder has declared that record in a gap.
 use alloc::vec;
 use alloc::vec::Vec;
 use core::slice;
@@ -122,14 +123,14 @@ pub struct Built {
     pub signed: Vec<u8>,
 }
 
-/// The first record of `plan` that `seal` refuses in a frame of its own, with `frame` for the
-/// rest of the header. It seals each, as only `seal` knows all that it refuses.
+/// The records of `plan` that `seal` refuses in a frame of their own, with `frame` for the rest of
+/// the header. It seals each, as only `seal` knows all that it refuses.
 fn refused_alone<'a>(
     plan: &'a Plan,
     blocks: &[SealedBlock],
     frame: &FrameHeader,
     signer: &dyn Signer,
-) -> Option<&'a Header> {
+) -> Vec<&'a Header> {
     let alone = |record: &Header| FrameHeader {
         first_seq: record.first_seq,
         end_seq: record.end_seq(),
@@ -138,19 +139,26 @@ fn refused_alone<'a>(
         boot_ids: vec![record.boot_id],
         ..frame.clone()
     };
-    let mut records = plan.records.iter().zip(blocks);
+    let records = plan.records.iter().zip(blocks);
     records
-        .find(|(record, block)| seal(&alone(record), slice::from_ref(block), signer).is_err())
+        .filter(|(record, block)| seal(&alone(record), slice::from_ref(block), signer).is_err())
         .map(|(record, _)| record)
+        .collect()
 }
 
-/// The next frame of a class from the log's cursor, which it does not move. `None`: nothing
-/// unsent. After an error, asking again gives the frame it would have given: until the last read
-/// has succeeded nothing changes but the losses noted, and those are true whatever comes after.
+/// The next frame of a class from the log's cursor, which it does not move. `None`: nothing to
+/// send now, as nothing is unsent or the class is held (`DurableLog::is_held`). After an error,
+/// asking again gives the frame it would have given: until the last read has succeeded nothing
+/// changes but the losses noted, and those are true whatever comes after.
 ///
 /// Rot found on the way is noted in the log as an undeclared loss, and the frame ends before it:
 /// a record missing between two others shows as a jump in sequence from one frame to the next.
-/// So it is with an intact record that `seal` refuses, which the recorder never writes.
+///
+/// An intact record that `seal` refuses, which the recorder never writes, is noted too, but the
+/// frames stop before it until a durable gap declares it (`DurableLog::lose` says why). The
+/// recorder's next `tick` or `flush` writes that gap, and asking again then gives what follows. All
+/// such records of one frame are noted together, so that one gap can release them.
+///
 /// `Io` when the storage cannot be read, or when `seal` refuses the frame but none of its records
 /// alone: then nothing says which of them is lost.
 pub fn next<S: Storage>(
@@ -182,8 +190,14 @@ pub fn next<S: Storage>(
         };
         let Ok(mut signed) = seal(&header, &blocks, s.signer) else {
             let refused = refused_alone(&plan, &blocks, &header, s.signer);
-            // Noted now and not before, so this ends: `read_blocks` stops at what is noted.
-            log.lose(class, refused.ok_or(StorageError::Io)?);
+            if refused.is_empty() {
+                return Err(StorageError::Io);
+            }
+            // Noted now and not before, so this ends: `read_blocks` stops at what is noted, and
+            // `unsent` gives nothing when that comes first.
+            for record in refused {
+                log.lose(class, record);
+            }
             continue;
         };
         // Compressed only if that is smaller, and never at the cost of the frame: a build

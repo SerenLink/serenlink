@@ -397,6 +397,22 @@ impl<'a, S: Storage> Scan<'a, S> {
     }
 }
 
+/// A loss found by reading.
+struct Loss {
+    range: LostRange,
+    /// Whether a durable gap declares it yet.
+    declared: bool,
+    /// Whether the record is intact, noted by `lose`: `open` would not find it again.
+    intact: bool,
+}
+
+impl Loss {
+    /// Whether the upload has to wait for the gap that declares this.
+    fn holds(&self) -> bool {
+        self.intact && !self.declared
+    }
+}
+
 /// The device's queue of sealed blocks: append at the back, upload from a cursor, trim the
 /// front once the server says the data is backed up.
 pub struct DurableLog<S: Storage> {
@@ -410,12 +426,12 @@ pub struct DurableLog<S: Storage> {
     send_floor: [u64; 3],
     /// Trims since the metadata was last written.
     unsaved_trims: u32,
-    /// Losses found by reading, and whether a durable gap declares them yet. Kept in RAM:
-    /// after a restart the rot is still on disk and `open` finds it again, because the
-    /// stored backup mark never passes a loss that is not declared. Not so a record noted by
-    /// `lose`: `open` does not decode blocks, so only an upload that meets it finds it again. If
-    /// the server's mark is past it by then, it goes undeclared (#226).
-    rot: Vec<(LostRange, bool)>,
+    /// Losses found by reading. Kept in RAM: after a restart the rot is still on disk and
+    /// `open` finds it again, because the stored backup mark never passes a loss that is not
+    /// declared. Not so a record noted by `lose`: `open` does not decode blocks, so only an
+    /// upload that meets it finds it again. So `unsent` does not go past it before a durable gap
+    /// declares it: the server's mark is then at or below it, and the next upload starts there.
+    rot: Vec<Loss>,
     /// One past the highest sequence trimmed from the front of each class, as far as this
     /// boot knows: the backup mark the metadata held at open, then each trim.
     front_seq: [u64; 3],
@@ -502,7 +518,15 @@ impl<S: Storage> DurableLog<S> {
                 send_offset,
                 send_floor: [0; 3],
                 unsaved_trims: 0,
-                rot: recovery.corrupt.iter().map(|lost| (*lost, false)).collect(),
+                rot: recovery
+                    .corrupt
+                    .iter()
+                    .map(|&range| Loss {
+                        range,
+                        declared: false,
+                        intact: false,
+                    })
+                    .collect(),
                 front_seq,
                 last_boot,
                 newest: last_boot,
@@ -674,10 +698,11 @@ impl<S: Storage> DurableLog<S> {
 
     /// The headers from the upload cursor on, until together they are more than one frame can
     /// hold, or the class runs out: so whoever plans a frame sees that it is full. Empty when
-    /// nothing is unsent.
+    /// nothing is unsent, or when the class is held (`is_held`) and what may go has gone.
     ///
     /// The cursor first moves past what is already known to have rotted, so that asking again
-    /// after `read_blocks` found rot always gives something later. Records whose header rotted
+    /// after `read_blocks` found rot always gives something later. It stops at an intact record
+    /// noted as lost until a durable gap declares it, as `lose` says. Records whose header rotted
     /// are stepped over and noted as undeclared losses: `ack` keeps them until `release` says a
     /// durable gap declares them. The blocks are not read, so not checked.
     pub fn unsent(&mut self, class: Class) -> Result<Vec<Header>, StorageError> {
@@ -698,7 +723,11 @@ impl<S: Storage> DurableLog<S> {
                 break;
             }
             let lost = found.lost(class);
-            if headers.is_empty() && self.rot.iter().any(|(known, _)| known.contains(&lost)) {
+            if headers.is_empty() && self.is_noted(&lost) {
+                let mut noted = self.rot.iter();
+                if noted.any(|loss| loss.holds() && loss.range.contains(&lost)) {
+                    break;
+                }
                 passed = Some((found.next_offset, found.header.end_seq()));
                 continue;
             }
@@ -722,7 +751,7 @@ impl<S: Storage> DurableLog<S> {
             }
         }
         let lost = scan.lost;
-        self.note(lost);
+        self.note(lost, false);
         if let Some((offset, floor)) = passed {
             (self.send_offset[i], self.send_floor[i]) = (offset, floor);
         }
@@ -751,7 +780,7 @@ impl<S: Storage> DurableLog<S> {
                 break;
             };
             let lost = found.lost(class);
-            if self.rot.iter().any(|(known, _)| known.contains(&lost)) {
+            if self.is_noted(&lost) {
                 break;
             }
             let Some(encoded) = block_of(&self.storage, class, &found)? else {
@@ -765,26 +794,48 @@ impl<S: Storage> DurableLog<S> {
             });
         }
         let lost = scan.lost;
-        self.note(lost);
+        self.note(lost, false);
         Ok(blocks)
     }
 
-    /// Note a record as an undeclared loss although it is intact: no frame can carry it.
+    /// Note a record as an undeclared loss although it is intact: no frame can carry it. Only
+    /// this note says so, and a restart forgets it. So the class is held: `unsent` gives nothing
+    /// from the record on until `release` says that a durable gap declares it, which the
+    /// recorder's next `tick` or `flush` writes. Were later records sent before, the server's
+    /// mark could pass the loss, and after a restart it would be trimmed with no gap to name it.
     pub(crate) fn lose(&mut self, class: Class, record: &Header) {
-        self.note(vec![LostRange {
+        let range = LostRange {
             class,
             first_seq: record.first_seq,
             count: u64::from(record.count),
-        }]);
+        };
+        self.note(vec![range], true);
+    }
+
+    /// Whether an intact record of the class, noted as lost, still waits for a durable gap. The
+    /// upload stops before it, so the class can have unsent records though `unsent` is empty.
+    pub fn is_held(&self, class: Class) -> bool {
+        self.rot
+            .iter()
+            .any(|loss| loss.holds() && loss.range.class == class)
+    }
+
+    /// Whether a loss already noted holds all of `lost`.
+    fn is_noted(&self, lost: &LostRange) -> bool {
+        self.rot.iter().any(|known| known.range.contains(lost))
     }
 
     /// Note losses found by reading. A range is new unless one already noted holds all of it:
     /// one scan can report rot that is already declared together with rot next to it that is
     /// not, as one range.
-    fn note(&mut self, lost: Vec<LostRange>) {
-        for lost in lost {
-            if !self.rot.iter().any(|(known, _)| known.contains(&lost)) {
-                self.rot.push((lost, false));
+    fn note(&mut self, lost: Vec<LostRange>, intact: bool) {
+        for range in lost {
+            if !self.is_noted(&range) {
+                self.rot.push(Loss {
+                    range,
+                    declared: false,
+                    intact,
+                });
             }
         }
     }
@@ -793,16 +844,17 @@ impl<S: Storage> DurableLog<S> {
     pub fn undeclared(&self) -> Vec<LostRange> {
         self.rot
             .iter()
-            .filter(|(_, declared)| !declared)
-            .map(|(lost, _)| *lost)
+            .filter(|loss| !loss.declared)
+            .map(|loss| loss.range)
             .collect()
     }
 
-    /// Say that a durable gap now declares `lost`, so `ack` may trim past it.
+    /// Say that a durable gap now declares `lost`: `ack` may trim past it, and a class held at it
+    /// goes on.
     pub fn release(&mut self, lost: LostRange) {
-        for (known, declared) in &mut self.rot {
-            if *known == lost {
-                *declared = true;
+        for known in &mut self.rot {
+            if known.range == lost {
+                known.declared = true;
             }
         }
     }
@@ -852,8 +904,8 @@ impl<S: Storage> DurableLog<S> {
         let undeclared = self
             .rot
             .iter()
-            .filter(|(lost, declared)| lost.class == class && !declared)
-            .map(|(lost, _)| lost.first_seq)
+            .filter(|loss| loss.range.class == class && !loss.declared)
+            .map(|loss| loss.range.first_seq)
             .min();
         // Nor does the backup mark kept here pass it. The server commits across a hole the
         // upload stepped over, so its mark can lie above a loss it does not hold. After a
@@ -1053,7 +1105,7 @@ impl<S: Storage> DurableLog<S> {
         self.front_seq[i] = self.front_seq[i].max(front.floor);
         // A loss wholly removed is no longer anything to declare or to wait for.
         self.rot
-            .retain(|(lost, _)| lost.class != class || lost.end_seq() > front.floor);
+            .retain(|loss| loss.range.class != class || loss.range.end_seq() > front.floor);
         Ok(())
     }
 
