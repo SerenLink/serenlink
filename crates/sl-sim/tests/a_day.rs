@@ -1,6 +1,6 @@
 //! What slice A promises (spec 8): a boat's day, with outages, power cuts and a week's backlog,
 //! is stored whole on both servers, and they send the same bytes.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use sl_proto::frame;
 use sl_proto::ids::Class;
@@ -46,6 +46,7 @@ trait Checked {
     fn assert_nothing_was_lost(&self);
     fn assert_every_stored_frame_opens(&self);
     fn assert_outages(&self, expected: usize);
+    fn assert_no_class_has_an_undeclared_hole(&self);
     fn assert_nothing_left_on_the_boat(&self);
 }
 
@@ -94,7 +95,8 @@ impl<S: ProtocolServer> Checked for World<S> {
     }
 
     /// The log has room for the whole week, so there is no loss to declare, and every block the
-    /// boat sealed is stored. Samples lost before they were sealed do not show here.
+    /// boat sealed is stored. Samples lost before they were sealed do not show here, but in
+    /// `assert_no_class_has_an_undeclared_hole`.
     fn assert_nothing_was_lost(&self) {
         let boat = &self.boats[0];
         for class in Class::ALL {
@@ -147,7 +149,8 @@ impl<S: ProtocolServer> Checked for World<S> {
     }
 
     /// Every restart of the boat, and nothing else, is one gap without lost records, declared in
-    /// the boot it began. It covers all the time in which no class recorded anything.
+    /// the boot it began. It starts 10 s before the newest block of the boot before (spec 4.2),
+    /// and ends when the new boot starts.
     fn assert_outages(&self, expected: usize) {
         let boat = &self.boats[0];
         // Time of the first and last sample of each boot, over the classes.
@@ -176,12 +179,41 @@ impl<S: ProtocolServer> Checked for World<S> {
             // The simulated clock runs on through a restart, so the two boots' times compare. The
             // boat samples every second: any more than that has to be in the gap.
             assert!(
-                (last..=last + 1_000).contains(&gap.from_mono_ms)
+                (last..=last + 1_000).contains(&(gap.from_mono_ms + 10_000))
                     && (gap.to_mono_ms..=gap.to_mono_ms + 1_000).contains(&first),
                 "boot {boot}: nothing recorded from {last} to {first}, declared {gap:?}"
             );
         }
         assert_eq!(outages.len(), expected);
+    }
+
+    /// Every sample the boat took is stored, or was taken in the time of a declared outage. The
+    /// boat samples P0 and P1 every second and P2 every ten.
+    fn assert_no_class_has_an_undeclared_hole(&self) {
+        let boat = &self.boats[0];
+        let blocks = Class::ALL.map(|class| self.server.stored(&boat.device_id, class));
+        // The simulated clock runs on through a restart, so one time says when, in any boot.
+        let outages: Vec<(u64, u64)> = blocks[Class::P0.index()]
+            .iter()
+            .flat_map(|b| &b.block.gaps)
+            .filter(|g| g.lost_records == 0)
+            .map(|g| (g.from_mono_ms, g.to_mono_ms))
+            .collect();
+        for (class, every_ms) in Class::ALL.into_iter().zip([1_000, 1_000, 10_000]) {
+            let columns = blocks[class.index()].iter().flat_map(|b| &b.block.columns);
+            let stored: HashSet<u64> = columns
+                .flat_map(|c| c.samples.iter().map(|(at, _)| *at))
+                .collect();
+            let holes: Vec<u64> = (every_ms..=boat.mono_ms)
+                .step_by(every_ms as usize)
+                .filter(|at| !stored.contains(at))
+                .filter(|at| !outages.iter().any(|(from, to)| from <= at && at <= to))
+                .collect();
+            assert!(
+                holes.is_empty(),
+                "{class:?}: neither stored nor declared: {holes:?}"
+            );
+        }
     }
 
     fn assert_nothing_left_on_the_boat(&self) {
@@ -219,6 +251,7 @@ fn a_day_is_stored_whole_and_both_servers_say_the_same() {
         w.assert_every_sealed_block_is_stored_or_declared();
         w.assert_every_stored_frame_opens();
         w.assert_nothing_was_lost();
+        w.assert_no_class_has_an_undeclared_hole();
         // The week's reboot, and two in each of hours 3, 9, 15 and 21: the power cut's, and the
         // one a minute later.
         w.assert_outages(9);

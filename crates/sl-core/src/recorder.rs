@@ -37,6 +37,11 @@ pub const DECLARATION_MAX: u64 = ((OVERHEAD + DECLARATION_HEAD + MAX_LOSS_GAPS *
 // the reserve holds the largest.
 const _: () = assert!(MAX_LOSS_GAPS >= 3 && DECLARATION_MAX <= DECLARATION_RESERVE);
 
+/// How long before the newest record was sealed an outage is said to start, for what the other
+/// classes still held in memory (spec 4.2). A block is sealed at the first tick after it has been
+/// open for 5 s, and the shell ticks at least every 5 s.
+const HELD_MS: u64 = 10_000;
+
 // What a block's parts encode to at most, for the running estimate of its size.
 const BLOCK_BYTES: usize = 48;
 const ANCHOR_BYTES: usize = 25;
@@ -67,7 +72,8 @@ type Declaration = Vec<DeclarationRecord>;
 
 #[derive(Clone, Debug)]
 pub struct RecorderConfig {
-    /// Longest a block stays open.
+    /// Longest a block stays open, up to the next tick. After more than 5 s, an outage's gap no
+    /// longer covers all that a power cut loses: it allows for 10 s, a tick's 5 s included.
     pub seal_ms: u64,
     /// A block is sealed early rather than grow past this.
     pub max_block_bytes: usize,
@@ -124,11 +130,12 @@ struct InForce {
     block: Option<u64>,
 }
 
-/// The time from the last boot's end to this one's start.
+/// The time from the last boot's end to this one's first durable block.
 enum Outage {
     /// `start` has not measured it yet.
     Unmeasured,
-    /// Measured, and not yet in a durable block. Nothing may be sealed before it is.
+    /// Measured, and not yet in a durable block. Nothing may be sealed before it is, so it lasts
+    /// until it is written: `outstanding` moves its end.
     Undeclared(Dated),
     Declared,
 }
@@ -265,11 +272,11 @@ impl Recorder {
         let used = Class::ALL.iter().any(|&class| log.next_seq(class) > 0);
         self.outage = match log.last_boot().or(used.then_some((0, 0))) {
             None => Outage::Declared, // Nothing was ever recorded, so nothing was missed.
-            Some((from_boot, from_mono_ms)) => {
+            Some((from_boot, sealed_at_ms)) => {
                 // Two boots' clocks do not compare. A boot id used twice shares one, which may
                 // seem to have gone back.
                 let to_mono_ms = if from_boot == self.boot_id {
-                    now_ms.max(from_mono_ms)
+                    now_ms.max(sealed_at_ms)
                 } else {
                     now_ms
                 };
@@ -282,7 +289,7 @@ impl Recorder {
                         },
                         lost_class: Class::P0 as u8,
                         from_boot,
-                        from_mono_ms,
+                        from_mono_ms: sealed_at_ms.saturating_sub(HELD_MS),
                         to_mono_ms,
                         lost_first_seq: 0,
                         lost_records: 0,
@@ -630,7 +637,10 @@ impl Recorder {
         pending.extend(found);
         let mut gaps = self.corrupt_gaps(&pending, now_ms);
         gaps.extend(self.summary.owed.iter().copied());
-        if let Outage::Undeclared(outage) = self.outage {
+        if let Outage::Undeclared(mut outage) = self.outage {
+            // What was sampled since it was measured is in memory still, and the next boot
+            // measures from this declaration.
+            outage.gap.to_mono_ms = outage.gap.to_mono_ms.max(now_ms);
             gaps.push(outage);
         }
         (pending, gaps)
@@ -925,6 +935,11 @@ impl Recorder {
                 record.count,
                 &record.encoded,
             )?;
+            // This boot's record holds the outage before it. Should a later record fail, the next
+            // try would declare a longer one, which no held record says.
+            if record.boot_id == self.boot_id {
+                self.outage = Outage::Declared;
+            }
             sealed.push(Sealed {
                 class: Class::P0,
                 first_seq: header.first_seq,

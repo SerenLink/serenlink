@@ -128,14 +128,17 @@ carried through eviction and kept in the summary like any other. Today both drop
 - **Logbook entries** go in through `Device::entry`, in class P0. One that breaks the format's
   limits is refused to the caller and never reaches a block.
 - **`power_off` gap.** `open` reads the boot id and sealed-at time of the newest record before
-  anything is written. The new boot's first durable block, in P0, declares the time from there to
-  now, and any loss found at `open` goes in the same block. Nothing in any class is sealed before
-  it. So a second power cut cannot hide the first outage: either the block is durable, or the next
-  boot measures from the same record. The reason is `update_reboot` when the shell says the restart
-  was for an update. A clean stop makes the same gap, since the device was off all the same. With
-  no earlier record there is no gap. But when the log has used a sequence number and neither a
-  record nor the metadata names a boot, the gap starts at boot 0, 0 ms: that may be too early, never
-  too late.
+  anything is written. The new boot's first durable block, in P0, declares the time from 10 s before
+  that record was sealed, but not from before that boot's 0 ms, to the moment the block is written;
+  any loss found at `open` goes in the same block. The 10 s cover the samples that any class still
+  held in memory: a block is sealed at the first tick after it has been open for 5 s, and the shell
+  ticks at least every 5 s. The gap may therefore cover samples that were stored, in any class, and
+  those stay valid. Nothing in any class is sealed before it. So a second power cut cannot hide the
+  first outage: either the block is durable, or the next boot measures from the same record. The
+  reason is `update_reboot` when the shell says the restart was for an update. A clean stop makes
+  the same gap, since the device was off all the same. With no earlier record there is no gap. But
+  when the log has used a sequence number and neither a record nor the metadata names a boot, the
+  gap starts at boot 0, 0 ms: that may be too early, never too late.
 - **Time anchors** carry the validity flag and leap indicator the shell gives. A server anchor is
   always marked valid; its quality is the round trip, as today.
 

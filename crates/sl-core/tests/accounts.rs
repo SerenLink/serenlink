@@ -136,7 +136,8 @@ impl Device {
                     reason: GapReason::PowerOff,
                     lost_class: 0,
                     from_boot,
-                    from_mono_ms,
+                    // What was still in memory when the newest record was sealed.
+                    from_mono_ms: from_mono_ms.saturating_sub(10_000),
                     to_mono_ms: now,
                     lost_first_seq: 0,
                     lost_records: 0,

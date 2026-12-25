@@ -1795,6 +1795,8 @@ Run: `nix develop -c bash -c 'cargo nextest run -p sl-core && cargo check --no-d
 > 11. *The store must hold at least twice the declaration reserve.* In a smaller one, evicting everything may not make room for a declaration.
 > 12. *Tests.* `rot_in_one_declaration_restates_only_what_it_carried` slices from `before`: the rotted record can no longer be read, so `before - 1` took in an older declaration. The helpers are in `tests/common/rig.rs`. Three v1 tests on compression and on v1's estimate of a gap have nothing to test here and are not ported. New: `v2_summary.rs`, and `v2_accounts.rs`, which runs random sampling, uploads, full stores, failed writes, power cuts and rot, and holds what the server got against everything that was numbered.
 
+> **Amended 2026-12-25 (#206, owner's decision).** The outage does not start at `log.last_boot()`'s time, as Step 6 and its first test have it, but 10 s before that, or at that boot's 0 ms: a class whose block was still open, or came after the newest one in the same tick, lost samples from before it (spec 4.2). In that test the gap starts at 0. It ends when the declaration is written, not when `start` measured it, as samples wait in memory for a declaration that fails. Once this boot's record of a declaration is durable the outage counts as declared, though a later record of it fails: tried again with a later end, no held record would say it. The 10 s are enough for a `seal_ms` of up to 5 s and a tick at least every 5 s.
+
 - [ ] **Step 7: Commit**
 
 ```bash
@@ -2628,6 +2630,8 @@ git add -A crates/sl-hunt scripts/ci-checks.sh && git commit -m "sl-hunt: damage
 > 8. *One finding stays open, STOR-008*, with its shrunk scenario as an ignored test: when the only record a log ever held rots in its header before the metadata names one, nothing says when the outage began, and none is declared. Spec 4.2 asks for a gap and does not say from when, so it is a question for the owner.
 > 9. *`DamageFrame` waits for a frame.* With none on its way it damages the next good one to come. Taken only from what was on its way, it did something 4 times in 40 `byzantine` seeds.
 > 10. *`scripts/ci-checks.sh`* gets the edit moved here from Task 9, Step 7: `everything` starts at seed 0 and the note on failing seeds goes.
+
+> **Amended 2026-12-25 (#206).** `HiddenOutage` also asks, per class, that the gaps cover the time from the oldest value the class had in memory at the restart. The newest record says nothing of the other classes, so a gap that started at it passed. Two gaps may share that time. The driver leaves out values from before a `JumpClock` of over 4 s, since spec 4.2 counts on a tick every 5 s.
 
 ---
 

@@ -31,7 +31,7 @@ use sl_proto::wire::{Body, Envelope, Fetch, Offer, Report};
 use sl_server_core::test_identity::{self, HARDWARE_ID};
 
 use crate::op::Edge;
-use crate::oracle::{Account, Install, Span, Unsealed};
+use crate::oracle::{self, Account, Install, Span, Unsealed};
 
 pub const HOSTNAME: &str = "ingest.sim";
 
@@ -187,9 +187,12 @@ pub struct HuntDevice {
     pub ledger: Vec<SealRec>,
     /// Boot and time of the newest record it ever made durable.
     newest: Option<(u32, u64)>,
-    /// Each restart after something was sealed: from `newest` as it was to the new boot's start.
-    /// A clone's first start is one too.
-    pub restarts: Vec<Span>,
+    /// Each restart after something was sealed, `newest` being what it was then. A clone's first
+    /// start is one too.
+    pub restarts: Vec<oracle::Restart>,
+    /// When the clock last jumped in this boot, by more than the shell may let pass between two
+    /// ticks.
+    slept_at: Option<u64>,
     /// How many Server time anchors it took from Welcomes.
     pub server_anchors: u64,
     seed: [u8; 32],
@@ -376,6 +379,7 @@ impl HuntDevice {
             ledger: Vec::new(),
             newest: None,
             restarts: Vec::new(),
+            slept_at: None,
             server_anchors: 0,
             seed,
             compression,
@@ -587,12 +591,7 @@ impl HuntDevice {
                     b.samples.iter().map(move |s| (*s, (*first, b.end_seq)))
                 })
                 .collect();
-            // The numbers from one block to the next that no block between them holds.
-            let unread = |from: u64, to: u64| {
-                let between = blocks.range((from, [0; 32])..(to.max(from), [0; 32]));
-                let taken: u64 = between.map(|((first, _), b)| b.end_seq - first).sum();
-                to.saturating_sub(from).saturating_sub(taken)
-            };
+            let unread = |from, to| self.unread(class, from, to);
             let mut from = self.boot_seqs[&boot][class];
             let mut missing: Option<Unsealed> = None;
             for sample in given {
@@ -625,6 +624,42 @@ impl HuntDevice {
         let first = self.boot_seqs.values().next().copied().unwrap_or_default();
         account.used = Class::ALL.map(|c| (first[c.index()], self.log().next_seq(c)));
         account
+    }
+
+    /// The numbers of a class from one block to the next that no block read between them holds.
+    fn unread(&self, class: usize, from: u64, to: u64) -> u64 {
+        let between = self.read[class].range((from, [0; 32])..(to.max(from), [0; 32]));
+        let taken: u64 = between.map(|((first, _), b)| b.end_seq - first).sum();
+        to.saturating_sub(from).saturating_sub(taken)
+    }
+
+    /// Per class, the oldest value given in this boot that is in memory still, as far as the log
+    /// tells: it is after everything a block read from it holds, and after as many values as
+    /// numbers were used up since, by blocks that were dropped or evicted before they were read.
+    /// Call after `observe`.
+    ///
+    /// A value from before the clock jumped is left out. The gap of an outage allows for a tick at
+    /// least every 5 s (spec 4.2), and a jump breaks that promise of the shell's.
+    fn in_memory(&self) -> [Option<(u32, u64)>; 3] {
+        Class::ALL.map(|class| {
+            let c = class.index();
+            let given = self.given.get(&(self.boot_id, c))?;
+            let blocks = self.read[c].values().filter(|b| b.boot_id == self.boot_id);
+            let last = blocks
+                .filter_map(|b| Some((b.samples.iter().map(|(ms, _)| *ms).max()?, b.end_seq)))
+                .max();
+            let (sealed, from) = match last {
+                Some((ms, end)) => (given.partition_point(|(at, _)| *at <= ms), end),
+                None => (0, self.boot_seqs[&self.boot_id][c]),
+            };
+            let numbered = self.unread(c, from, self.log().next_seq(class));
+            given[sealed..]
+                .iter()
+                .skip(usize::try_from(numbered).unwrap_or(usize::MAX))
+                .map(|(ms, _)| *ms)
+                .find(|ms| self.slept_at.is_none_or(|slept| *ms > slept))
+                .map(|ms| (self.boot_id, ms))
+        })
     }
 
     /// The device has just started: the numbers it goes on from.
@@ -726,6 +761,10 @@ impl HuntDevice {
 
     /// The monotonic clock jumps forward, as after a suspend.
     pub fn jump_clock(&mut self, ms: u64) {
+        // It ticks once a second otherwise.
+        if ms > 4_000 {
+            self.slept_at = Some(self.mono_ms);
+        }
         self.mono_ms = self.mono_ms.saturating_add(ms);
     }
 
@@ -745,7 +784,8 @@ impl HuntDevice {
     fn restart(&mut self, cut_after: Option<u64>) {
         // The last write may have landed without a report.
         let _ = self.observe();
-        let newest = self.newest;
+        let (newest, lost) = (self.newest, self.in_memory());
+        self.slept_at = None;
         let (mut storage, mut sink) = self.device.take().expect("device is present").into_parts();
         storage.power_on();
         // Opening the log only reads and truncates, which an armed cut does not stop: it falls in
@@ -773,7 +813,7 @@ impl HuntDevice {
         self.device = Some(device);
         self.forget_gone();
         self.note_boot();
-        self.note_restart(newest);
+        self.note_restart(newest, lost);
         self.note(sealed);
         // The new device starts disconnected: only the hunt's view of the link is left to drop.
         self.forget_link();
@@ -781,13 +821,15 @@ impl HuntDevice {
         self.refusable_before.clear();
     }
 
-    /// The device has just started again, its newest record being `newest`.
-    fn note_restart(&mut self, newest: Option<(u32, u64)>) {
+    /// The device has just started again, its newest record being `newest`, and what it had in
+    /// memory from `lost` on is gone.
+    fn note_restart(&mut self, newest: Option<(u32, u64)>, lost: [Option<(u32, u64)>; 3]) {
         if let Some(from) = newest {
-            self.restarts.push(Span {
+            let off = Span {
                 from,
                 to: (self.boot_id, self.mono_ms),
-            });
+            };
+            self.restarts.push(oracle::Restart { off, lost });
         }
     }
 
@@ -1162,6 +1204,7 @@ impl HuntDevice {
                 .unwrap_or_default(),
             newest: self.newest,
             restarts: Vec::new(),
+            slept_at: None,
             server_anchors: 0,
             seed: self.seed,
             compression: self.compression,
@@ -1192,7 +1235,8 @@ impl HuntDevice {
         };
         twin.forget_gone();
         twin.note_boot();
-        twin.note_restart(self.newest);
+        // What the original has in memory is not lost with the image.
+        twin.note_restart(self.newest, [None; 3]);
         twin.note(sealed);
         twin
     }
