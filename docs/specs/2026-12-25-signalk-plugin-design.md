@@ -34,11 +34,11 @@ Each has a recommendation, and the rest of this document assumes it.
 
 | # | Choice | Recommendation |
 | --- | --- | --- |
-| P1 | Paths that no rule names | Record numbers and booleans, on change and at most every 10 s. Drop text and structures, and show how many (section 5.3) |
-| P2 | Two instruments without a NAME on one path | Follow one until it has been silent for 60 s, then take the other (section 5.5) |
-| P3 | Alarms (`notifications.*`) | Record every change, without a rate limit (section 5.2) |
-| P4 | Which SignalK M2 is tested on | A pinned commit of SignalK's main branch, until a release has both fixes (section 3) |
-| P5 | Post-quantum key exchange in the plugin's TLS | Yes, X25519MLKEM768, as the spike showed (section 7) |
+| C1 | Paths that no rule names | Record numbers and booleans, on change and at most every 10 s. Drop text and structures, and show how many (section 5.3) |
+| C2 | Two instruments without a NAME on one path | Follow one until it has been silent for 60 s, then take the other (section 5.5) |
+| C3 | Alarms (`notifications.*`) | Record every change, without a rate limit (section 5.2) |
+| C4 | Which SignalK M2 is tested on | A pinned commit of SignalK's main branch, until a release has both fixes (section 3) |
+| C5 | Post-quantum key exchange in the plugin's TLS | Yes, X25519MLKEM768, as the spike showed (section 7) |
 
 ## 3. What SignalK gives, and what it does not
 
@@ -46,7 +46,7 @@ Checked in SignalK's source on 2026-12-25 (main at `57e9dc50`; latest release 2.
 
 - **Two fixes are not in a release yet.** Without #3421 a reactor module's `_initialize` is not run
   as it must be, and without #3171 the plugin's files at boot are not the real ones. Both are on
-  main only. M2 runs on a pinned commit of main (P4).
+  main only. M2 runs on a pinned commit of main (C4).
 - `poll` is called every second, on SignalK's main thread. Whatever the plugin does there, a disk
   sync included, stops the whole server for as long.
 - `delta_handler` gets every delta, of every vessel, as JSON. When the user has set source
@@ -102,13 +102,13 @@ The first row that matches decides.
 
 | Paths | Class | At most every |
 | --- | --- | --- |
-| `notifications.*` | P0 | no limit; every change (P3) |
+| `notifications.*` | P0 | no limit; every change (C3) |
 | `navigation.position` | P0 | 1 s |
 | `navigation.datetime` | not recorded; a time anchor (section 6) | |
 | totals and counters another path repeats, satellite lists, raw diagnostics | dropped | |
 | modes, names, states, gear, charge, yields, route and next point, steering | P0 | 5 s |
 | current, power, voltage, temperature; the rest of `environment`, `navigation`, `propulsion`, `tanks` | P1 | 2 s |
-| any other path | P1 | 10 s; numbers and booleans only (P1) |
+| any other path | P1 | 10 s; numbers and booleans only (C1) |
 
 The table in the code lists the exact patterns, each with a test. No pattern names one boat's
 device numbers. A burst of alarms cannot fill the log: beyond 20 changes in 10 s on one path, that
@@ -147,7 +147,7 @@ The unit comes from SignalK's metadata when a delta carries it, and is empty oth
 - The source is the NMEA 2000 NAME when the delta carries it, else 0, "unknown".
 - Two instruments without a NAME on one path would both be source 0, and their values would mix
   into one line that jumps. So the plugin follows one of them. When it has been silent for 60 s,
-  the next one heard takes over (P2). The status says which paths have more than one. The fix for
+  the next one heard takes over (C2). The status says which paths have more than one. The fix for
   the owner is SignalK's own source priorities, or `useCanName`.
 
 ## 6. Time
@@ -167,9 +167,13 @@ seals what was open as of the earlier time.
 ## 7. Connection
 
 - TLS 1.3 only, with rustls and the `ring` provider. `aws-lc-rs` traps in WASM. Key exchange is
-  X25519MLKEM768 (P5), with ML-KEM from RustCrypto, or X25519 where the server does not offer it.
+  X25519MLKEM768 (C5), with ML-KEM from RustCrypto, or X25519 where the server does not offer it.
 - The server's certificate is checked against the web's roots, compiled in. The engine then checks
   the server's own identity, bound to this TLS connection by the exporter.
+- **Two builds.** The trust store a device starts from is compiled in, so a build knows either
+  production's keys or test keys, never both. A development build takes a test trust store and one
+  extra root certificate from files named at build time. Its package has another name, and its
+  status says "development". M2 makes only this one: production's keys are made in M3.
 - WebSocket over it, binary messages only, with the limits of the protocol 2 spec.
 - Line buffering of the host's socket is switched off. The receive buffer is 256 KiB, so that no
   chunk is cut. Sent bytes are counted against the engine's credit, never against the host's
