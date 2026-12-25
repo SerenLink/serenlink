@@ -211,6 +211,17 @@ anything, marks bounded by what was sent, lineage by chain, `Resync` on divergen
 
 ## 5. Protocol 2 on the wire
 
+**Transport.** A session is one WebSocket connection (RFC 6455) over TLS 1.3 on TCP.
+
+- Each binary message holds exactly one `Envelope`. A text message closes the connection. No
+  message is larger than an `Envelope` with the largest `Frame`, and either side may close on one
+  that is, before reading all of it. WebSocket compression is not used.
+- `Auth` and the server's proof cover the connection's RFC 9266 `tls-exporter` value, so nothing
+  between the device and the server may end the TLS connection.
+- The server sends a WebSocket ping every 30 s and closes a connection it has heard nothing on for
+  90 s. A device answers pings and need send none. It treats a connection it has heard nothing on
+  for 90 s as dead, and connects again.
+
 Session messages stay protobuf in one `Envelope`. A tag is never reused. The first session of
 protocol 2 runs:
 
