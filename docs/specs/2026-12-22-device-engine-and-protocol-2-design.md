@@ -1,6 +1,6 @@
 # Device engine and protocol 2: design (M2, slice A)
 
-Date: 2026-12-22. Status: proposed.
+Date: 2026-12-22. Status: implemented.
 
 M2 is cut into three slices. This is slice A: the device engine on format 2, protocol 2 on the
 wire, the sans-IO server, the reference server, the simulator and the hunt, all in memory. Slice B
@@ -133,7 +133,9 @@ carried through eviction and kept in the summary like any other. Today both drop
   it. So a second power cut cannot hide the first outage: either the block is durable, or the next
   boot measures from the same record. The reason is `update_reboot` when the shell says the restart
   was for an update. A clean stop makes the same gap, since the device was off all the same. With
-  no earlier record there is no gap.
+  no earlier record there is no gap. But when the log has used a sequence number and neither a
+  record nor the metadata names a boot, the gap starts at boot 0, 0 ms: that may be too early, never
+  too late.
 - **Time anchors** carry the validity flag and leap indicator the shell gives. A server anchor is
   always marked valid; its quality is the round trip, as today.
 
