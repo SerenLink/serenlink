@@ -199,9 +199,8 @@ fn the_public_key_is_the_seeds() {
     assert_eq!(d.public_key(), KeySigner::from_seed([4; 32]).public_key());
 }
 
-/// A device whose server has proved who it is and has not answered the Auth yet.
-fn awaiting_welcome() -> Device<MemStorage, MemSink> {
-    let mut d = opened();
+/// `d`, whose server has proved who it is and has not answered the Auth yet.
+fn awaiting_welcome(mut d: Device<MemStorage, MemSink>) -> Device<MemStorage, MemSink> {
     let (binding, nonce) = ([9; 32], [7; 32]);
     d.connect(binding, 0).unwrap();
     let id = keys::identity(1, "ingest.sim", &keys::RELEASE);
@@ -219,7 +218,7 @@ fn awaiting_welcome() -> Device<MemStorage, MemSink> {
 
 /// A device in an update-only session with a server that speaks `protocol_versions`.
 fn update_only(protocol_versions: Vec<u32>) -> Device<MemStorage, MemSink> {
-    let mut d = awaiting_welcome();
+    let mut d = awaiting_welcome(opened());
     let update = UpdateRequired { protocol_versions };
     d.receive(Envelope::of(Body::UpdateRequired(update)), 0)
         .unwrap();
@@ -229,7 +228,12 @@ fn update_only(protocol_versions: Vec<u32>) -> Device<MemStorage, MemSink> {
 
 /// A device in an active session, its store fresh until `keys::FRESH_UNTIL_MS`.
 fn active() -> Device<MemStorage, MemSink> {
-    let mut d = awaiting_welcome();
+    activated(opened())
+}
+
+/// `d` in an active session.
+fn activated(d: Device<MemStorage, MemSink>) -> Device<MemStorage, MemSink> {
+    let mut d = awaiting_welcome(d);
     let welcome = Welcome {
         protocol_version: PROTOCOL_VERSION,
         state: DeviceState::Active as i32,
@@ -586,19 +590,77 @@ fn deferring() -> (Device<MemStorage, MemSink>, Vec<u8>) {
     (d, t)
 }
 
-fn finish(d: &mut Device<MemStorage, MemSink>, outcome: Outcome, reason: Reason, now: u64) -> bool {
-    d.finish(ArtifactKind::Tables, 2, outcome, reason, now)
+fn begin(d: &mut Device<MemStorage, MemSink>, now_ms: u64) -> bool {
+    d.begin_activation(ArtifactKind::Tables, 2, now_ms)
+}
+
+fn finish(d: &mut Device<MemStorage, MemSink>, result: Result<(), Reason>) -> bool {
+    d.finish_activation(ArtifactKind::Tables, 2, result)
+}
+
+/// The version of the tables that the next Hello names.
+fn said_to_run(d: &mut Device<MemStorage, MemSink>) -> u32 {
+    let Some(Body::Hello(hello)) = d.connect([8; 32], 9).unwrap().body else {
+        panic!("not a Hello");
+    };
+    hello.table_version
 }
 
 #[test]
-fn a_deferred_apply_that_went_stale_is_refused_when_it_finishes() {
+fn nothing_is_reported_between_the_permission_and_the_result() {
+    let (mut d, t) = deferring();
+    assert!(begin(&mut d, 1));
+    offer(&mut d, &[&t], 1);
+    assert!(d.poll(1).is_empty());
+    assert_eq!(d.running(ArtifactKind::Tables), 1);
+
+    assert!(finish(&mut d, Ok(())));
+    assert_eq!(d.running(ArtifactKind::Tables), 2);
+    assert_eq!(d.poll(2), [report(2, Outcome::Applied, 0)]);
+    d.disconnect();
+    assert_eq!(said_to_run(&mut d), 2);
+}
+
+#[test]
+fn an_activation_that_fails_is_reported_failed_and_changes_nothing_that_runs() {
+    let (mut d, t) = deferring();
+    assert!(begin(&mut d, 1));
+    assert!(finish(&mut d, Err(Reason::Apply)));
+    assert_eq!(d.running(ArtifactKind::Tables), 1);
+    let failed = report(2, Outcome::Failed, Reason::Apply as u32);
+    assert_eq!(d.poll(1), [failed]);
+    // Not again in this session, but in the next.
+    offer(&mut d, &[&t], 1);
+    assert!(d.poll(1).is_empty());
+    d.disconnect();
+    assert_eq!(said_to_run(&mut d), 1);
+}
+
+#[test]
+fn a_power_cut_between_the_two_steps_leaves_nothing_reported_as_applied() {
+    let (mut d, _) = deferring();
+    assert!(begin(&mut d, 1));
+    assert!(d.poll(1).is_empty(), "what a poll sends the server has");
+    let (storage, sink) = d.into_parts();
+    let (mut d, ..) = Device::open(cfg(2), storage, sink, &baseline(), 0).unwrap();
+    assert_eq!(d.running(ArtifactKind::Tables), 1);
+    // The deferral went with the power, so a late result is not taken.
+    assert!(!finish(&mut d, Ok(())));
+    assert_eq!(d.running(ArtifactKind::Tables), 1);
+    let mut d = activated(d);
+    assert!(d.poll(1).is_empty());
+}
+
+#[test]
+fn a_deferred_apply_that_went_stale_is_refused_the_permission() {
     let (mut d, t) = deferring();
     d.anchor(anchor(1, STALE_MS, AnchorSource::Gnss));
-    assert!(!finish(&mut d, Outcome::Applied, Reason::None, 1));
+    assert!(!begin(&mut d, 1));
     assert_eq!(d.running(ArtifactKind::Tables), 1);
     assert!(!d.control().is_deferred(ArtifactKind::Tables, 2));
     assert_eq!(d.poll(1), [stale(2)]);
-    assert!(!finish(&mut d, Outcome::Applied, Reason::None, 1));
+    assert!(!begin(&mut d, 1));
+    assert!(!finish(&mut d, Ok(())));
     offer(&mut d, &[&t], 1);
     assert!(d.poll(1).is_empty(), "reported once a session");
 }
@@ -608,15 +670,16 @@ fn a_deferred_apply_is_refused_as_soon_as_it_is_known_stale() {
     let (mut d, _) = deferring();
     d.anchor(anchor(1, STALE_MS, AnchorSource::Gnss));
     assert_eq!(d.poll(1), [stale(2)]);
-    assert!(!finish(&mut d, Outcome::Applied, Reason::None, 1));
+    assert!(!begin(&mut d, 1));
     assert!(d.poll(1).is_empty());
 }
 
 #[test]
 fn a_deferred_apply_that_failed_is_reported_failed_though_stale() {
     let (mut d, _) = deferring();
+    assert!(begin(&mut d, 1));
     d.anchor(anchor(1, STALE_MS, AnchorSource::Gnss));
-    assert!(finish(&mut d, Outcome::Failed, Reason::Apply, 1));
+    assert!(finish(&mut d, Err(Reason::Apply)));
     let failed = report(2, Outcome::Failed, Reason::Apply as u32);
     assert_eq!(d.poll(1), [failed]);
 }
@@ -630,7 +693,8 @@ fn without_a_valid_anchor_freshness_is_not_checked() {
         ..anchor(1, STALE_MS, AnchorSource::Gnss)
     });
     assert!(d.poll(1).is_empty());
-    assert!(finish(&mut d, Outcome::Applied, Reason::None, 1));
+    assert!(begin(&mut d, 1));
+    assert!(finish(&mut d, Ok(())));
     assert_eq!(d.poll(1), [report(2, Outcome::Applied, 0)]);
 }
 

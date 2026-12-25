@@ -15,6 +15,11 @@
 //! server's. It is passed in and not kept, since an anchor may come, or a `fresh_until` pass,
 //! long after the `Offer`. With `None`, freshness is not checked.
 //!
+//! An apply the sink defers is finished in two steps, so that nothing is reported before it is
+//! true: `begin_activation` says whether the shell may make the artifact active, and
+//! `finish_activation` takes what came of it. Firmware that restarts the device to become active
+//! has no second step in the same boot: `report_applied` and `report_failed` are for after it.
+//!
 //! What failed is not fetched again in the session, except in an update-only one, where the update
 //! is all the device can do: there `retry_failed` tries it again after a delay that grows.
 use alloc::collections::{BTreeMap, BTreeSet};
@@ -78,6 +83,13 @@ struct Verified {
     signed: Vec<u8>,
 }
 
+/// An apply the sink deferred: its body is verified and in the sink's slot for its kind.
+struct Deferred {
+    held: Verified,
+    /// `begin_activation` let the shell go ahead, and the result has not come.
+    permitted: bool,
+}
+
 /// The download under way: one at a time, across all kinds.
 struct Download {
     m: Manifest,
@@ -115,9 +127,9 @@ pub struct Control {
     retries: BTreeMap<(ArtifactKind, u32), Failures>,
     /// The server answered an empty `Chunk`: no longer offered, until the next `Offer` says.
     gone: BTreeSet<(ArtifactKind, u32)>,
-    /// Verified and held by the sink, waiting on the device's own gates for `finish`. Kept
-    /// across sessions: the shell may apply one long after the link dropped.
-    deferred: Vec<Verified>,
+    /// Verified and held by the sink, waiting on the device's own gates or being made active.
+    /// Kept across sessions: the shell may apply one long after the link dropped.
+    deferred: Vec<Deferred>,
     reports: Vec<Report>,
     /// Offered manifests that named nothing to report.
     skipped: u64,
@@ -229,11 +241,13 @@ impl Control {
         self.judge(now_utc_ms);
     }
 
-    /// Judge again if something offered or deferred has gone stale since it was judged. It is
+    /// Judge again if something offered or waiting has gone stale since it was judged. It is
     /// then refused as in any `judge`, which ends its download. The sink keeps the partial, as
     /// of any withdrawn download, until the next `begin` of its kind.
     fn recheck_freshness(&mut self, now_utc_ms: Option<u64>) {
-        let mut held = self.offered.iter().flatten().chain(&self.deferred);
+        let waiting = self.deferred.iter().filter(|d| !d.permitted);
+        let offered = self.offered.iter().flatten();
+        let mut held = offered.chain(waiting.map(|d| &d.held));
         if held.any(|v| is_stale(&v.m, now_utc_ms)) {
             self.judge(now_utc_ms);
         }
@@ -279,7 +293,7 @@ impl Control {
     /// fetched: it is judged again once that store is applied, refused or failed. A manifest
     /// that cannot be read, or of a kind this device does not know, is skipped without a
     /// report, for a newer server's sake. Deferred applies that no longer verify are dropped
-    /// and refused.
+    /// and refused, but for one the shell may be making active.
     fn judge(&mut self, now_utc_ms: Option<u64>) {
         let (Some(offer), Some(trust)) = (self.offer.take(), self.store.take()) else {
             return;
@@ -293,8 +307,9 @@ impl Control {
             let (kind, version) = (stated.kind, stated.version);
             let running = self.running(kind, &trust);
             // The version the device runs is skipped before its signature: the store may since
-            // have dropped the key that signed it, and nothing is fetched either way.
-            if version == running {
+            // have dropped the key that signed it, and nothing is fetched either way. So is one
+            // being made active, which may run by now.
+            if version == running || self.is_permitted(kind, version) {
                 continue;
             }
             let m = match self.verify(signed, &trust, now_utc_ms) {
@@ -329,9 +344,13 @@ impl Control {
         // A deferred apply is believed only while it still verifies.
         let mut kept = Vec::new();
         for d in core::mem::take(&mut self.deferred) {
-            match self.verify(&d.signed, &trust, now_utc_ms) {
+            if d.permitted {
+                kept.push(d);
+                continue;
+            }
+            match self.verify(&d.held.signed, &trust, now_utc_ms) {
                 Ok(_) => kept.push(d),
-                Err(refusal) => self.refuse_deferred(d.m.kind, d.m.version, refusal),
+                Err(refusal) => self.refuse_deferred(d.held.m.kind, d.held.m.version, refusal),
             }
         }
         self.deferred = kept;
@@ -478,9 +497,9 @@ impl Control {
             let Some(m) = self.offered[kind.index()].as_ref().map(|o| o.m.clone()) else {
                 continue;
             };
-            // A deferred apply owns the sink's slot for its kind until `finish`: beginning
-            // another download would discard its body.
-            if self.deferred.iter().any(|d| d.m.kind == kind) {
+            // A deferred apply owns the sink's slot for its kind until its result comes:
+            // beginning another download would discard its body.
+            if self.deferred.iter().any(|d| d.held.m.kind == kind) {
                 continue;
             }
             if self.gone.contains(&(kind, m.version)) || self.failed.contains(&(kind, m.version)) {
@@ -591,52 +610,115 @@ impl Control {
         }
     }
 
-    /// The shell's word on a deferred apply of (`kind`, `version`): `Applied` when its gates have
-    /// opened, just before it makes the artifact active, or `Failed`. The shell activates it only
-    /// if `true` comes back, and then also calls `Session::set_running`. `false` means it must
-    /// make nothing active: this is not a deferred apply, which is ignored, or `Applied` came for
-    /// one gone stale while it waited, which is refused. The report waits for the next `poll`,
-    /// which may be in a later session.
-    pub fn finish(
+    /// The first of the two steps of a deferred apply: its gates have opened, and the shell asks
+    /// whether it may make (`kind`, `version`) active. It does so only if `true` comes back, and
+    /// then gives the result to `finish_activation`. Nothing is reported as applied here, and what
+    /// runs stays as it was: the power may go before the artifact is active.
+    ///
+    /// `false` means the shell must make nothing active: this is not a deferred apply, which is
+    /// ignored, or it is one that is no longer to be applied, which is dropped. One gone stale
+    /// while it waited is refused as `Stale`, and one older than what now runs as `NotNewer`; what
+    /// already runs is dropped without a report.
+    ///
+    /// The permission is the last check: until the result comes, neither time passing nor a new
+    /// trust store turns it into a refusal, since the artifact may be active by then. It outlives
+    /// a dropped link, and a reboot forgets it with the deferral. A shell that put the activation
+    /// off asks again, and is judged afresh.
+    #[must_use = "the artifact may be made active only if this is true"]
+    pub fn begin_activation(
         &mut self,
         kind: ArtifactKind,
         version: u32,
-        outcome: Outcome,
-        reason: Reason,
         now_utc_ms: Option<u64>,
     ) -> bool {
+        if let Some(at) = self.deferred_at(kind, version)
+            && core::mem::take(&mut self.deferred[at].permitted)
+        {
+            // Asked again: what changed under the old permission is judged now.
+            self.judge(now_utc_ms);
+        }
+        let Some(at) = self.deferred_at(kind, version) else {
+            return false;
+        };
+        let running = self.running[kind.index()];
+        if version > running && !is_stale(&self.deferred[at].held.m, now_utc_ms) {
+            self.deferred[at].permitted = true;
+            return true;
+        }
+        self.deferred.remove(at);
+        if version > running {
+            self.refuse_deferred(kind, version, Refusal::Stale);
+        } else if version < running {
+            self.refuse_deferred(kind, version, Refusal::NotNewer);
+        }
+        false
+    }
+
+    /// The second step: what came of the activation `begin_activation` allowed. `Ok` once the
+    /// artifact is active: it raises what runs and queues the `Applied` report. `Err` if it could
+    /// not be made active: it queues a `Failed` report, what runs stays as it was, and (kind,
+    /// version) is not fetched again before `retry_failed` allows it. The report waits for the
+    /// next `poll`, which may be in a later session. `Session::set_running` must then be given
+    /// what `running` says, as `Device` does.
+    ///
+    /// Without a permission the result is not taken: `false` comes back, nothing is reported,
+    /// what runs stays as it was, and a deferred apply goes on waiting. So a shell that finds
+    /// it cannot activate one, its body lost say, asks first and then says that it failed.
+    ///
+    /// What runs never goes down. If something newer was reported applied since the permission,
+    /// `Ok` is reported and what runs stays the newer. Something newer offered since is fetched
+    /// after the result, whichever it is; anything offered that is no newer than what now runs is
+    /// not fetched.
+    #[must_use = "false means that the result was not taken"]
+    pub fn finish_activation(
+        &mut self,
+        kind: ArtifactKind,
+        version: u32,
+        result: Result<(), Reason>,
+    ) -> bool {
         let Some(at) = self
-            .deferred
-            .iter()
-            .position(|d| d.m.kind == kind && d.m.version == version)
+            .deferred_at(kind, version)
+            .filter(|at| self.deferred[*at].permitted)
         else {
             return false;
         };
-        let held = self.deferred.remove(at);
-        if outcome == Outcome::Applied && is_stale(&held.m, now_utc_ms) {
-            self.refuse_deferred(kind, version, Refusal::Stale);
-            return false;
+        self.deferred.remove(at);
+        match result {
+            Ok(()) => {
+                self.raise(kind, version);
+                self.reports.push(applied(kind, version));
+            }
+            Err(reason) => {
+                self.note_failure(kind, version);
+                self.reports
+                    .push(report(kind, version, Outcome::Failed, reason as u32));
+            }
         }
-        match outcome {
-            Outcome::Applied => self.raise(kind, version),
-            _ => self.note_failure(kind, version),
-        }
-        self.reports
-            .push(report(kind, version, outcome, reason as u32));
         true
     }
 
-    /// Whether (`kind`, `version`) is a deferred apply waiting on `finish`.
-    pub fn is_deferred(&self, kind: ArtifactKind, version: u32) -> bool {
+    fn deferred_at(&self, kind: ArtifactKind, version: u32) -> Option<usize> {
         self.deferred
             .iter()
-            .any(|d| d.m.kind == kind && d.m.version == version)
+            .position(|d| d.held.m.kind == kind && d.held.m.version == version)
+    }
+
+    /// Whether (`kind`, `version`) is a deferred apply: waiting on `begin_activation`, or on the
+    /// result that `finish_activation` takes.
+    pub fn is_deferred(&self, kind: ArtifactKind, version: u32) -> bool {
+        self.deferred_at(kind, version).is_some()
+    }
+
+    /// Whether the shell may be making (`kind`, `version`) active now.
+    fn is_permitted(&self, kind: ArtifactKind, version: u32) -> bool {
+        self.deferred_at(kind, version)
+            .is_some_and(|at| self.deferred[at].permitted)
     }
 
     /// An artifact the shell applied outside a live deferral, such as firmware that passed its
-    /// probation after a reboot (`deferred` is RAM only, so `finish` cannot know it). Raises
-    /// what runs and queues the `Applied` report for the next `poll`. The shell must also call
-    /// `Session::set_running`.
+    /// probation after a reboot (`deferred` is RAM only, so `finish_activation` cannot know it).
+    /// Raises what runs and queues the `Applied` report for the next `poll`. The shell must also
+    /// call `Session::set_running`.
     pub fn report_applied(&mut self, kind: ArtifactKind, version: u32) {
         self.raise(kind, version);
         self.reports.push(applied(kind, version));
@@ -656,11 +738,21 @@ impl Control {
         self.fail(kind, version, reason, now_utc_ms);
     }
 
-    /// What runs never goes down.
+    /// What runs never goes down. What is offered was judged against what ran before, so any of it
+    /// that is no newer than what runs now (a pin cleared back to an older version, say) is
+    /// withdrawn: fetched, it would replace the newer.
     fn raise(&mut self, kind: ArtifactKind, version: u32) {
-        if kind != ArtifactKind::Trust {
-            let r = &mut self.running[kind.index()];
-            *r = (*r).max(version);
+        if kind == ArtifactKind::Trust {
+            return;
+        }
+        let running = self.running[kind.index()].max(version);
+        self.running[kind.index()] = running;
+        self.offered[kind.index()].take_if(|o| o.m.version <= running);
+        if let Some(d) = &self.current
+            && d.m.kind == kind
+            && d.m.version <= running
+        {
+            self.drop_download();
         }
     }
 
@@ -684,7 +776,10 @@ impl Control {
                 Event::Applied(kind, version)
             }
             ApplyResult::Deferred => {
-                self.deferred.push(done);
+                self.deferred.push(Deferred {
+                    held: done,
+                    permitted: false,
+                });
                 Event::None
             }
             ApplyResult::Failed => {

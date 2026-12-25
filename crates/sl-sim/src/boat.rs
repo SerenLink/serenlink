@@ -8,7 +8,7 @@ use sl_core::mem_storage::MemStorage;
 use sl_core::recorder::{RecorderConfig, Restart, Sealed};
 use sl_core::session::SessionError;
 use sl_core::trust::{OfferError, OpenError};
-use sl_proto::artifact::{ArtifactKind, Outcome, Reason};
+use sl_proto::artifact::{ArtifactKind, Reason};
 use sl_proto::block::Define;
 use sl_proto::compress::Compression;
 use sl_proto::ids::Class;
@@ -220,21 +220,16 @@ impl Boat {
             .partial(kind)
             .filter(|m| m.version == version)
             .cloned();
-        let outcome = match (&held, applied) {
-            (Some(_), true) => (Outcome::Applied, Reason::None),
-            _ => (Outcome::Failed, Reason::Apply),
-        };
         let now = self.mono_ms;
-        if !self
-            .dev_mut()
-            .finish(kind, version, outcome.0, outcome.1, now)
-        {
+        if !self.dev_mut().begin_activation(kind, version, now) {
             return;
         }
-        if let (Some(m), Outcome::Applied) = (held, outcome.0) {
-            self.sink_mut().apply_now(&m);
-            self.dev_mut().set_running(kind, version);
-        }
+        let result = match held {
+            Some(m) if applied && self.sink_mut().apply_now(&m) => Ok(()),
+            _ => Err(Reason::Apply),
+        };
+        let taken = self.dev_mut().finish_activation(kind, version, result);
+        assert!(taken, "{kind:?} {version} was permitted");
     }
 
     /// What a boat runs of each kind, by `ArtifactKind::index`, as its shell would know it

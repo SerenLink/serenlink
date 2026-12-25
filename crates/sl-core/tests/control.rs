@@ -106,13 +106,35 @@ impl Rig {
         )
     }
 
-    fn finish(&mut self, kind: ArtifactKind, version: u32, outcome: Outcome) -> bool {
-        let reason = match outcome {
-            Outcome::Applied => Reason::None,
-            _ => Reason::Apply,
-        };
+    fn begin(&mut self, kind: ArtifactKind, version: u32) -> bool {
         self.control
-            .finish(kind, version, outcome, reason, self.now_utc_ms)
+            .begin_activation(kind, version, self.now_utc_ms)
+    }
+
+    fn finish(&mut self, kind: ArtifactKind, version: u32, result: Result<(), Reason>) -> bool {
+        self.control.finish_activation(kind, version, result)
+    }
+
+    /// Both steps of a deferred apply, the shell making `signed` active in between.
+    fn activate(&mut self, signed: &[u8]) {
+        let m = said(signed);
+        assert!(self.begin(m.kind, m.version));
+        assert!(self.sink.apply_now(&m));
+        assert!(self.finish(m.kind, m.version, Ok(())));
+    }
+
+    fn running(&self, kind: ArtifactKind) -> u32 {
+        self.control.running(kind, self.anchor.active())
+    }
+
+    /// Tables `version` offered alone, fetched and deferred by the sink.
+    fn deferred_tables(&mut self, version: u32) -> Vec<u8> {
+        self.sink.set_defer(true);
+        let t = self.release(Tables, version, body(100, 1));
+        self.offer(vec![t.clone()]);
+        assert!(reports(&self.pump()).is_empty());
+        assert!(self.control.is_deferred(Tables, version));
+        t
     }
 
     /// The server's answer to `f`.
@@ -325,8 +347,7 @@ fn a_complete_partial_deferred_before_a_reboot_is_deferred_again() {
     assert!(r.control.is_deferred(Tables, 2));
     assert!(r.sink.applied().is_empty());
 
-    assert!(r.finish(Tables, 2, Outcome::Applied));
-    assert!(r.sink.apply_now(&said(&t)));
+    r.activate(&t);
     assert_eq!(
         reports(&r.poll()),
         vec![rep(Tables, 2, Outcome::Applied, Reason::None)]
@@ -739,7 +760,7 @@ fn a_store_that_revokes_a_signer_drops_its_download_and_its_deferred_apply() {
     );
     assert!(r.sink.applied().is_empty());
 
-    // A deferred apply is discarded, so the shell's `finish` makes nothing active.
+    // A deferred apply is discarded, so the shell makes nothing active.
     let mut r = Rig::new();
     r.sink.set_defer(true);
     let t = r.release(Firmware, 2, body(100, 2));
@@ -757,7 +778,7 @@ fn a_store_that_revokes_a_signer_drops_its_download_and_its_deferred_apply() {
         ]
     );
     assert!(!r.control.is_deferred(Firmware, 2));
-    assert!(!r.finish(Firmware, 2, Outcome::Applied));
+    assert!(!r.begin(Firmware, 2));
     assert_eq!(r.control.running(Firmware, r.anchor.active()), 1);
     assert!(r.poll().is_empty());
 }
@@ -928,7 +949,7 @@ fn a_garbled_trust_store_is_refused_as_malformed() {
 }
 
 #[test]
-fn a_deferred_apply_reports_on_finish() {
+fn a_deferred_apply_reports_once_it_is_active() {
     let mut r = Rig::new();
     r.sink.set_defer(true);
     let t = r.release(Tables, 2, body(100, 1));
@@ -940,22 +961,23 @@ fn a_deferred_apply_reports_on_finish() {
     r.offer(vec![t.clone()]);
     assert!(r.poll().is_empty());
 
-    r.finish(Tables, 2, Outcome::Applied);
-    r.sink.apply_now(&said(&t));
+    r.activate(&t);
     assert_eq!(r.control.running(Tables, r.anchor.active()), 2);
     assert_eq!(
         reports(&r.poll()),
         vec![rep(Tables, 2, Outcome::Applied, Reason::None)]
     );
     // Only once.
-    r.finish(Tables, 2, Outcome::Applied);
+    assert!(!r.finish(Tables, 2, Ok(())));
     assert!(r.poll().is_empty());
 }
 
 #[test]
-fn finish_ignores_what_is_not_deferred() {
+fn neither_step_takes_what_is_not_deferred() {
     let mut r = Rig::new();
-    assert!(!r.finish(Tables, 9, Outcome::Applied));
+    assert!(!r.begin(Tables, 9));
+    assert!(!r.finish(Tables, 9, Ok(())));
+    assert!(!r.finish(Tables, 9, Err(Reason::Apply)));
     assert!(r.poll().is_empty());
     assert_eq!(r.control.running(Tables, r.anchor.active()), 1);
 }
@@ -971,8 +993,11 @@ fn a_deferred_apply_survives_a_disconnect() {
     // Offered again while still deferred: the deferral, not the version, keeps it unfetched.
     r.offer(vec![t.clone()]);
     assert!(r.poll().is_empty());
-    assert!(r.finish(Tables, 2, Outcome::Applied));
-    r.sink.apply_now(&said(&t));
+    // So does the permission: the link drops again between the two steps.
+    assert!(r.begin(Tables, 2));
+    assert!(r.sink.apply_now(&said(&t)));
+    r.control.on_disconnected();
+    assert!(r.finish(Tables, 2, Ok(())));
     r.control.on_disconnected();
     r.offer(vec![t]);
     let out = r.poll();
@@ -981,6 +1006,169 @@ fn a_deferred_apply_survives_a_disconnect() {
         reports(&out),
         vec![rep(Tables, 2, Outcome::Applied, Reason::None)]
     );
+}
+
+#[test]
+fn a_permission_reports_nothing_and_changes_nothing_that_runs() {
+    let mut r = Rig::new();
+    let t = r.deferred_tables(2);
+    assert!(r.begin(Tables, 2));
+    r.offer(vec![t]);
+    assert!(r.poll().is_empty());
+    assert_eq!(r.running(Tables), 1);
+    assert!(r.control.is_deferred(Tables, 2));
+
+    assert!(r.finish(Tables, 2, Ok(())));
+    assert_eq!(r.running(Tables), 2);
+    assert_eq!(
+        reports(&r.poll()),
+        vec![rep(Tables, 2, Outcome::Applied, Reason::None)]
+    );
+}
+
+#[test]
+fn a_result_without_a_permission_is_not_taken() {
+    let mut r = Rig::new();
+    let t = r.deferred_tables(2);
+    assert!(!r.finish(Tables, 2, Ok(())));
+    assert!(!r.finish(Tables, 2, Err(Reason::Apply)));
+    assert_eq!(r.running(Tables), 1);
+    assert!(r.poll().is_empty());
+    // It goes on waiting.
+    r.activate(&t);
+    assert_eq!(r.running(Tables), 2);
+}
+
+#[test]
+fn what_is_being_made_active_is_not_refused() {
+    let mut r = Rig::new();
+    let t = r.deferred_tables(2);
+    assert!(r.begin(Tables, 2));
+    // It goes stale, and a new trust store drops the key that signed it.
+    r.now_utc_ms = Some(FRESH_UNTIL_MS + 1);
+    let next = sign_store(&store_of(2, &[OTHER]), &[RELEASE, OTHER]);
+    r.anchor.offer(&mut r.storage, &next).unwrap();
+    r.offer(vec![t.clone()]);
+    assert!(r.poll().is_empty());
+    assert!(r.finish(Tables, 2, Ok(())));
+    r.offer(vec![t]);
+    assert_eq!(
+        reports(&r.pump()),
+        vec![rep(Tables, 2, Outcome::Applied, Reason::None)]
+    );
+}
+
+#[test]
+fn an_activation_put_off_is_judged_afresh_when_asked_again() {
+    // Nothing changed.
+    let mut r = Rig::new();
+    let t = r.deferred_tables(2);
+    assert!(r.begin(Tables, 2));
+    r.activate(&t);
+
+    // It went stale, with the link up and down.
+    for connected in [true, false] {
+        let mut r = Rig::new();
+        r.deferred_tables(2);
+        assert!(r.begin(Tables, 2));
+        if !connected {
+            r.control.on_disconnected();
+        }
+        r.now_utc_ms = Some(FRESH_UNTIL_MS + 1);
+        assert!(!r.begin(Tables, 2));
+        assert!(!r.finish(Tables, 2, Ok(())));
+        assert_eq!(
+            reports(&r.poll()),
+            vec![refused(Tables, 2, Refusal::Stale)],
+            "{connected}"
+        );
+    }
+
+    // A new trust store dropped the key that signed it.
+    let mut r = Rig::new();
+    let t = r.deferred_tables(2);
+    assert!(r.begin(Tables, 2));
+    let next = sign_store(&store_of(2, &[OTHER]), &[RELEASE, OTHER]);
+    r.anchor.offer(&mut r.storage, &next).unwrap();
+    r.offer(vec![t]);
+    assert!(!r.begin(Tables, 2));
+    assert_eq!(
+        reports(&r.poll()),
+        vec![refused(Tables, 2, Refusal::ThresholdNotMet)]
+    );
+}
+
+#[test]
+fn something_newer_offered_during_an_activation_is_fetched_after_its_result() {
+    for (result, runs) in [(Ok(()), 2), (Err(Reason::Apply), 1)] {
+        let mut r = Rig::new();
+        r.deferred_tables(2);
+        assert!(r.begin(Tables, 2));
+        let v3 = r.release(Tables, 3, body(100, 2));
+        r.offer(vec![v3]);
+        assert!(r.poll().is_empty());
+        assert!(r.finish(Tables, 2, result));
+        assert_eq!(r.running(Tables), runs);
+        r.sink.set_defer(false);
+        assert_eq!(fetches(&r.pump())[0].version, 3);
+        assert_eq!(r.running(Tables), 3);
+    }
+}
+
+#[test]
+fn something_older_offered_during_an_activation_is_never_fetched_after_it() {
+    let mut r = Rig::new();
+    r.deferred_tables(3);
+    assert!(r.begin(Tables, 3));
+    // A pin cleared back to an older version, which is still newer than what runs.
+    let v2 = r.release(Tables, 2, body(100, 2));
+    r.offer(vec![v2]);
+    assert!(r.finish(Tables, 3, Ok(())));
+    r.sink.set_defer(false);
+    assert_eq!(
+        r.pump(),
+        [Envelope::of(Body::Report(rep(
+            Tables,
+            3,
+            Outcome::Applied,
+            Reason::None
+        )))]
+    );
+    assert!(r.sink.applied().is_empty());
+}
+
+#[test]
+fn what_runs_stays_the_newest_reported_applied() {
+    // Before the permission: what is older is refused, and what runs already is dropped.
+    for (reported, refusal) in [(3, Some(refused(Tables, 2, Refusal::NotNewer))), (2, None)] {
+        let mut r = Rig::new();
+        r.deferred_tables(2);
+        r.control.report_applied(Tables, reported);
+        r.poll();
+        assert!(!r.begin(Tables, 2));
+        assert!(!r.control.is_deferred(Tables, 2));
+        assert_eq!(reports(&r.poll()), Vec::from_iter(refusal));
+        assert_eq!(r.running(Tables), reported);
+    }
+
+    // Between the permission and the result.
+    let mut r = Rig::new();
+    r.deferred_tables(2);
+    assert!(r.begin(Tables, 2));
+    r.control.report_applied(Tables, 3);
+    assert!(r.finish(Tables, 2, Ok(())));
+    assert_eq!(r.running(Tables), 3);
+
+    // Nor is something older than it, offered before, fetched if the activation fails.
+    let mut r = Rig::new();
+    r.deferred_tables(2);
+    assert!(r.begin(Tables, 2));
+    let v3 = r.release(Tables, 3, body(100, 2));
+    r.offer(vec![v3]);
+    r.control.report_applied(Tables, 4);
+    assert!(r.finish(Tables, 2, Err(Reason::Apply)));
+    assert!(fetches(&r.pump()).is_empty());
+    assert_eq!(r.running(Tables), 4);
 }
 
 #[test]
@@ -995,13 +1183,12 @@ fn a_deferred_kind_is_not_fetched_again_until_finished() {
     assert!(fetches(&r.poll()).is_empty());
 
     r.sink.set_defer(false);
-    r.finish(Tables, 2, Outcome::Applied);
-    r.sink.apply_now(&said(&v2));
+    r.activate(&v2);
     let out = r.pump();
     assert_eq!(fetches(&out)[0].version, 3);
     assert_eq!(r.control.running(Tables, r.anchor.active()), 3);
-    // A late finish of an older version never lowers it.
-    r.finish(Tables, 2, Outcome::Applied);
+    // A late word on an older version never lowers it.
+    assert!(!r.finish(Tables, 2, Ok(())));
     assert_eq!(r.control.running(Tables, r.anchor.active()), 3);
 }
 
@@ -1012,7 +1199,9 @@ fn a_deferred_failure_is_not_retried_this_session() {
     let t = r.release(Tables, 2, body(100, 1));
     r.offer(vec![t.clone()]);
     r.pump();
-    r.finish(Tables, 2, Outcome::Failed);
+    assert!(r.begin(Tables, 2));
+    assert!(r.finish(Tables, 2, Err(Reason::Apply)));
+    assert_eq!(r.running(Tables), 1);
     r.offer(vec![t]);
     let out = r.poll();
     assert!(fetches(&out).is_empty());
@@ -1023,7 +1212,7 @@ fn a_deferred_failure_is_not_retried_this_session() {
 }
 
 #[test]
-fn report_applied_covers_what_finish_cannot() {
+fn report_applied_covers_what_finish_activation_cannot() {
     let mut r = Rig::new();
     r.control.report_applied(Firmware, 5);
     assert_eq!(r.control.running(Firmware, r.anchor.active()), 5);
@@ -1038,7 +1227,23 @@ fn report_applied_covers_what_finish_cannot() {
 }
 
 #[test]
-fn report_failed_covers_what_finish_cannot() {
+fn what_is_offered_is_withdrawn_once_something_newer_is_reported_applied() {
+    let mut r = Rig::new();
+    let t = r.release(Tables, 2, body(40 * 1024, 1));
+    let c = r.release(Configuration, 2, body(40 * 1024, 2));
+    r.offer(vec![t, c]);
+    // One is being downloaded, and the other is still to be fetched.
+    let f = fetches(&r.poll()).remove(0);
+    r.control.report_applied(Tables, 3);
+    r.control.report_applied(Configuration, 3);
+    let chunk = r.answer(&f);
+    assert_eq!(r.chunk(chunk), Event::None);
+    assert!(fetches(&r.pump()).is_empty());
+    assert!(r.sink.applied().is_empty());
+}
+
+#[test]
+fn report_failed_covers_what_finish_activation_cannot() {
     let mut r = Rig::new();
     r.control.report_failed(Firmware, 5, Reason::Apply, None);
     assert_eq!(r.control.running(Firmware, r.anchor.active()), 1);
@@ -1268,7 +1473,7 @@ fn a_deferred_apply_refused_offline_is_reported_once_in_the_next_session() {
     r.pump();
     r.control.on_disconnected();
     r.now_utc_ms = Some(FRESH_UNTIL_MS + 1);
-    assert!(!r.finish(Tables, 2, Outcome::Applied));
+    assert!(!r.begin(Tables, 2));
     r.offer(vec![t]);
     let out = r.pump();
     assert_eq!(reports(&out), vec![refused(Tables, 2, Refusal::Stale)]);
@@ -1338,7 +1543,8 @@ fn a_deferred_apply_that_failed_is_tried_again_in_an_update_only_session() {
     let t = r.release(Tables, 2, body(100, 1));
     r.offer(vec![t]);
     r.pump();
-    assert!(r.finish(Tables, 2, Outcome::Failed));
+    assert!(r.begin(Tables, 2));
+    assert!(r.finish(Tables, 2, Err(Reason::Apply)));
     assert_eq!(reports(&r.poll_update_only(0)).len(), 1);
     assert!(r.poll_update_only(5 * MINUTE_MS - 1).is_empty());
     assert_eq!(fetches(&r.poll_update_only(5 * MINUTE_MS)).len(), 1);

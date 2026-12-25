@@ -9,7 +9,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use sl_proto::artifact::{ArtifactKind, Outcome, Reason};
+use sl_proto::artifact::{ArtifactKind, Reason};
 use sl_proto::auth::{KeySigner, Signer};
 use sl_proto::block::{Define, Entry, TimeAnchor};
 use sl_proto::compress::Compression;
@@ -329,18 +329,28 @@ impl<S: Storage, K: ArtifactSink> Device<S, K> {
         Ok(())
     }
 
-    /// `Control::finish`: the shell's word on a deferred apply, given before it makes the
-    /// artifact active, which it does only if this returns `true`.
-    pub fn finish(
+    /// `Control::begin_activation`: whether the shell may make a deferred apply active. It does so
+    /// only if this returns `true`, and then gives `finish_activation` the result.
+    #[must_use = "the artifact may be made active only if this is true"]
+    pub fn begin_activation(&mut self, kind: ArtifactKind, version: u32, now_ms: u64) -> bool {
+        let utc = self.now_utc_ms(now_ms);
+        self.control.begin_activation(kind, version, utc)
+    }
+
+    /// `Control::finish_activation`: what came of the activation that `begin_activation` allowed.
+    /// The next Hello names what then runs, so the shell need not call `set_running`.
+    #[must_use = "false means that the result was not taken"]
+    pub fn finish_activation(
         &mut self,
         kind: ArtifactKind,
         version: u32,
-        outcome: Outcome,
-        reason: Reason,
-        now_ms: u64,
+        result: Result<(), Reason>,
     ) -> bool {
-        let utc = self.now_utc_ms(now_ms);
-        self.control.finish(kind, version, outcome, reason, utc)
+        let taken = self.control.finish_activation(kind, version, result);
+        if taken && result.is_ok() {
+            self.session.set_running(kind, self.running(kind));
+        }
+        taken
     }
 
     /// What the Hello names for `kind` from now on.

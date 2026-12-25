@@ -16,8 +16,8 @@ pub enum SinkError {
 pub enum ApplyResult {
     Applied,
     /// Verified and held, but the device's own gates (underway, anchor watch, the user's window)
-    /// say not now. Once they open, the shell calls `Control::finish` and makes it active only if
-    /// that returns `true`.
+    /// say not now. Once they open, the shell calls `Control::begin_activation`, makes it active
+    /// only if that returns `true`, and then calls `Control::finish_activation`.
     Deferred,
     Failed,
 }
