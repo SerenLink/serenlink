@@ -1,0 +1,21 @@
+--- a/crates/sl-core/src/control.rs
++++ b/crates/sl-core/src/control.rs
+@@ -118,7 +118,8 @@
+ 
+ /// Whether `m` is past its `fresh_until`: `Manifest::open`'s rule, for one already verified.
+ fn is_stale(m: &Manifest, now_utc_ms: Option<u64>) -> bool {
+-    matches!((now_utc_ms, m.fresh_until_ms), (Some(now), Some(fresh)) if now > fresh)
++    let _ = (m, now_utc_ms);
++    false
+ }
+ 
+ /// What a signed manifest says, not believed: only to tell which (kind, version) it is about.
+@@ -214,7 +215,7 @@
+         trust: &TrustStore,
+         now_utc_ms: Option<u64>,
+     ) -> Result<Manifest, Refusal> {
+-        let m = Manifest::open(signed, trust, &self.hardware_id, None, now_utc_ms)?;
++        let m = Manifest::open(signed, trust, &self.hardware_id, None, now_utc_ms.and(None))?;
+         if m.kind == ArtifactKind::Firmware
+             && !m
+                 .protocol_versions

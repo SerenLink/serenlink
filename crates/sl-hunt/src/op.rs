@@ -629,7 +629,9 @@ pub fn generate(profile: Profile, seed: u64, opts: &GenOptions) -> Scenario {
             12 => Op::ServerRestart,
             13 => Op::SetState {
                 dev,
-                state: [1, 1, 2, 3, 0][rng.gen_range(0..5)],
+                // 4 took the place of a second 1, and a stolen device uploads as an active one
+                // does (spec 5.4): a seed from before it still gives the same uploads.
+                state: [1, 4, 2, 3, 0][rng.gen_range(0..5)],
             },
             14 if n_dev < MAX_DEVICES => {
                 n_dev += 1;

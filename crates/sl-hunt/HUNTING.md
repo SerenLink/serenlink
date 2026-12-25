@@ -102,8 +102,17 @@ $H shrink --profile everything --seed 42 --differential --id DIFF-001
   it takes an Offer, a Chunk or a trust store's failure, forgets one once its store verifies
   it, and the driver expects a refusal the device sends while it is kept; `OfferStuck`
   excuses what the device cannot verify. A genuine `NotNewer` refusal is never expected:
-  the server filters its Offers by the Hello's versions raised by what the device reported
-  applied that session. The oracle checks
+  the server filters its Offers by the Hello's versions raised by what the device reported applied
+  that session. About one manifest in three expires (`fresh_until` in `driver.rs`, by kind and
+  version alone), 30 seconds to 4 minutes of recording after a device's clock starts, and a trust
+  store with its manifest; the rest never do. Only this profile's devices record GNSS anchors, one
+  in the first second they record after each boot and then one a minute, so a device knows the time
+  from then until its next reboot. The harness reckons that time itself, from the anchors it gave.
+  A device that applies an artifact, makes a deferred one active or takes a trust store from a
+  manifest it knew to be stale fails `BadApply`; one that has no time yet may take it (spec 4.5). A
+  refusal as `Stale` is explained only once the device knows the time to be past that
+  `fresh_until`, and `OfferStuck` excuses what it knows to be stale. A store past its own
+  `fresh_until` goes on being used. The oracle checks
   `BadApply` after every op and `OfferStuck` in the heal: there, every device's gates open
   (deferral off, deferred applies finished) before the rounds, and in the last round each
   device is checked right after its own connect and pump: its server's last Offer must be
@@ -119,6 +128,9 @@ $H shrink --profile everything --seed 42 --differential --id DIFF-001
   a storage failure by a power cut on that device. Any other is `UnexpectedAlert`.
   In every profile `Alert::RevokedDevice` is explained only while a `SetState` has that device
   id revoked.
+  `SetState` (`identity`, `everything` and `gateway`) draws all five states. The oracle holds each
+  answer of the server, as it is emitted, against the state the registry has then, by the table
+  of spec 5.4 (`WrongState`).
   `storage`, `byzantine` and `everything` also hold the faults of protocol 2 (tests in
   `tests/protocol2.rs`). `DamageFrame` takes the next good frame in the up queue, one that waits
   there or else the first to come. `Envelope` flips a bit in it and leaves the check, as damage
@@ -167,6 +179,10 @@ $H shrink --profile everything --seed 42 --differential --id DIFF-001
   Since `DamageFrame` and the four after it, a seed of `storage`, `byzantine` or `everything` in
   an older finding or run no longer gives the scenario it did. Check out the commit it was found
   on, or use the shrunk scenario; that is why a finding keeps its scenario and not its seed.
+  `SetState` drew `Active` twice as often before it drew `Stolen`. The two take data alike, so an
+  older seed of `identity`, `everything` or `gateway` keeps its ops but for that state, and its
+  uploads. An older seed of `control` keeps its ops, and runs them with anchors and artifacts that
+  expire.
 - `run` prints one line per failing seed and a summary: each signature, its seed count and
   share, and its first seed. A signature is `<Invariant>:<OpKind>`, where OpKind is the op after
   which the failure showed (`Heal` for the end-of-run check).
@@ -191,8 +207,9 @@ $H shrink --profile everything --seed 42 --differential --id DIFF-001
 | `Panic` | something panicked; the detail is the message |
 | `Livelock` | one pump exchanged messages 10 000 times without going quiet |
 | `ImpostorAccepted` | a device whose current connection is an impostor's (`Relay`, `ForgedServer`) is past `AwaitChallenge`: it took a server that never proved its identity on that channel |
-| `BadApply` | a device's sink applied something that does not verify under the trust store it held before or after the op (a forged signature, another device's configuration), is not newer than the last apply of its kind, was never published, or has another body than the one published; or its trust anchor holds a store that is neither the baseline nor one published, or older than the one it held |
-| `OfferStuck` | in the heal's last round, a device connected and active was last offered something other than the driver's ops say, or does not run, of some kind, the version that Offer holds, and has not deferred that apply |
+| `BadApply` | a device's sink applied something that does not verify under the trust store it held before or after the op (a forged signature, another device's configuration), is not newer than the last apply of its kind, was never published, or has another body than the one published; or its trust anchor holds a store that is neither the baseline nor one published, or older than the one it held; or it installed something it knew to be past its `fresh_until` |
+| `OfferStuck` | in the heal's last round, a device connected and active was last offered something other than the driver's ops say, or does not run, of some kind, the version that Offer holds, and has not deferred that apply and does not know it to be stale |
+| `WrongState` | the server did not treat a device as its state asks (spec 5.4). It told a revoked device more than its Challenge; closed the session of another at a good Auth, with no alert that says why (not judged once `CommitFail` or `GatewayCrash` has run: a gateway may then load the device again); named another state in its Welcome (but `Hold` for an `Active` device after an `EpochFight` alert); gave credit to, or did not close on a frame from, a device whose state or session takes no data; or welcomed one whose state does without credit for a class that has nothing in quarantine |
 | `CreditClose` | in an honest scenario (`driver::honest`: only `Record`, `Flush`, `Connect`, `Deliver`, `Pump`, `Cut`, `JumpClock`, `Backup`, `CommitDelay`, `SlowRead`), the server closed a session in answer to a frame: it lost count of a device's credit |
 
 "Declared" means a `Gap` record stored on the server, from that device id, names the class and a

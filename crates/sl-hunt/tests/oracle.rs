@@ -1,7 +1,8 @@
 //! Each invariant fires on a hand-built bad snapshot, and stays quiet on a good one.
 use sl_core::session::Phase;
 use sl_hunt::device::SealRec;
-use sl_hunt::oracle::{DeviceView, Event, Invariant, Oracle, Snapshot};
+use sl_hunt::oracle::{Answer, DeviceView, Event, Heard, Invariant, Oracle, Said, Snapshot};
+use sl_proto::wire::DeviceState;
 use sl_server_core::types::Alert;
 
 const DEV: [u8; 16] = [1; 16];
@@ -43,6 +44,7 @@ fn snap(ledger: &[SealRec], held: &[SealRec], stored: &[u8]) -> Snapshot {
         impostor: false,
         impostor_anchors: 0,
         applied: Vec::new(),
+        installs: Vec::new(),
         trust: sl_server_core::test_identity::trust(),
     });
     s
@@ -238,8 +240,141 @@ fn alerts_fail_only_a_quiet_scenario() {
 fn state(revoked: bool) -> Event {
     Event::State {
         device_id: DEV,
-        revoked,
+        state: if revoked {
+            DeviceState::Revoked
+        } else {
+            DeviceState::Active
+        },
     }
+}
+
+/// The server's answer on session 1.
+fn answer(heard: Heard, said: &[Said], closed: bool) -> Event {
+    Event::Answer(Answer {
+        device_id: DEV,
+        sid: 1,
+        heard,
+        said: said.to_vec(),
+        closed,
+        alerted: false,
+        quarantined: [false; 3],
+    })
+}
+
+const CREDITS: [Said; 3] = [Said::Credit(0), Said::Credit(1), Said::Credit(2)];
+
+fn welcome(state: DeviceState, credits: &[Said]) -> Event {
+    let mut said = vec![Said::Welcome(state as i32)];
+    said.extend_from_slice(credits);
+    answer(Heard::Auth, &said, false)
+}
+
+/// What `events` fail on a device the registry holds as `state`, if anything.
+fn in_state(state: DeviceState, events: &[Event]) -> Option<Invariant> {
+    let mut all = vec![Event::State {
+        device_id: DEV,
+        state,
+    }];
+    all.extend_from_slice(events);
+    let seen = Oracle::new().observe(0, "Test", &snap(&[], &[], &[]), &all);
+    seen.err().map(|f| f.invariant)
+}
+
+const WRONG: Option<Invariant> = Some(Invariant::WrongState);
+
+/// Spec 5.4: a revoked device is refused at its Auth, and told nothing.
+#[test]
+fn a_revoked_device_is_told_nothing_after_its_challenge() {
+    use DeviceState::Revoked;
+    let refused = answer(Heard::Auth, &[], true);
+    assert_eq!(in_state(Revoked, &[refused]), None);
+    let challenged = answer(Heard::Other, &[Said::Challenge], false);
+    assert_eq!(in_state(Revoked, &[challenged]), None);
+    for said in [
+        Said::Welcome(Revoked as i32),
+        Said::UpdateRequired,
+        Said::Credit(0),
+        Said::Other,
+    ] {
+        let told = answer(Heard::Auth, &[said], false);
+        assert_eq!(in_state(Revoked, &[told]), WRONG, "{said:?}");
+        let later = answer(Heard::Nothing, &[said], false);
+        assert_eq!(in_state(Revoked, &[later]), WRONG, "{said:?}");
+    }
+}
+
+/// Spec 5.4: `Unclaimed` and `Hold` have a session with the control lane only.
+#[test]
+fn a_state_that_takes_no_data_is_welcomed_without_credit_and_its_frames_close_the_session() {
+    for state in [DeviceState::Unclaimed, DeviceState::Hold] {
+        assert_eq!(in_state(state, &[welcome(state, &[])]), None);
+        assert_eq!(in_state(state, &[welcome(state, &CREDITS[..1])]), WRONG);
+        let later = answer(Heard::Nothing, &CREDITS[2..], false);
+        assert_eq!(in_state(state, &[welcome(state, &[]), later]), WRONG);
+        for (closed, verdict) in [(true, None), (false, WRONG)] {
+            let frame = answer(Heard::Frame, &[], closed);
+            assert_eq!(in_state(state, &[welcome(state, &[]), frame]), verdict);
+        }
+        // Refused, though the spec gives it a session.
+        assert_eq!(in_state(state, &[answer(Heard::Auth, &[], true)]), WRONG);
+    }
+}
+
+/// Spec 5.4: `Active` and `Stolen` have credit in every class.
+#[test]
+fn a_state_that_takes_data_is_welcomed_with_every_class_of_credit() {
+    for state in [DeviceState::Active, DeviceState::Stolen] {
+        assert_eq!(in_state(state, &[welcome(state, &CREDITS)]), None);
+        assert_eq!(in_state(state, &[welcome(state, &CREDITS[1..])]), WRONG);
+        assert_eq!(in_state(state, &[answer(Heard::Auth, &[], true)]), WRONG);
+        let frame = answer(Heard::Frame, &[], false);
+        assert_eq!(in_state(state, &[welcome(state, &CREDITS), frame]), None);
+    }
+    // One that speaks no version still served may only update.
+    let old = answer(Heard::Auth, &[Said::UpdateRequired, Said::Other], false);
+    let frame = answer(Heard::Frame, &[], false);
+    let active = DeviceState::Active;
+    assert_eq!(in_state(active, std::slice::from_ref(&old)), None);
+    assert_eq!(in_state(active, &[old, frame]), WRONG);
+}
+
+#[test]
+fn a_welcome_names_the_state_the_registry_holds() {
+    use DeviceState::{Active, Hold, Stolen};
+    assert_eq!(in_state(Stolen, &[welcome(Active, &CREDITS)]), WRONG);
+    assert_eq!(in_state(Hold, &[welcome(Active, &CREDITS)]), WRONG);
+    assert_eq!(in_state(Active, &[welcome(Hold, &[])]), WRONG);
+    // The server itself moves a device that fights over its epoch to `Hold`.
+    let fight = Event::Fight { device_id: DEV };
+    let held = [fight.clone(), welcome(Hold, &[])];
+    assert_eq!(in_state(Active, &held), None);
+    assert_eq!(in_state(Active, &[fight, welcome(Hold, &CREDITS)]), WRONG);
+}
+
+/// What excuses a refused Auth, or a class with no credit.
+#[test]
+fn a_refusal_or_a_missing_credit_may_have_its_reason() {
+    let with = |change: fn(&mut Answer), event: Event| {
+        let Event::Answer(mut a) = event else {
+            unreachable!()
+        };
+        change(&mut a);
+        Event::Answer(a)
+    };
+    let active = DeviceState::Active;
+    let refused = || answer(Heard::Auth, &[], true);
+    let alerted = with(|a| a.alerted = true, refused());
+    assert_eq!(in_state(active, &[alerted]), None);
+    assert_eq!(in_state(active, &[Event::CommitFault, refused()]), None);
+    // A second Auth in a session is out of its turn.
+    let again = [welcome(active, &CREDITS), refused()];
+    assert_eq!(in_state(active, &again), None);
+    // Its quarantine may be full.
+    let full = with(
+        |a| a.quarantined = [true, false, false],
+        welcome(active, &CREDITS[1..]),
+    );
+    assert_eq!(in_state(active, &[full]), None);
 }
 
 #[test]

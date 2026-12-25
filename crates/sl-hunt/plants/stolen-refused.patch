@@ -1,0 +1,22 @@
+--- a/crates/sl-sim/src/refserver.rs
++++ b/crates/sl-sim/src/refserver.rs
+@@ -724,7 +724,7 @@
+         }
+ 
+         // Only now is anything said about the device, for only now is it known who asks.
+-        if rec.state == DeviceState::Revoked {
++        if matches!(rec.state, DeviceState::Revoked | DeviceState::Stolen) {
+             self.alerts.push(Alert::RevokedDevice(device));
+             return Reply::close();
+         }
+--- a/crates/sl-server-core/src/machine.rs
++++ b/crates/sl-server-core/src/machine.rs
+@@ -1216,7 +1216,7 @@
+             return self.close(sid);
+         }
+         // Only a device that proved itself is told apart from an unknown one.
+-        if dev.state == DeviceState::Revoked {
++        if matches!(dev.state, DeviceState::Revoked | DeviceState::Stolen) {
+             self.out.push(Output::Alert(Alert::RevokedDevice(device)));
+             return self.close(sid);
+         }

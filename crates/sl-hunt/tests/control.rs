@@ -5,13 +5,15 @@ use sl_hunt::device::HOSTNAME;
 use sl_hunt::differential::{Comparison, differential};
 use sl_hunt::driver::{Driver, Sent, Target, run_on};
 use sl_hunt::op::{Dir, GenOptions, Op, Op::*, Profile, Scenario, generate};
-use sl_hunt::oracle::{DeviceView, Event, Invariant, Oracle, Snapshot};
+use sl_hunt::oracle::{DeviceView, Event, Install, Invariant, Oracle, Snapshot};
 use sl_proto::artifact::{ArtifactKind, Outcome, Reason};
 use sl_proto::manifest::Manifest;
 use sl_proto::refusal::Refusal;
 use sl_proto::trust::TrustStore;
 use sl_proto::wire::{Body, Envelope};
 use sl_server_core::test_identity::{self, RELEASE_SEED, ROGUE_SEED};
+use sl_sim::refserver::Alert;
+use sl_sim::server::ProtocolServer;
 
 /// How many Chunks the server sent device `dev`.
 fn chunks_sent(d: &Driver, dev: usize) -> usize {
@@ -530,6 +532,7 @@ fn view(applied: Vec<(Manifest, [u8; 32])>, trust: TrustStore) -> Snapshot {
             impostor: false,
             impostor_anchors: 0,
             applied,
+            installs: Vec::new(),
             trust,
         }],
         ..Snapshot::default()
@@ -670,6 +673,50 @@ fn bad_apply_fires_on_a_trust_store_never_published_or_older() {
     );
     let back = o.observe(1, "Test", &view(Vec::new(), baseline), &[]);
     assert_eq!(back.err().map(|f| f.invariant), Some(Invariant::BadApply));
+}
+
+/// Spec 4.5: what is past its `fresh_until`, by the device's own GNSS time, is not applied.
+#[test]
+fn bad_apply_fires_on_an_artifact_known_to_be_stale() {
+    let (forever, sha) = firmware(2, b"two");
+    let m = Manifest {
+        fresh_until_ms: Some(1_000),
+        ..forever
+    };
+    let at = |utc_ms: Option<u64>| {
+        let mut snap = view(vec![(m.clone(), sha)], test_identity::trust());
+        snap.devices[0].installs = vec![Install {
+            kind: m.kind,
+            version: m.version,
+            utc_ms,
+        }];
+        verdict(&[published(&m)], &snap)
+    };
+    assert_eq!(at(None), None, "no anchor says what time it is");
+    assert_eq!(at(Some(1_000)), None);
+    assert_eq!(at(Some(1_001)), Some(Invariant::BadApply));
+}
+
+/// What the profile publishes expires while its devices run: some of it is refused as stale, on
+/// arrival or when the gates open on it, and nothing else is refused so.
+#[test]
+fn some_artifacts_of_the_control_profile_expire() {
+    let stale = u32::from(Refusal::Stale.code());
+    let mut refused = 0;
+    for seed in 0..20 {
+        let s = generate(Profile::Control, seed, &GenOptions::default());
+        let mut d = Driver::new(s.devices, s.capacity, s.zstd);
+        d.expect(&s);
+        for (i, op) in s.ops.iter().enumerate() {
+            d.op_step(i, op).unwrap_or_else(|f| panic!("{f}"));
+        }
+        let alerts = ProtocolServer::alerts(&d.server);
+        refused += alerts
+            .iter()
+            .filter(|a| matches!(a, Alert::Artifact { reason, .. } if *reason == stale))
+            .count();
+    }
+    assert!(refused > 0);
 }
 
 /// A control-lane failure shrinks to its ops, and the printed test names them as Rust.

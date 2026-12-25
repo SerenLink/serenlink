@@ -1,0 +1,27 @@
+--- a/crates/sl-server-core/src/machine.rs
++++ b/crates/sl-server-core/src/machine.rs
+@@ -2055,7 +2055,10 @@
+ 
+ /// Whether the device's state lets it upload. A `Hold` pauses every class alike (spec 5.4).
+ fn takes_data(state: DeviceState) -> bool {
+-    matches!(state, DeviceState::Active | DeviceState::Stolen)
++    matches!(
++        state,
++        DeviceState::Active | DeviceState::Stolen | DeviceState::Hold
++    )
+ }
+ 
+ /// The hardware id in a device certificate. The certificate is the registry's own, so its signature
+--- a/crates/sl-sim/src/refserver.rs
++++ b/crates/sl-sim/src/refserver.rs
+@@ -1084,8 +1084,8 @@
+ /// Whether a device in `state` may upload. It is all classes or none (spec 5.4).
+ fn takes_data(state: DeviceState) -> bool {
+     match state {
+-        DeviceState::Active | DeviceState::Stolen => true,
+-        DeviceState::Unclaimed | DeviceState::Hold | DeviceState::Revoked => false,
++        DeviceState::Active | DeviceState::Stolen | DeviceState::Hold => true,
++        DeviceState::Unclaimed | DeviceState::Revoked => false,
+     }
+ }
+ 
