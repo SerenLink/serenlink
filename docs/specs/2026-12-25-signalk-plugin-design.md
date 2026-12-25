@@ -30,7 +30,8 @@ disk fills, every record the plugin made durable has arrived once, and every los
 
 ## 2. Choices for the owner
 
-Each has a recommendation, and the rest of this document assumes it.
+The owner accepted C1 and C2 as recommended on 2026-12-25. C3 to C5 are open; the rest of this
+document assumes their recommendations.
 
 | # | Choice | Recommendation |
 | --- | --- | --- |
