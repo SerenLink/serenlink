@@ -12,9 +12,9 @@ use sl_core::record::{HEADER_LEN, OVERHEAD, build};
 use sl_core::recorder::{DECLARATION_MAX, Recorder, Restart};
 use sl_core::storage::{Storage, StorageError};
 use sl_core::summary::Summary;
-use sl_proto::block::Block;
+use sl_proto::block::{Block, Entry, Leap, TimeAnchor};
 use sl_proto::ids::Class;
-use sl_proto::record::{Gap, GapReason};
+use sl_proto::record::{AnchorSource, Gap, GapReason};
 use sl_proto::value::{Value, ValueType};
 
 /// `MemStorage` that writes down every append and trim, in order.
@@ -1950,6 +1950,104 @@ fn a_cut_between_two_classes_writes_hides_nothing_of_either() {
             }
         }
         assert_eq!(hidden_before, oldest, "ticking every {tick_ms} ms");
+    }
+}
+
+/// The device is suspended with samples in memory, and the power goes at each byte of the first tick
+/// after it. The blocks from before are written first, dated before, so that a cut between two
+/// classes' writes leaves a gap that holds what the others lost (#232).
+#[test]
+fn a_cut_after_a_jump_of_the_clock_hides_nothing_from_before_it() {
+    // What first tells the recorder of the jump: a tick, a sample, an anchor, an entry or a flush.
+    for first in 0..5 {
+        let mut between = 0;
+        for bytes in 0.. {
+            let (mut log, mut rec) = rig(1 << 20);
+            start(&mut log, &mut rec, 0);
+            let given: Vec<u64> = (1_000..=8_000).step_by(1_000).collect();
+            for &ms in &given {
+                for class in Class::ALL {
+                    rec.sample(class, &speed(), false, ms, Value::F64(ms as f64));
+                }
+                rec.tick(ms, &mut log, &mut vec![]).unwrap();
+            }
+            log.storage_mut().cut_power_after(bytes);
+            let now = 3_600_000;
+            match first {
+                1 => rec.sample(Class::P0, &speed(), false, now, Value::F64(0.5)),
+                2 => rec.anchor(TimeAnchor {
+                    mono_ms: now,
+                    utc_ms: 1_794_487_144_000,
+                    source: AnchorSource::Gnss,
+                    quality: 2,
+                    valid: true,
+                    leap: Leap::None,
+                }),
+                3 => {
+                    let entry = Entry {
+                        mono_ms: now,
+                        ..note("awake")
+                    };
+                    rec.entry(entry).unwrap();
+                }
+                _ => {}
+            }
+            // The cut makes it fail.
+            let _ = if first == 4 {
+                rec.flush(now, &mut log, &mut vec![])
+            } else {
+                rec.tick(now, &mut log, &mut vec![])
+            };
+            let whole = !log.storage().is_dead();
+            let (mut log, mut rec) = restart(log, 2);
+            start(&mut log, &mut rec, 40);
+            let kept = Class::ALL.map(|class| stored(&log, class, 1));
+            between += usize::from(kept[0].len() > kept[2].len());
+            for (class, kept) in Class::ALL.into_iter().zip(&kept) {
+                for ms in &given {
+                    assert!(
+                        kept.contains(ms) || told(&log, 1, *ms),
+                        "case {first}, cut after {bytes}: {class:?} lost {ms}"
+                    );
+                }
+            }
+            if whole {
+                break;
+            }
+        }
+        assert!(between > 0, "no cut fell between two classes");
+    }
+}
+
+/// The outage before this boot could not be declared yet when the clock jumped. The declaration is
+/// dated before the jump as well: it is written before the blocks that waited for it.
+#[test]
+fn an_outage_declared_after_a_jump_is_dated_before_it() {
+    for bytes in 0.. {
+        let (mut log, mut rec) = after_an_outage();
+        log.storage_mut().cut_power_after(0);
+        let none = Recovery::default();
+        rec.start(&none, Restart::PowerCut, 40, &mut log, &mut vec![])
+            .unwrap_err();
+        for ms in (1_000..=30_000).step_by(1_000) {
+            rec.sample(Class::P1, &speed(), false, ms, Value::F64(ms as f64));
+            rec.tick(ms, &mut log, &mut vec![]).unwrap_err();
+        }
+        log.storage_mut().power_on();
+        log.storage_mut().cut_power_after(bytes);
+        let whole = rec.tick(3_600_000, &mut log, &mut vec![]).is_ok();
+        let (mut log, mut rec) = restart(log, 3);
+        start(&mut log, &mut rec, 7);
+        let stored = stored(&log, Class::P1, 2);
+        for ms in (1_000..=30_000).step_by(1_000) {
+            let kept = stored.contains(&ms);
+            assert!(kept || told(&log, 2, ms), "cut after {bytes}: lost {ms}");
+        }
+        if whole {
+            let both = [((1, 0), (2, 30_000)), ((2, 20_000), (3, 7))];
+            assert_eq!(outages(&log), both);
+            return;
+        }
     }
 }
 

@@ -22,7 +22,7 @@ use sl_proto::wire::{Body, DeviceState, Envelope};
 use crate::control::{Control, Event};
 use crate::framer::Limits;
 use crate::log::{DurableLog, OpenError as OpenLogError, Recovery};
-use crate::recorder::{EntryError, Recorder, RecorderConfig, Restart, Sealed};
+use crate::recorder::{ConfigError, EntryError, Recorder, RecorderConfig, Restart, Sealed};
 use crate::session::{Phase, Session, SessionConfig, SessionError};
 use crate::sink::ArtifactSink;
 use crate::storage::{Storage, StorageError};
@@ -56,6 +56,8 @@ pub struct DeviceConfig {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OpenDeviceError {
     Storage(StorageError),
+    /// The recorder refuses its configuration. Nothing was read or written.
+    Recorder(ConfigError),
     /// The storage holds a log of this other format version. Nothing in it was changed.
     LogVersion(u8),
     /// `boot_id` is not above the one the log's newest record names. Two boots under one id
@@ -97,6 +99,9 @@ impl<S: Storage, K: ArtifactSink> Device<S, K> {
         baseline: &[u8],
         now_ms: u64,
     ) -> Result<(Self, Recovery, Vec<Sealed>), OpenDeviceError> {
+        // Opening the log may cut its torn end: refuse before that.
+        let mut recorder =
+            Recorder::new(cfg.recorder.clone(), cfg.boot_id).map_err(OpenDeviceError::Recorder)?;
         let (mut log, recovery) = DurableLog::open(storage).map_err(|e| match e {
             OpenLogError::Storage(e) => OpenDeviceError::Storage(e),
             OpenLogError::Version(v) => OpenDeviceError::LogVersion(v),
@@ -124,7 +129,6 @@ impl<S: Storage, K: ArtifactSink> Device<S, K> {
             KeySigner::from_seed(cfg.seed),
             anchor.active().clone(),
         );
-        let mut recorder = Recorder::new(cfg.recorder.clone(), cfg.boot_id);
         let mut sealed = Vec::new();
         // A failure here does not keep the device from opening: every `tick` tries again, seals
         // nothing until the declaration is durable, and returns the error.

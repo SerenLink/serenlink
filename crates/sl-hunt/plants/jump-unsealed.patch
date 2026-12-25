@@ -1,0 +1,12 @@
+diff --git a/crates/sl-core/src/recorder.rs b/crates/sl-core/src/recorder.rs
+--- a/crates/sl-core/src/recorder.rs
++++ b/crates/sl-core/src/recorder.rs
+@@ -347,7 +347,7 @@
+     /// seen.
+     fn see(&mut self, ms: u64) {
+         if let Some(seen) = self.seen_ms
+-            && ms.saturating_sub(seen) > MAX_QUIET_MS
++            && ms.saturating_sub(seen) > u64::MAX - MAX_QUIET_MS
+         {
+             for class in Class::ALL {
+                 self.finish(class);
