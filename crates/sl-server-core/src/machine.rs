@@ -164,8 +164,10 @@ struct ClassState {
     /// The end of the frames accepted, committed or not, and the chain there.
     accepted_next: u64,
     accepted_chain: Option<ChainHash>,
-    /// Committed ends not yet archived, with the position of their commit. Always empty
-    /// without a witness (`Config::backups_witnessed`).
+    /// Committed ends not yet archived, with the position of their commit; answers come in
+    /// commit order, so positions never fall from front to back. Always empty without a witness
+    /// (`Config::backups_witnessed`). At most `Limits::unbacked_max` entries: past it a commit
+    /// joins the newest one, so a backup mark may move later than it could have, never earlier.
     unbacked: VecDeque<(u64, Lsn)>,
 }
 
@@ -182,6 +184,19 @@ impl ClassState {
             accepted_next: rec.committed_next,
             accepted_chain: rec.chain,
             unbacked,
+        }
+    }
+
+    /// Queue a committed end until `lsn` is archived. In a queue of `max` entries it joins the
+    /// newest, which keeps the later end and the later position.
+    fn queue_unbacked(&mut self, end_seq: u64, lsn: Lsn, max: Option<usize>) {
+        let full = max.is_some_and(|max| self.unbacked.len() >= max);
+        match self.unbacked.back_mut() {
+            Some((end, at)) if full => {
+                *end = end_seq.max(*end);
+                *at = lsn.max(*at);
+            }
+            _ => self.unbacked.push_back((end_seq, lsn)),
         }
     }
 
@@ -653,7 +668,7 @@ impl Core {
                     st.chain = Some(chain);
                 }
                 if self.config.backups_witnessed {
-                    st.unbacked.push_back((end_seq, lsn));
+                    st.queue_unbacked(end_seq, lsn, self.config.limits.unbacked_max);
                 }
                 self.flush_acks(device, class);
             }

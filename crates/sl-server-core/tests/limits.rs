@@ -5,8 +5,12 @@ use sl_server_core::limits::{DamageLedger, DamageVerdict, EpochLedger, Limits};
 fn the_reference_limits_count_nothing() {
     let limits = Limits::reference();
     assert_eq!(
-        (limits.epoch_fights, limits.damage_alert_after),
-        (None, None)
+        (
+            limits.epoch_fights,
+            limits.damage_alert_after,
+            limits.unbacked_max
+        ),
+        (None, None, None)
     );
     assert_eq!(limits.quarantine_quota, 8 << 20);
     let mut damage = DamageLedger::default();
@@ -18,6 +22,11 @@ fn the_reference_limits_count_nothing() {
     }
     let mut epochs = EpochLedger::default();
     assert!((0..100).all(|_| !epochs.issue(&limits, 0)));
+}
+
+#[test]
+fn production_bounds_the_queue_of_commits_waiting_for_a_backup() {
+    assert_eq!(Limits::production().unbacked_max, Some(1_024));
 }
 
 #[test]
