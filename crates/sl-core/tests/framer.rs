@@ -879,7 +879,8 @@ fn a_record_no_frame_can_carry_is_declared_as_a_gap() {
         let written = write(&mut log, Class::P1, 1);
         write(&mut log, Class::P1, 1);
         let (mut log, recovery) = DurableLog::open(log.into_storage()).unwrap();
-        let (mut rec, mut sealed) = (Recorder::new(RecorderConfig::default(), 2), Vec::new());
+        let mut rec = Recorder::new(RecorderConfig::default(), 2).unwrap();
+        let mut sealed = Vec::new();
         rec.start(&recovery, Restart::PowerCut, 0, &mut log, &mut sealed)
             .unwrap();
         spoil(&mut log, Class::P1, &written);

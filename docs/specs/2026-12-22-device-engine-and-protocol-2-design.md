@@ -132,7 +132,9 @@ carried through eviction and kept in the summary like any other. Today both drop
   that record was sealed, but not from before that boot's 0 ms, to the moment the block is written;
   any loss found at `open` goes in the same block. The 10 s cover the samples that any class still
   held in memory: a block is sealed at the first tick after it has been open for 5 s, and the shell
-  ticks at least every 5 s. The gap may therefore cover samples that were stored, in any class, and
+  ticks at least every 5 s. If more than 5 s pass between two times the recorder sees, it first
+  seals what is open as of the earlier one, so the 10 s hold across a suspend too. This relies on
+  the caller's stamps, which the recorder trusts. The gap may therefore cover samples that were stored, in any class, and
   those stay valid. Nothing in any class is sealed before it. So a second power cut cannot hide the
   first outage: either the block is durable, or the next boot measures from the same record. The
   reason is `update_reboot` when the shell says the restart was for an update. A clean stop makes

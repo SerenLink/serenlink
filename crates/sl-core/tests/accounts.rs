@@ -152,7 +152,8 @@ impl Device {
                     ..RecorderConfig::default()
                 },
                 boot,
-            ),
+            )
+            .unwrap(),
             boot,
             now,
             off,

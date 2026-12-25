@@ -393,6 +393,38 @@ fn a_cut_between_two_classes_writes_hides_no_loss() {
     assert!(older[1] && older[2], "{older:?}: no cut fell between them");
 }
 
+/// The clock jumps while every class has values in memory, and the power goes at each byte of the
+/// tick after it. What was given before the jump is judged like the rest, and the gaps tell it.
+#[test]
+fn a_cut_after_a_jump_of_the_clock_hides_no_loss() {
+    let mut before = [false; 3];
+    for after_bytes in 0..1_200 {
+        let ops = [
+            Op::Record {
+                dev: 0,
+                seconds: 11,
+            },
+            Op::JumpClock { dev: 0, ms: 60_000 },
+            Op::PowerCut {
+                dev: 0,
+                after_bytes,
+            },
+            Op::Record { dev: 0, seconds: 1 },
+            Op::Reboot { dev: 0 },
+        ];
+        let mut d = after::<RefServer>(&ops);
+        let snap = d.heal_step(ops.len()).unwrap();
+        for restart in &snap.restarts[0] {
+            for (before, lost) in before.iter_mut().zip(restart.lost) {
+                *before |= lost.is_some_and(|(boot, ms)| boot == 1 && ms <= 11_000);
+            }
+        }
+        d.finish(ops.len(), &snap, true)
+            .unwrap_or_else(|f| panic!("{after_bytes}: {f}"));
+    }
+    assert_eq!(before, [true; 3], "no cut lost what came before the jump");
+}
+
 /// The classes the last messages sent to the device give credit for.
 fn credited(sent: &[Sent]) -> Vec<u32> {
     sent.iter()

@@ -22,6 +22,7 @@ plants=(
     "silent-evict|baseline|PrematureTrim SilentLoss|--capacity 65536 --without PowerCut"
     "resume-from-sent|link|PrematureTrim Undelivered|"
     "hidden-outage|baseline|HiddenOutage|"
+    "jump-unsealed|storage|HiddenOutage|"
     "revoked-welcomed|everything|WrongState|"
     "revoked-welcomed|gateway|WrongState|--server gateway"
     "hold-credited|everything|WrongState|"

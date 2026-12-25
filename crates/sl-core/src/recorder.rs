@@ -4,6 +4,16 @@
 //! and each time the device was off is declared in a durable P0 block before anything is
 //! destroyed or, for an outage, before anything else is sealed. A declaration may say that more
 //! was lost than was, never less.
+//!
+//! What an outage loses from memory is declared by time only: its gap starts 10 s before the newest
+//! record (`HELD_MS`). For that to hold everything lost:
+//! - no block is kept open past the first tick after 5 s: `Recorder::new` refuses a longer
+//!   `RecorderConfig::seal_ms`;
+//! - the shell ticks at least every 5 s while it gives samples;
+//! - when more than 5 s pass in which the recorder sees nothing, as when the device is suspended,
+//!   what is open is sealed as of the last time it saw (`Recorder::see`), and written before
+//!   anything that is dated later;
+//! - the caller's stamps are right. They are trusted, never checked (`Recorder::sample`).
 use alloc::borrow::Cow;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
@@ -39,8 +49,15 @@ const _: () = assert!(MAX_LOSS_GAPS >= 3 && DECLARATION_MAX <= DECLARATION_RESER
 
 /// How long before the newest record was sealed an outage is said to start, for what the other
 /// classes still held in memory (spec 4.2). A block is sealed at the first tick after it has been
-/// open for 5 s, and the shell ticks at least every 5 s.
-const HELD_MS: u64 = 10_000;
+/// open for `MAX_SEAL_MS`, and that tick comes within `MAX_QUIET_MS`, or what is open is sealed as
+/// of the time before the silence.
+const HELD_MS: u64 = MAX_SEAL_MS + MAX_QUIET_MS;
+
+/// The longest `RecorderConfig::seal_ms`.
+pub const MAX_SEAL_MS: u64 = 5_000;
+
+/// The longest the recorder may see nothing before it takes the clock to have jumped.
+const MAX_QUIET_MS: u64 = 5_000;
 
 // What a block's parts encode to at most, for the running estimate of its size.
 const BLOCK_BYTES: usize = 48;
@@ -72,8 +89,8 @@ type Declaration = Vec<DeclarationRecord>;
 
 #[derive(Clone, Debug)]
 pub struct RecorderConfig {
-    /// Longest a block stays open, up to the next tick. After more than 5 s, an outage's gap no
-    /// longer covers all that a power cut loses: it allows for 10 s, a tick's 5 s included.
+    /// Longest a block stays open, up to the next tick. At most `MAX_SEAL_MS`, as an outage's gap
+    /// allows for no more: `Recorder::new` refuses a longer one.
     pub seal_ms: u64,
     /// A block is sealed early rather than grow past this.
     pub max_block_bytes: usize,
@@ -88,6 +105,13 @@ impl Default for RecorderConfig {
             table_version: 0,
         }
     }
+}
+
+/// Why `Recorder::new` refused a configuration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfigError {
+    /// `seal_ms` is above `MAX_SEAL_MS`: a power cut could lose more than an outage's gap says.
+    SealTooLong { seal_ms: u64 },
 }
 
 /// Why the device was off before this boot, as the shell knows it.
@@ -120,6 +144,14 @@ struct Open {
     since: Option<u64>,
     bytes: usize,
     records: u32,
+}
+
+/// A block that waits to be written.
+struct Finished {
+    block: Block,
+    /// When to say it was sealed: the last time seen before the clock jumped. `None` for the time
+    /// it is written.
+    sealed_at_ms: Option<u64>,
 }
 
 /// The definition in force for one signal of a class.
@@ -166,9 +198,11 @@ pub struct Recorder {
     cfg: RecorderConfig,
     boot_id: u32,
     open: [Open; 3],
-    /// Blocks closed before their time, by a changed definition or their size. They wait for the
-    /// next `tick`, which has the log.
-    finished: [VecDeque<Block>; 3],
+    /// Blocks closed before their time, by a changed definition, their size or a jump of the
+    /// clock. They wait for the next `tick`, which has the log.
+    finished: [VecDeque<Finished>; 3],
+    /// The latest time any call gave.
+    seen_ms: Option<u64>,
     defined: [BTreeMap<u32, InForce>; 3],
     changes: [Changes; 3],
     outage: Outage,
@@ -184,16 +218,22 @@ pub struct Recorder {
 }
 
 impl Recorder {
-    pub fn new(cfg: RecorderConfig, boot_id: u32) -> Self {
+    pub fn new(cfg: RecorderConfig, boot_id: u32) -> Result<Self, ConfigError> {
+        if cfg.seal_ms > MAX_SEAL_MS {
+            return Err(ConfigError::SealTooLong {
+                seal_ms: cfg.seal_ms,
+            });
+        }
         let open = || Open {
             block: Block::new(boot_id, cfg.table_version, 0),
             since: None,
             bytes: 0,
             records: 0,
         };
-        Self {
+        Ok(Self {
             open: [open(), open(), open()],
             finished: Default::default(),
+            seen_ms: None,
             defined: Default::default(),
             changes: Default::default(),
             outage: Outage::Unmeasured,
@@ -202,7 +242,7 @@ impl Recorder {
             unsaved: false,
             boot_id,
             cfg,
-        }
+        })
     }
 
     /// Declare, in one block, the time since the last boot and what `DurableLog::open` found
@@ -216,6 +256,7 @@ impl Recorder {
         log: &mut DurableLog<S>,
         sealed: &mut Vec<Sealed>,
     ) -> Result<(), StorageError> {
+        self.see(now_ms);
         self.recall(log);
         self.measure_outage(restart, now_ms, log);
         self.save_owed(log)?;
@@ -299,9 +340,35 @@ impl Recorder {
         };
     }
 
+    /// Note the time of a call, before anything else is done with it. After more than
+    /// `MAX_QUIET_MS` in which nothing came, the device was suspended or its clock jumped, and what
+    /// is in memory is older than the gap of an outage would allow for once a block is dated with
+    /// the new time. So everything recorded until now is finished, to be sealed as of the last time
+    /// seen.
+    fn see(&mut self, ms: u64) {
+        if let Some(seen) = self.seen_ms
+            && ms.saturating_sub(seen) > MAX_QUIET_MS
+        {
+            for class in Class::ALL {
+                self.finish(class);
+                for waiting in &mut self.finished[class.index()] {
+                    waiting.sealed_at_ms.get_or_insert(seen);
+                }
+            }
+        }
+        self.seen_ms = self.seen_ms.max(Some(ms));
+    }
+
     /// Take one value, and record it if it says something new (spec 4.2) or `position` says the
     /// signal is a position. Its definition goes with it the first time a class uses the signal,
     /// when it changes, and when the block that carried it is lost before upload.
+    ///
+    /// `mono_ms` is trusted: stamp a sample from the monotonic clock that `tick` is given, when it
+    /// arrives, and give samples in that order. Nothing checks it, and what a power cut loses is
+    /// declared only as far as the stamps are right. A stamp in the future keeps the block it opens
+    /// open for longer, and may date blocks later than they were sealed; one more than 10 s older
+    /// than the newest record may be lost with no gap that says so. The same holds for the times
+    /// of `anchor` and `entry`.
     pub fn sample(
         &mut self,
         class: Class,
@@ -310,6 +377,7 @@ impl Recorder {
         mono_ms: u64,
         value: Value,
     ) {
+        self.see(mono_ms);
         let i = class.index();
         let id = def.local_id;
         let def = writable(def, value.value_type());
@@ -368,6 +436,7 @@ impl Recorder {
 
     /// Record a time anchor. Anchors describe the device, not a class, and go out first.
     pub fn anchor(&mut self, anchor: TimeAnchor) {
+        self.see(anchor.mono_ms);
         self.room_in(Class::P0, anchor.mono_ms, ANCHOR_BYTES, 1)
             .anchors
             .push(anchor);
@@ -381,6 +450,7 @@ impl Recorder {
         if entry.attachments.len() > MAX_ATTACHMENTS {
             return Err(EntryError::TooManyAttachments);
         }
+        self.see(entry.mono_ms);
         let bytes = ENTRY_BYTES + entry.text.len() + 32 * entry.attachments.len();
         self.room_in(Class::P0, entry.mono_ms, bytes, 1)
             .entries
@@ -419,17 +489,23 @@ impl Recorder {
         if open.since.take().is_some() {
             (open.bytes, open.records) = (0, 0);
             let empty = Block::new(self.boot_id, self.cfg.table_version, 0);
-            self.finished[i].push_back(core::mem::replace(&mut open.block, empty));
+            self.finished[i].push_back(Finished {
+                block: core::mem::replace(&mut open.block, empty),
+                sealed_at_ms: None,
+            });
         }
     }
 
-    /// Seal every block that is finished, has been open for its interval or has grown large.
+    /// Seal every block that is finished, has been open for its interval or has grown large. The
+    /// shell calls it at least every 5 s while it gives samples, or an outage's gap may leave out
+    /// some of what a power cut loses.
     pub fn tick<S: Storage>(
         &mut self,
         now_ms: u64,
         log: &mut DurableLog<S>,
         sealed: &mut Vec<Sealed>,
     ) -> Result<(), StorageError> {
+        self.see(now_ms);
         for class in Class::ALL {
             let open = &self.open[class.index()];
             let due = open
@@ -449,6 +525,7 @@ impl Recorder {
         log: &mut DurableLog<S>,
         sealed: &mut Vec<Sealed>,
     ) -> Result<(), StorageError> {
+        self.see(now_ms);
         for class in Class::ALL {
             self.finish(class);
         }
@@ -456,26 +533,43 @@ impl Recorder {
     }
 
     /// Declare what is still to be declared, then write out every finished block, unless the
-    /// time before this boot could not be declared: nothing may be sealed before that.
+    /// time before this boot could not be declared: nothing may be sealed before that. What is
+    /// from before a jump of the clock goes first, oldest first over all classes, and the
+    /// declaration is dated like the first of it: nothing dated after the jump is durable before.
     fn seal_finished<S: Storage>(
         &mut self,
         now_ms: u64,
         log: &mut DurableLog<S>,
         sealed: &mut Vec<Sealed>,
     ) -> Result<(), StorageError> {
+        let first_ms = self
+            .next_finished()
+            .and_then(|(_, at)| at)
+            .unwrap_or(now_ms);
         self.recall(log);
-        self.measure_outage(Restart::PowerCut, now_ms, log);
+        self.measure_outage(Restart::PowerCut, first_ms, log);
         self.save_owed(log)?;
-        self.settle(&[], now_ms, log, sealed)?;
+        self.settle(&[], first_ms, log, sealed)?;
         if !matches!(self.outage, Outage::Declared) {
             return Ok(());
         }
-        for class in Class::ALL {
-            while let Some(block) = self.finished[class.index()].pop_front() {
-                self.seal(class, &block, now_ms, log, sealed)?;
-            }
+        while let Some((class, at)) = self.next_finished() {
+            let Some(Finished { block, .. }) = self.finished[class.index()].pop_front() else {
+                break;
+            };
+            self.seal(class, &block, at.unwrap_or(now_ms), log, sealed)?;
         }
         Ok(())
+    }
+
+    /// The class of the finished block to write next, and the time that one is dated with, if it
+    /// is from before a jump of the clock: the oldest such first, then the rest class by class.
+    fn next_finished(&self) -> Option<(Class, Option<u64>)> {
+        let fronts = Class::ALL.into_iter().filter_map(|class| {
+            let front = self.finished[class.index()].front()?;
+            Some((class, front.sealed_at_ms))
+        });
+        fronts.min_by_key(|(_, at)| at.unwrap_or(u64::MAX))
     }
 
     fn seal<S: Storage>(

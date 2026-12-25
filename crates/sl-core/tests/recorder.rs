@@ -2,13 +2,18 @@
 //! are ported from the v1 recorder's tests; what format 2 adds follows.
 mod common;
 
+use common::keys;
 use common::rig::*;
 use proptest::prelude::*;
+use sl_core::device::{Device, DeviceConfig, OpenDeviceError};
+use sl_core::framer::Limits;
 use sl_core::log::{DECLARATION_RESERVE, DurableLog, LostRange, Recovery};
+use sl_core::mem_sink::MemSink;
 use sl_core::mem_storage::MemStorage;
-use sl_core::recorder::{EntryError, Recorder, RecorderConfig, Restart, Sealed};
+use sl_core::recorder::{ConfigError, EntryError, Recorder, RecorderConfig, Restart, Sealed};
 use sl_core::storage::{Storage, StorageError};
 use sl_proto::block::{Define, Entry, Leap, MAX_ATTACHMENTS, MAX_BLOB, TimeAnchor};
+use sl_proto::compress::Compression;
 use sl_proto::frame::block_hash;
 use sl_proto::ids::Class;
 use sl_proto::record::{AnchorSource, Gap, GapReason};
@@ -22,7 +27,7 @@ fn log_with_room(bytes: u64) -> DurableLog<MemStorage> {
 #[test]
 fn blocks_seal_on_their_class_interval() {
     let mut log = open(100_000);
-    let mut rec = Recorder::new(RecorderConfig::default(), 3);
+    let mut rec = Recorder::new(RecorderConfig::default(), 3).unwrap();
     let mut sealed = Vec::new();
     rec.sample(Class::P0, &def(1, ValueType::F64), true, 0, Value::F64(1.0));
     rec.sample(
@@ -49,6 +54,134 @@ fn blocks_seal_on_their_class_interval() {
     );
 }
 
+/// When each record of a class was sealed, and the times of the samples in it.
+fn sealed_at(log: &DurableLog<MemStorage>, class: Class) -> Vec<(u64, Vec<u64>)> {
+    let records = log.read_all(class).unwrap().into_iter();
+    records
+        .map(|r| {
+            let columns = decode(&r.block).columns.into_iter();
+            let times = columns.flat_map(|c| c.samples).map(|(ms, _)| ms);
+            (r.header.sealed_at_ms, times.collect())
+        })
+        .collect()
+}
+
+/// More than 5 s after the last time the recorder saw, what is open is sealed as of that time,
+/// each jump by itself, and the oldest first whatever its class (spec 4.2). At 5 s it is not.
+#[test]
+fn a_jump_of_the_clock_seals_what_is_open_as_of_the_time_before_it() {
+    let (mut log, mut rec) = rig(100_000);
+    let d = def(1, ValueType::F64);
+    let mut sealed = Vec::new();
+    rec.sample(Class::P1, &d, true, 1_000, Value::F64(1.0));
+    rec.sample(Class::P2, &d, true, 2_000, Value::F64(2.0));
+    rec.tick(3_000, &mut log, &mut sealed).unwrap();
+    rec.sample(Class::P0, &d, true, 8_000, Value::F64(3.0)); // 5 s: no jump
+    rec.sample(Class::P0, &d, true, 13_001, Value::F64(4.0)); // a jump, from 8,000
+    rec.sample(Class::P2, &d, true, 13_002, Value::F64(5.0));
+    rec.sample(Class::P1, &d, true, 60_000, Value::F64(6.0)); // a jump, from 13,002
+    rec.tick(60_000, &mut log, &mut sealed).unwrap();
+
+    let order: Vec<Class> = sealed.iter().map(|s| s.class).collect();
+    let (p0, p1, p2) = (Class::P0, Class::P1, Class::P2);
+    assert_eq!(order, [p0, p1, p2, p0, p2]);
+    let twice = |a, b| vec![(8_000, vec![a]), (13_002, vec![b])];
+    assert_eq!(sealed_at(&log, p0), twice(8_000, 13_001));
+    assert_eq!(sealed_at(&log, p1), [(8_000, vec![1_000])]);
+    assert_eq!(sealed_at(&log, p2), twice(2_000, 13_002));
+
+    // What came after the last jump is open still, and is sealed in its turn.
+    rec.tick(65_000, &mut log, &mut sealed).unwrap();
+    assert_eq!(sealed_at(&log, p1)[1], (65_000, vec![60_000]));
+}
+
+/// A device that samples and ticks once in 10 s: each sample is more than 5 s after the last, so
+/// it gets a block of its own. Nothing is lost or written twice.
+#[test]
+fn a_device_that_ticks_slower_than_every_5_s_seals_each_sample_alone() {
+    let (mut log, mut rec) = rig(1 << 20);
+    let d = def(1, ValueType::F64);
+    let times: Vec<u64> = (1..=100).map(|n| n * 10_000).collect();
+    for &ms in &times {
+        rec.sample(Class::P1, &d, true, ms, Value::F64(ms as f64));
+        rec.tick(ms, &mut log, &mut vec![]).unwrap();
+    }
+    rec.flush(1_000_000, &mut log, &mut vec![]).unwrap();
+    let each: Vec<_> = times.iter().map(|&ms| (ms, vec![ms])).collect();
+    assert_eq!(sealed_at(&log, Class::P1), each);
+}
+
+/// An older stamp than the last is no jump, and does not move the time back: the caller's stamps
+/// are taken as they come.
+#[test]
+fn an_older_stamp_is_not_a_jump() {
+    let (mut log, mut rec) = rig(100_000);
+    let d = def(1, ValueType::F64);
+    let mut sealed = Vec::new();
+    for (ms, value) in [(20_000, 1.0), (10_000, 2.0), (21_000, 3.0)] {
+        rec.sample(Class::P1, &d, true, ms, Value::F64(value));
+    }
+    rec.tick(24_999, &mut log, &mut sealed).unwrap();
+    assert!(sealed.is_empty());
+    rec.tick(25_000, &mut log, &mut sealed).unwrap();
+    let all = [(25_000, vec![10_000, 20_000, 21_000])];
+    assert_eq!(sealed_at(&log, Class::P1), all);
+}
+
+/// An outage's gap allows for blocks open for up to 5 s, so a configuration that keeps them open
+/// for longer is refused, and not cut down in silence.
+#[test]
+fn a_seal_interval_over_5_s_is_refused() {
+    let cfg = |seal_ms| RecorderConfig {
+        seal_ms,
+        ..RecorderConfig::default()
+    };
+    assert!(Recorder::new(cfg(5_000), 1).is_ok());
+    for seal_ms in [5_001, u64::MAX] {
+        let refused = Recorder::new(cfg(seal_ms), 1).err();
+        assert_eq!(refused, Some(ConfigError::SealTooLong { seal_ms }));
+    }
+}
+
+/// A device says so when it is opened, before it writes anything: not even the end of a log that
+/// a power cut left torn is cut.
+#[test]
+fn a_device_refuses_the_seal_interval_before_it_writes() {
+    let mut storage = MemStorage::new(1 << 20);
+    storage.append(Class::P0, b"torn").unwrap();
+    let mut cfg = DeviceConfig {
+        device_id: [0; 16],
+        seed: [7; 32],
+        hostname: "ingest.sim".into(),
+        hardware_id: keys::HARDWARE_ID.into(),
+        boot_id: 1,
+        restart: Restart::PowerCut,
+        running: [0, 1, 1, 0],
+        recorder: RecorderConfig {
+            seal_ms: 5_001,
+            ..RecorderConfig::default()
+        },
+        limits: Limits::default(),
+        compression: Compression::None,
+        max_frames_per_poll: 32,
+        control_lane: false,
+    };
+    let open = |cfg: &DeviceConfig, storage: &MemStorage| {
+        let baseline = keys::baseline();
+        Device::open(cfg.clone(), storage.clone(), MemSink::new(), &baseline, 0)
+            .map(|(device, ..)| device.log().storage().end(Class::P0))
+    };
+    // Whatever would be written fails, and would be told instead.
+    storage.cut_power_after(0);
+    let refused = open(&cfg, &storage).unwrap_err();
+    let why = ConfigError::SealTooLong { seal_ms: 5_001 };
+    assert_eq!(refused, OpenDeviceError::Recorder(why));
+
+    storage.power_on();
+    cfg.recorder.seal_ms = 5_000;
+    assert_eq!(open(&cfg, &storage), Ok(0), "the torn end is cut");
+}
+
 #[test]
 fn a_sealed_block_matches_what_the_log_holds() {
     let mut log = open(100_000);
@@ -58,7 +191,8 @@ fn a_sealed_block_matches_what_the_log_holds() {
             ..RecorderConfig::default()
         },
         3,
-    );
+    )
+    .unwrap();
     let mut sealed = Vec::new();
     rec.sample(
         Class::P0,
@@ -121,7 +255,8 @@ fn a_large_block_seals_before_its_interval() {
             ..RecorderConfig::default()
         },
         1,
-    );
+    )
+    .unwrap();
     let mut sealed = Vec::new();
     for t in 0..200 {
         rec.sample(Class::P1, &def(1, ValueType::F64), true, t, Value::F64(1.0));
@@ -232,7 +367,7 @@ fn a_definition_lost_to_eviction_is_written_again() {
         seal_ms: 0,
         ..RecorderConfig::default()
     };
-    let mut rec = Recorder::new(cfg, 1);
+    let mut rec = Recorder::new(cfg, 1).unwrap();
     let mut sealed = Vec::new();
     let depth = def(2, ValueType::F64);
     let mut owed = false;
@@ -397,16 +532,16 @@ fn anchor(mono_ms: u64) -> TimeAnchor {
     }
 }
 
-/// A recorder that seals only on size.
+/// A recorder that seals only on size, in the ticks these tests make.
 fn by_size(max_block_bytes: usize) -> Recorder {
     Recorder::new(
         RecorderConfig {
-            seal_ms: u64::MAX,
             max_block_bytes,
             ..RecorderConfig::default()
         },
         1,
     )
+    .unwrap()
 }
 
 /// Whether one tick seals what `fill` recorded, with the size limit at `limit`.
@@ -680,7 +815,7 @@ proptest! {
         text in 0usize..200,
     ) {
         let cfg = RecorderConfig { max_block_bytes, table_version: u32::MAX, ..RecorderConfig::default() };
-        let mut rec = Recorder::new(cfg, u32::MAX);
+        let mut rec = Recorder::new(cfg, u32::MAX).unwrap();
         let mut log = open(1 << 24);
         let mut now = 1 << 50;
         let mut others = others.into_iter();

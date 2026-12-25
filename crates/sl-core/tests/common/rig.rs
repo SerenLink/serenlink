@@ -26,7 +26,7 @@ pub fn reopen<S: Storage>(log: DurableLog<S>) -> (DurableLog<S>, Recovery) {
 /// A log over `storage`, and the recorder of `boot`.
 pub fn open_as(storage: MemStorage, boot: u32) -> (MemLog, Recorder) {
     let log = DurableLog::open(storage).unwrap().0;
-    (log, Recorder::new(RecorderConfig::default(), boot))
+    (log, Recorder::new(RecorderConfig::default(), boot).unwrap())
 }
 
 pub fn rig(capacity: u64) -> (MemLog, Recorder) {
@@ -45,7 +45,7 @@ pub fn eager(boot: u32) -> Recorder {
         seal_ms: 0,
         ..RecorderConfig::default()
     };
-    Recorder::new(cfg, boot)
+    Recorder::new(cfg, boot).unwrap()
 }
 
 pub fn def(local_id: u32, value_type: ValueType) -> Define {

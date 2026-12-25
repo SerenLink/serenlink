@@ -190,9 +190,9 @@ pub struct HuntDevice {
     /// Each restart after something was sealed, `newest` being what it was then. A clone's first
     /// start is one too.
     pub restarts: Vec<oracle::Restart>,
-    /// When the clock last jumped in this boot, by more than the shell may let pass between two
-    /// ticks.
-    slept_at: Option<u64>,
+    /// Whether the clock has jumped since the recorder last sealed anything: it may date what it
+    /// seals next with the time before.
+    jumped: bool,
     /// How many Server time anchors it took from Welcomes.
     pub server_anchors: u64,
     seed: [u8; 32],
@@ -379,7 +379,7 @@ impl HuntDevice {
             ledger: Vec::new(),
             newest: None,
             restarts: Vec::new(),
-            slept_at: None,
+            jumped: false,
             server_anchors: 0,
             seed,
             compression,
@@ -529,7 +529,12 @@ impl HuntDevice {
 
     fn note(&mut self, sealed: Vec<Sealed>) {
         if !sealed.is_empty() {
-            self.newest = self.newest.max(Some((self.boot_id, self.mono_ms)));
+            if std::mem::take(&mut self.jumped) {
+                // What was open is dated before the jump: the log says when.
+                let _ = self.observe();
+            } else {
+                self.newest = self.newest.max(Some((self.boot_id, self.mono_ms)));
+            }
         }
         for s in sealed {
             self.learn(SealRec {
@@ -637,9 +642,6 @@ impl HuntDevice {
     /// tells: it is after everything a block read from it holds, and after as many values as
     /// numbers were used up since, by blocks that were dropped or evicted before they were read.
     /// Call after `observe`.
-    ///
-    /// A value from before the clock jumped is left out. The gap of an outage allows for a tick at
-    /// least every 5 s (spec 4.2), and a jump breaks that promise of the shell's.
     fn in_memory(&self) -> [Option<(u32, u64)>; 3] {
         Class::ALL.map(|class| {
             let c = class.index();
@@ -656,9 +658,8 @@ impl HuntDevice {
             given[sealed..]
                 .iter()
                 .skip(usize::try_from(numbered).unwrap_or(usize::MAX))
-                .map(|(ms, _)| *ms)
-                .find(|ms| self.slept_at.is_none_or(|slept| *ms > slept))
-                .map(|ms| (self.boot_id, ms))
+                .map(|(ms, _)| (self.boot_id, *ms))
+                .next()
         })
     }
 
@@ -761,10 +762,7 @@ impl HuntDevice {
 
     /// The monotonic clock jumps forward, as after a suspend.
     pub fn jump_clock(&mut self, ms: u64) {
-        // It ticks once a second otherwise.
-        if ms > 4_000 {
-            self.slept_at = Some(self.mono_ms);
-        }
+        self.jumped = true;
         self.mono_ms = self.mono_ms.saturating_add(ms);
     }
 
@@ -785,7 +783,7 @@ impl HuntDevice {
         // The last write may have landed without a report.
         let _ = self.observe();
         let (newest, lost) = (self.newest, self.in_memory());
-        self.slept_at = None;
+        self.jumped = false;
         let (mut storage, mut sink) = self.device.take().expect("device is present").into_parts();
         storage.power_on();
         // Opening the log only reads and truncates, which an armed cut does not stop: it falls in
@@ -1202,7 +1200,7 @@ impl HuntDevice {
                 .unwrap_or_default(),
             newest: self.newest,
             restarts: Vec::new(),
-            slept_at: None,
+            jumped: false,
             server_anchors: 0,
             seed: self.seed,
             compression: self.compression,

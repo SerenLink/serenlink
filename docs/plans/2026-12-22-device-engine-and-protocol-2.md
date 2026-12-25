@@ -1797,6 +1797,14 @@ Run: `nix develop -c bash -c 'cargo nextest run -p sl-core && cargo check --no-d
 
 > **Amended 2026-12-25 (#206, owner's decision).** The outage does not start at `log.last_boot()`'s time, as Step 6 and its first test have it, but 10 s before that, or at that boot's 0 ms: a class whose block was still open, or came after the newest one in the same tick, lost samples from before it (spec 4.2). In that test the gap starts at 0. It ends when the declaration is written, not when `start` measured it, as samples wait in memory for a declaration that fails. Once this boot's record of a declaration is durable the outage counts as declared, though a later record of it fails: tried again with a later end, no held record would say it. The 10 s are enough for a `seal_ms` of up to 5 s and a tick at least every 5 s.
 
+> **Amended 2026-12-25 (#232, owner's decision).** What the 10 s rely on (spec 4.2):
+>
+> 1. *A `seal_ms` above 5,000 is refused.* `Recorder::new` returns `Result<Self, ConfigError>`, with the one error `ConfigError::SealTooLong { seal_ms }`. `Device::open` makes the recorder before it opens the log, so that nothing is written, and returns the error as `OpenDeviceError::Recorder`.
+> 2. *A jump of the clock seals first.* When `sample`, `anchor`, `entry`, `tick`, `flush` or `start` gives a time more than 5 s after the latest one the recorder saw, every open block is finished, and dated with that latest time. Such blocks are written before all others, oldest first over the classes. A declaration that is due while one waits is dated like it. A device that samples and ticks more slowly than every 5 s so gets a block for each sample.
+> 3. *The caller's stamps are trusted.* One in the future, or an older one on a later sample, is taken as it is. The docs of `Recorder::sample` say what that can cost.
+>
+> The hunt no longer leaves out values from before a `JumpClock`, and the plant `jump-unsealed` shows that it catches a recorder that ignores a jump.
+
 - [ ] **Step 7: Commit**
 
 ```bash
