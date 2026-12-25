@@ -1,0 +1,11 @@
+--- a/crates/sl-core/src/control.rs
++++ b/crates/sl-core/src/control.rs
+@@ -551,7 +551,7 @@
+             return false;
+         };
+         let held = self.deferred.remove(at);
+-        if outcome == Outcome::Applied && is_stale(&held.m, now_utc_ms) {
++        if false && outcome == Outcome::Applied && is_stale(&held.m, now_utc_ms) {
+             self.refuse_deferred(kind, version, Refusal::Stale);
+             return false;
+         }

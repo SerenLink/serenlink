@@ -15,24 +15,27 @@ use sl_proto::manifest::Manifest;
 use sl_proto::record::Gap;
 use sl_proto::refusal::Refusal;
 use sl_proto::signed::{Kind, payload_one_unverified};
+use sl_proto::trust::TrustStore;
 use sl_proto::wire::{
     Body, Challenge, Chunk, DeviceState, Envelope, Mark, PROTOCOL_VERSION, Welcome,
 };
 use sl_server_core::store::{FrameRow, FrameStatus};
 use sl_server_core::test_identity::{self, HARDWARE_ID, RELEASE_SEED, ROGUE_SEED};
+use sl_server_core::types::Alert;
 use sl_sim::gateway::SimGateway;
 use sl_sim::refserver::RefServer;
 use sl_sim::refserver::SessionId;
 use sl_sim::server::{Fault, NewServer, ProtocolServer};
 
 use crate::device::{
-    BlockKey, HOSTNAME, HuntDevice, is_unverified, manifests, read_manifest, verify_manifest,
+    BlockKey, HOSTNAME, HuntDevice, UTC_BASE_MS, is_unverified, manifests, read_manifest,
+    verify_manifest,
 };
 use crate::link::Link;
 use crate::op::{Dir, FrameDamage, MAX_DEVICES, Op, Profile, Scenario};
 use crate::oracle::{
-    DevKey, DeviceView, Event, Expected, Failure, Invariant, Missing, OpenedFrame, Oracle,
-    Snapshot, Span,
+    Answer, DevKey, DeviceView, Event, Expected, Failure, Heard, Invariant, Missing, OpenedFrame,
+    Oracle, Said, Snapshot, Span,
 };
 
 pub use crate::op::GRANT;
@@ -100,6 +103,18 @@ fn artifact_body(kind: ArtifactKind, version: u32) -> Vec<u8> {
     (0..len)
         .map(|i| (i.wrapping_mul(2_654_435_761) ^ salt).to_le_bytes()[1])
         .collect()
+}
+
+/// The `fresh_until` of the manifest of `kind` version `version`, and of the store in it: most
+/// never expire, the rest within the minutes a device records in a scenario. By device time, which
+/// starts at `UTC_BASE_MS`. It depends on nothing else, for `artifact_body`'s reason.
+fn fresh_until(kind: ArtifactKind, version: u32) -> u64 {
+    let n = u64::from(version) + kind.index() as u64;
+    if n.is_multiple_of(3) {
+        UTC_BASE_MS + 30_000 * (1 + n * 5 % 8)
+    } else {
+        u64::MAX
+    }
 }
 
 /// The servers' wall clock at op 0: 2026-01-01T00:00:00Z. Op `k` runs at
@@ -207,6 +222,11 @@ pub struct Driver<S: ProtocolServer = RefServer> {
     transcripts: Vec<Vec<Sent>>,
     /// Which device each session the server ever opened belongs to.
     session_device: BTreeMap<SessionId, usize>,
+    /// The device each session's first Hello named, as it reached the server: damage on the way
+    /// may have changed it.
+    named: BTreeMap<SessionId, DevKey>,
+    /// How much of the server's alert log has been looked at for `Event::Fight`.
+    alerts_seen: usize,
     events: Vec<Event>,
     oracle: Oracle,
     trace: bool,
@@ -471,6 +491,8 @@ impl<S: ProtocolServer> Driver<S> {
             links: (0..devices.len()).map(|_| Link::default()).collect(),
             transcripts: vec![Vec::new(); devices.len()],
             session_device: BTreeMap::new(),
+            named: BTreeMap::new(),
+            alerts_seen: 0,
             devices,
             events: Vec::new(),
             oracle: Oracle::new(),
@@ -491,11 +513,14 @@ impl<S: ProtocolServer> Driver<S> {
 
     /// Hold the run to what the scenario promises: an honest scenario (`honest`) must see no
     /// session closed in answer to a frame. The control profile's devices route Offers and
-    /// Chunks to their control lane. Call before the first op.
+    /// Chunks to their control lane, and learn the time. Call before the first op.
     pub fn expect(&mut self, s: &Scenario) {
         self.oracle.frames_taken = honest(s);
         if s.profile == Profile::Control {
             self.enable_control();
+            for d in &mut self.devices {
+                d.anchoring = true;
+            }
             self.oracle.artifact_alerts = true;
         }
     }
@@ -714,10 +739,7 @@ impl<S: ProtocolServer> Driver<S> {
                 let state = DeviceState::try_from(state).unwrap_or(DeviceState::Active);
                 let device_id = self.devices[dev].device_id;
                 self.server.set_state(&device_id, state);
-                self.events.push(Event::State {
-                    device_id,
-                    revoked: state == DeviceState::Revoked,
-                });
+                self.events.push(Event::State { device_id, state });
             }
             Op::CloneDevice { dev } if valid(dev, self) && self.devices.len() < MAX_DEVICES => {
                 let index = self.devices.len();
@@ -738,6 +760,7 @@ impl<S: ProtocolServer> Driver<S> {
             Op::CommitFail { dev, all } if valid(dev, self) => {
                 let device = (!all).then(|| self.devices[dev].device_id);
                 self.server.inject(Fault::CommitFail { device });
+                self.events.push(Event::CommitFault);
             }
             Op::GatewayCrash { keep } => {
                 // False on the reference server, whose sessions then stay up.
@@ -745,6 +768,7 @@ impl<S: ProtocolServer> Driver<S> {
                     keep_in_flight: keep,
                 });
                 if crashed {
+                    self.events.push(Event::CommitFault);
                     self.drop_all_links();
                 }
             }
@@ -952,13 +976,19 @@ impl<S: ProtocolServer> Driver<S> {
             } else {
                 &[RELEASE_SEED]
             };
-            let next = test_identity::store_of(version.into(), keys);
+            let next = TrustStore {
+                fresh_until_ms: fresh_until(kind, version),
+                ..test_identity::store_of(version.into(), keys)
+            };
             store = Some(next.to_payload());
             test_identity::sign_store(&next, &[RELEASE_SEED])
         } else {
             artifact_body(kind, version)
         };
-        let manifest = test_identity::manifest_for(kind, version, &body);
+        let manifest = Manifest {
+            fresh_until_ms: Some(fresh_until(kind, version)),
+            ..test_identity::manifest_for(kind, version, &body)
+        };
         let signed = test_identity::sign_manifest(&manifest, &[signer]);
         if self.trace {
             println!(
@@ -1199,7 +1229,7 @@ impl<S: ProtocolServer> Driver<S> {
     /// `OfferStuck`, after the heal's last pump of device `i`: connected, its server last
     /// offered it exactly what the ops say it should be offered (`Published::intended`, from
     /// what it ran at its Hello), and it runs, of every kind offered, that version, unless it
-    /// deferred the apply.
+    /// deferred the apply or knows the artifact to be stale.
     fn check_offer_run(&mut self, i: usize) {
         if self.stuck.is_some()
             || !self.links[i].is_open()
@@ -1230,6 +1260,10 @@ impl<S: ProtocolServer> Driver<S> {
             // Signed by a key the device's store lacks, and no store it was offered adds it
             // (a pin or fleet default held an older store): it cannot run it.
             if verify_manifest(signed, d.trust_store()).is_err_and(is_unverified) {
+                continue;
+            }
+            // It must refuse it: as `Stale`, once it knows the time.
+            if d.knows_stale(&m) {
                 continue;
             }
             let deferred = d
@@ -1394,6 +1428,7 @@ impl<S: ProtocolServer> Driver<S> {
     /// Note in the transcript of the session's device what the server emitted for it,
     /// whether or not that session is still connected.
     fn record(&mut self, sid: SessionId, out: &[Envelope], close: bool) {
+        self.judge(sid, Heard::Nothing, out, close, false);
         let Some(&i) = self.session_device.get(&sid) else {
             return;
         };
@@ -1403,6 +1438,50 @@ impl<S: ProtocolServer> Driver<S> {
         if close {
             self.transcripts[i].push(Sent::Close);
         }
+    }
+
+    /// Give the oracle what the server just did on session `sid`, to judge against the state of
+    /// the device its Hello named. One whose Hello named no device of the hunt gets nothing that
+    /// a state decides.
+    fn judge(
+        &mut self,
+        sid: SessionId,
+        heard: Heard,
+        out: &[Envelope],
+        closed: bool,
+        alerted: bool,
+    ) {
+        let alerts = self.server.alerts();
+        for alert in alerts.get(self.alerts_seen..).unwrap_or_default() {
+            if let Alert::EpochFight(device_id) = alert {
+                self.events.push(Event::Fight {
+                    device_id: *device_id,
+                });
+            }
+        }
+        self.alerts_seen = alerts.len();
+        let Some(&device_id) = self.named.get(&sid) else {
+            return;
+        };
+        let said = out
+            .iter()
+            .map(|msg| match &msg.body {
+                Some(Body::Challenge(_)) => Said::Challenge,
+                Some(Body::Welcome(w)) => Said::Welcome(w.state),
+                Some(Body::UpdateRequired(_)) => Said::UpdateRequired,
+                Some(Body::Credit(c)) => Said::Credit(c.class),
+                _ => Said::Other,
+            })
+            .collect();
+        self.events.push(Event::Answer(Answer {
+            device_id,
+            sid,
+            heard,
+            said,
+            closed,
+            alerted,
+            quarantined: Class::ALL.map(|c| self.server.quarantined(&device_id, c) > 0),
+        }));
     }
 
     /// Queue a message the transcript already holds.
@@ -1483,7 +1562,27 @@ impl<S: ProtocolServer> Driver<S> {
                 continue;
             }
             let frame = matches!(msg.body, Some(Body::Frame(_)));
+            let heard = match &msg.body {
+                Some(Body::Auth(_)) => Heard::Auth,
+                Some(Body::Frame(_)) => Heard::Frame,
+                Some(Body::Resync(_)) => Heard::Resync,
+                _ => Heard::Other,
+            };
+            if let Some(Body::Hello(hello)) = &msg.body
+                && let Ok(id) = DevKey::try_from(hello.device_id.as_slice())
+                && self.devices.iter().any(|d| d.device_id == id)
+            {
+                self.named.entry(sid).or_insert(id);
+            }
+            let alerts = self.server.alerts().len();
             let reply = self.server.on_message(sid, msg);
+            let alerted = self.server.alerts()[alerts..].iter().any(|a| {
+                matches!(
+                    a,
+                    Alert::BadSignature(_) | Alert::WrongHardware(_) | Alert::RevokedDevice(_)
+                )
+            });
+            self.judge(sid, heard, &reply.out, reply.close, alerted);
             for out in &reply.out {
                 self.send_down(i, out);
             }
@@ -1610,7 +1709,7 @@ impl<S: ProtocolServer> Driver<S> {
             self.server.set_state(id, DeviceState::Active);
             self.events.push(Event::State {
                 device_id: *id,
-                revoked: false,
+                state: DeviceState::Active,
             });
             for class in Class::ALL {
                 self.release_quarantine(id, class);
@@ -1674,6 +1773,7 @@ impl<S: ProtocolServer> Driver<S> {
                 impostor: link.impostor,
                 impostor_anchors: link.impostor_anchors,
                 applied: d.applied().to_vec(),
+                installs: d.sink().installs.clone(),
                 trust: d.trust_store().clone(),
             });
             snap.restarts.push(d.restarts.clone());

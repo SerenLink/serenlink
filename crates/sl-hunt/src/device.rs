@@ -31,7 +31,7 @@ use sl_proto::wire::{Body, Envelope, Fetch, Offer, Report};
 use sl_server_core::test_identity::{self, HARDWARE_ID};
 
 use crate::op::Edge;
-use crate::oracle::Span;
+use crate::oracle::{Install, Span};
 
 pub const HOSTNAME: &str = "ingest.sim";
 
@@ -90,6 +90,10 @@ pub struct HuntSink {
     pub mem: MemSink,
     /// Applies deferred and not yet finished, oldest first: exactly `Control`'s own list.
     pub deferred: Vec<Manifest>,
+    /// Everything installed, for the oracle.
+    pub installs: Vec<Install>,
+    /// The device's `known_utc` at its last call.
+    now_utc_ms: Option<u64>,
 }
 
 impl ArtifactSink for HuntSink {
@@ -110,6 +114,11 @@ impl ArtifactSink for HuntSink {
     }
 
     fn apply(&mut self, m: &Manifest) -> ApplyResult {
+        self.installs.push(Install {
+            kind: m.kind,
+            version: m.version,
+            utc_ms: self.now_utc_ms,
+        });
         let result = self.mem.apply(m);
         if result == ApplyResult::Deferred {
             self.deferred.push(m.clone());
@@ -178,7 +187,8 @@ pub struct HuntDevice {
     /// no invariant could be held after it.
     spared: [Vec<Range<u64>>; 3],
     /// Whether it records time anchors and keeps `truth`, for a harness that checks what a
-    /// decoder makes of the records. Off in every profile here.
+    /// decoder makes of the records. Of the profiles only control has it on, so that its devices
+    /// learn the time and artifacts expire.
     pub anchoring: bool,
     /// Every value recorded while anchoring, by boot, local id and monotonic time.
     pub truth: BTreeMap<(u32, u32, u64), Value>,
@@ -207,6 +217,9 @@ pub struct HuntDevice {
     /// first active poll of the next: refusals queued before a disconnect are sent then. A
     /// reboot discards the queue, and this with it.
     refusable_before: BTreeMap<(ArtifactKind, u32), Vec<u8>>,
+    /// The `fresh_until` of each (kind, version) it was ever offered: past it, the device may
+    /// refuse that one as stale.
+    fresh_until: BTreeMap<(ArtifactKind, u32), u64>,
     /// Refusals sent this connection: the control lane reports each once per session.
     refusals_sent: BTreeSet<(ArtifactKind, u32)>,
     /// The (kind, version) of the Fetch sent and not yet answered this connection.
@@ -354,9 +367,42 @@ impl HuntDevice {
             trust_withdrawn: BTreeSet::new(),
             refusable: BTreeMap::new(),
             refusable_before: BTreeMap::new(),
+            fresh_until: BTreeMap::new(),
             refusals_sent: BTreeSet::new(),
             fetch_in_flight: None,
             explained: Vec::new(),
+        }
+    }
+
+    /// UTC now, by the latest valid GNSS anchor of this boot, as the device must reckon it (spec
+    /// 4.5): each anchor `record` gives says `UTC_BASE_MS` past the monotonic clock. `None` before
+    /// the first.
+    pub fn known_utc(&self) -> Option<u64> {
+        (self.anchored_boot == Some(self.boot_id)).then_some(UTC_BASE_MS + self.mono_ms)
+    }
+
+    /// Whether the device knows `m` to be past its `fresh_until`.
+    pub fn knows_stale(&self, m: &Manifest) -> bool {
+        matches!((self.known_utc(), m.fresh_until_ms), (Some(now), Some(fresh)) if now > fresh)
+    }
+
+    /// The device is about to act: what it installs, it installs now. Returns the version of its
+    /// trust store, for `note_trust`.
+    fn before_call(&mut self) -> u64 {
+        self.sink_mut().now_utc_ms = self.known_utc();
+        self.trust_store().version
+    }
+
+    /// The device's trust store was version `before` until it acted: a newer one was installed.
+    fn note_trust(&mut self, before: u64) {
+        let version = self.trust_store().version;
+        if version > before {
+            let utc_ms = self.known_utc();
+            self.sink_mut().installs.push(Install {
+                kind: ArtifactKind::Trust,
+                version: version as u32,
+                utc_ms,
+            });
         }
     }
 
@@ -723,6 +769,7 @@ impl HuntDevice {
                 && u64::from(m.version) > trust.version
                 && !self.trust_failed.contains(&m.version)
                 && !self.trust_withdrawn.contains(&m.version)
+                && !self.knows_stale(m)
                 && verify_manifest(signed, trust).is_ok()
         });
         if pending {
@@ -776,6 +823,12 @@ impl HuntDevice {
                 continue;
             }
             if held {
+                let utc_ms = self.known_utc();
+                self.sink_mut().installs.push(Install {
+                    kind,
+                    version: m.version,
+                    utc_ms,
+                });
                 self.sink_mut().mem.apply_now(&m);
                 self.dev_mut().set_running(kind, m.version);
             } else {
@@ -836,6 +889,12 @@ impl HuntDevice {
         let to_lane = match &msg.body {
             Some(Body::Offer(offer)) if lane => {
                 self.last_offer = Some(offer.clone());
+                for m in manifests(offer) {
+                    if let Some(at) = m.fresh_until_ms {
+                        let known = self.fresh_until.entry((m.kind, m.version)).or_insert(at);
+                        *known = at.min(*known);
+                    }
+                }
                 self.trust_withdrawn.clear();
                 Some(Lane::Offer)
             }
@@ -854,7 +913,9 @@ impl HuntDevice {
         };
         let now = self.mono_ms;
         let before = self.dev().server_anchors();
+        let trust = self.before_call();
         let result = self.dev_mut().receive(msg, now);
+        self.note_trust(trust);
         // The server's clock, from the Welcome of an authenticated session.
         self.server_anchors += self.dev().server_anchors() - before;
         if let Some(lane) = to_lane {
@@ -893,7 +954,9 @@ impl HuntDevice {
         // only one dead already can be.
         let before = self.log().storage().is_dead().then(|| self.sink().clone());
         let now = self.mono_ms;
+        let trust = self.before_call();
         let out = self.dev_mut().poll(now);
+        self.note_trust(trust);
         if self.dev_mut().take_storage_fault().is_some()
             && let Some(sink) = before
         {
@@ -936,6 +999,16 @@ impl HuntDevice {
                 {
                     self.explained.push((kind, r.version, r.reason));
                 }
+                if r.outcome == Outcome::Refused as u32
+                    && r.reason == u32::from(Refusal::Stale.code())
+                    && let Some(now) = self.known_utc()
+                    && self
+                        .fresh_until
+                        .get(&(kind, r.version))
+                        .is_some_and(|fresh| now > *fresh)
+                {
+                    self.explained.push((kind, r.version, r.reason));
+                }
             }
             // The first active poll sends everything queued before the last drop.
             self.refusable_before.clear();
@@ -968,7 +1041,7 @@ impl HuntDevice {
         // trust slots too, so the clone's store is the one they hold.
         let sink = HuntSink {
             mem: self.sink().mem.clone(),
-            deferred: Vec::new(),
+            ..HuntSink::default()
         };
         let mut image = self.log().storage().clone();
         // Taken from a storage whose power is cut, it is written to one whose power is on.
@@ -1008,6 +1081,7 @@ impl HuntDevice {
             trust_withdrawn: BTreeSet::new(),
             refusable: BTreeMap::new(),
             refusable_before: BTreeMap::new(),
+            fresh_until: BTreeMap::new(),
             refusals_sent: BTreeSet::new(),
             fetch_in_flight: None,
             explained: Vec::new(),

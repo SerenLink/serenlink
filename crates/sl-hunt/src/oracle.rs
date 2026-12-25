@@ -6,11 +6,13 @@ use std::fmt;
 use sl_core::session::Phase;
 use sl_proto::artifact::{ArtifactKind, Outcome, Reason};
 use sl_proto::frame::ChainHash;
+use sl_proto::ids::Class;
 use sl_proto::manifest::Manifest;
 use sl_proto::trust::TrustStore;
+use sl_proto::wire::DeviceState;
 use sl_sim::refserver::Alert;
 
-use crate::device::{BlockKey, SealRec, verify_manifest};
+use crate::device::{BlockKey, SealRec, read_manifest, verify_manifest};
 
 pub type DevKey = [u8; 16];
 
@@ -94,8 +96,58 @@ pub struct DeviceView {
     pub impostor_anchors: u64,
     /// Everything its sink applied, oldest first, with each body's sha256.
     pub applied: Vec<(Manifest, [u8; 32])>,
+    /// Every artifact it installed, trust stores included, oldest first.
+    pub installs: Vec<Install>,
     /// The trust store its anchor holds.
     pub trust: TrustStore,
+}
+
+/// A device handed an artifact to its sink to apply, made a deferred one active, or took a new
+/// trust store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Install {
+    pub kind: ArtifactKind,
+    pub version: u32,
+    /// UTC at that moment by the latest valid GNSS anchor of the boot; `None` before the first.
+    pub utc_ms: Option<u64>,
+}
+
+/// What of a device's messages an `Answer` is to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Heard {
+    /// Nothing: a commit that landed late, a release from quarantine, a backup.
+    Nothing,
+    Auth,
+    Frame,
+    Resync,
+    Other,
+}
+
+/// What the server told a device, as far as the device's state decides it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Said {
+    Challenge,
+    /// A Welcome naming this state.
+    Welcome(i32),
+    UpdateRequired,
+    /// Credit for this class.
+    Credit(u32),
+    Other,
+}
+
+/// What the server did at once on one session, as it did it: before any link loses it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Answer {
+    /// The id the session's Hello named, as the server got it.
+    pub device_id: DevKey,
+    pub sid: u64,
+    pub heard: Heard,
+    pub said: Vec<Said>,
+    pub closed: bool,
+    /// The server raised an alert that says why it refuses an Auth.
+    pub alerted: bool,
+    /// The classes with something in quarantine, whose credit may be held back (spec 5.3).
+    pub quarantined: [bool; 3],
 }
 
 /// Things that happened during an op that the snapshot cannot show.
@@ -123,7 +175,18 @@ pub enum Event {
     Expect { device_id: DevKey, why: Expected },
     /// The registry changed this device's state. While it is revoked, each proof of itself is
     /// refused with an alert.
-    State { device_id: DevKey, revoked: bool },
+    State {
+        device_id: DevKey,
+        state: DeviceState,
+    },
+    /// The server saw two copies of this device fight over its epoch, and moves it to `Hold` by
+    /// itself if it is `Active` then.
+    Fight { device_id: DevKey },
+    /// A commit was made to fail, or the server to crash: from here on it may close a session at
+    /// its Auth to load the device again, and say nothing.
+    CommitFault,
+    /// The server answered on a session, or sent something of its own accord.
+    Answer(Answer),
 }
 
 /// What may explain an `Alert::Artifact` (control profile).
@@ -196,11 +259,17 @@ pub enum Invariant {
     CreditClose,
     /// C1: a device applied something (or its trust anchor holds a store) that is not validly
     /// signed under the trust store it held for its hardware, is not newer than what it ran
-    /// before, or whose manifest or body is not the one published.
+    /// before, or whose manifest or body is not the one published; or it installed what it knew to
+    /// be past its `fresh_until`.
     BadApply,
     /// C2: after the heal, a connected device does not run, of some kind, the version its
     /// server's last Offer holds, and has not deferred it.
     OfferStuck,
+    /// D1: the server did not treat a device as its state in the registry asks (spec 5.4): it told
+    /// a revoked one more than its Challenge, refused another that proved itself, named another
+    /// state in its Welcome, gave credit to or took a frame from one whose state or session takes
+    /// no data, or withheld a class's credit from one whose state does.
+    WrongState,
 }
 
 impl fmt::Display for Invariant {
@@ -240,6 +309,23 @@ pub fn hex(h: &ChainHash) -> String {
     h[..4].iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// What a session was opened as.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Opened {
+    /// By a Welcome naming a state that takes data, or one that does not.
+    Welcomed { takes_data: bool },
+    /// By an UpdateRequired.
+    UpdateOnly,
+}
+
+/// Spec 5.4's column of credit.
+fn takes_data(state: DeviceState) -> bool {
+    match state {
+        DeviceState::Active | DeviceState::Stolen => true,
+        DeviceState::Unclaimed | DeviceState::Hold | DeviceState::Revoked => false,
+    }
+}
+
 /// A block that left a device's log while not in the last backup.
 #[derive(Clone, Debug)]
 struct Vanished {
@@ -274,11 +360,23 @@ pub struct Oracle {
     expected: BTreeSet<(DevKey, Expected)>,
     /// The device ids that are revoked now, each of which may be refused with an alert.
     revoked: BTreeSet<DevKey>,
+    /// The state the registry holds per device id: `Active` until an `Event::State`.
+    states: BTreeMap<DevKey, DeviceState>,
+    /// The device ids the server may have moved from `Active` to `Hold` itself.
+    fought: BTreeSet<DevKey>,
+    /// What each session was opened as, once it is.
+    sessions: BTreeMap<u64, Opened>,
+    /// The sessions that have had their Auth.
+    proved: BTreeSet<u64>,
+    /// An `Event::CommitFault` has happened.
+    commit_fault: bool,
     /// How much of the alert log has been checked against `revoked`.
     alerts_seen: usize,
     /// Per device, how many of its applies have been checked, and the trust store it held at
     /// the last snapshot.
     control: Vec<(usize, Option<TrustStore>)>,
+    /// Per device, how many of its installs have been checked.
+    installs: Vec<usize>,
 }
 
 impl Oracle {
@@ -298,6 +396,102 @@ impl Oracle {
             )),
             _ => None,
         })
+    }
+
+    /// D1, on what the server did on one session, in the order it did it.
+    fn check_state(&mut self, a: &Answer) -> Result<(), String> {
+        let state = self
+            .states
+            .get(&a.device_id)
+            .copied()
+            .unwrap_or(DeviceState::Active);
+        let what = format!("device {:02x?}, which is {state:?},", &a.device_id[..4]);
+        // The session's first Auth: any other is out of its turn, and closes it.
+        let proves = a.heard == Heard::Auth && self.proved.insert(a.sid);
+        if state == DeviceState::Revoked {
+            return match a.said.iter().find(|s| **s != Said::Challenge) {
+                Some(said) => Err(format!("{what} was sent {said:?}")),
+                None => Ok(()),
+            };
+        }
+        if proves && a.closed && a.said.is_empty() && !a.alerted && !self.commit_fault {
+            return Err(format!("{what} was refused at its Auth"));
+        }
+        // The Welcome that follows a Resync opens the session anew.
+        if a.heard == Heard::Resync {
+            self.sessions.remove(&a.sid);
+        }
+        for said in &a.said {
+            match said {
+                Said::Welcome(named) => {
+                    let named = DeviceState::try_from(*named)
+                        .map_err(|_| format!("{what} was welcomed as state {named}"))?;
+                    let held = state == DeviceState::Active
+                        && named == DeviceState::Hold
+                        && self.fought.contains(&a.device_id);
+                    if named != state && !held {
+                        return Err(format!("{what} was welcomed as {named:?}"));
+                    }
+                    let takes_data = takes_data(named);
+                    self.sessions.insert(a.sid, Opened::Welcomed { takes_data });
+                    let withheld = Class::ALL.into_iter().find(|c| {
+                        takes_data
+                            && !a.quarantined[c.index()]
+                            && !a.said.contains(&Said::Credit(*c as u32))
+                    });
+                    if let Some(class) = withheld {
+                        return Err(format!("{what} was welcomed without credit for {class:?}"));
+                    }
+                }
+                Said::UpdateRequired => {
+                    self.sessions.insert(a.sid, Opened::UpdateOnly);
+                }
+                Said::Credit(class) => {
+                    let full = Opened::Welcomed { takes_data: true };
+                    if !takes_data(state) || self.sessions.get(&a.sid) != Some(&full) {
+                        return Err(format!("{what} was given credit for class {class}"));
+                    }
+                }
+                Said::Challenge | Said::Other => {}
+            }
+        }
+        if a.heard == Heard::Frame
+            && !a.closed
+            && self
+                .sessions
+                .get(&a.sid)
+                .is_some_and(|s| !takes_data(state) || *s != Opened::Welcomed { takes_data: true })
+        {
+            return Err(format!(
+                "{what} sent a frame, and its session was not closed"
+            ));
+        }
+        Ok(())
+    }
+
+    /// C1 on each device: nothing was installed that the device knew to be stale (spec 4.5).
+    fn check_fresh(&mut self, snap: &Snapshot) -> Result<(), String> {
+        if self.installs.len() < snap.devices.len() {
+            self.installs.resize(snap.devices.len(), 0);
+        }
+        for (i, (d, checked)) in snap.devices.iter().zip(&mut self.installs).enumerate() {
+            for install in &d.installs[*checked..] {
+                let (kind, version) = (install.kind, install.version);
+                let fresh_until = self
+                    .published
+                    .get(&(kind, version))
+                    .and_then(|(signed, _)| read_manifest(signed)?.fresh_until_ms);
+                if let (Some(now), Some(fresh)) = (install.utc_ms, fresh_until)
+                    && now > fresh
+                {
+                    return Err(format!(
+                        "device {i} installed {kind:?} version {version} at {now}, stale since {fresh}"
+                    ));
+                }
+            }
+            *checked = d.installs.len();
+        }
+        Ok(())
     }
 
     /// Check the invariants that must hold after every op.
@@ -359,12 +553,21 @@ impl Oracle {
                         self.trust_stores.insert(store.clone());
                     }
                 }
-                Event::State { device_id, revoked } => {
-                    if *revoked {
+                Event::State { device_id, state } => {
+                    self.states.insert(*device_id, *state);
+                    if *state == DeviceState::Revoked {
                         self.revoked.insert(*device_id);
                     } else {
                         reinstated.push(*device_id);
                     }
+                }
+                Event::Fight { device_id } => {
+                    self.fought.insert(*device_id);
+                }
+                Event::CommitFault => self.commit_fault = true,
+                Event::Answer(answer) => {
+                    self.check_state(answer)
+                        .map_err(|detail| fail(Invariant::WrongState, detail))?;
                 }
                 Event::Expect { device_id, why } => {
                     self.expected.insert((*device_id, *why));
@@ -381,7 +584,8 @@ impl Oracle {
         }
 
         // C1.
-        self.check_applied(snap)
+        self.check_fresh(snap)
+            .and_then(|()| self.check_applied(snap))
             .map_err(|detail| fail(Invariant::BadApply, detail))?;
 
         // S1.

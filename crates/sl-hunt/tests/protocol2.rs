@@ -46,6 +46,7 @@ fn snap(ledger: &[SealRec]) -> Snapshot {
         impostor: false,
         impostor_anchors: 0,
         applied: Vec::new(),
+        installs: Vec::new(),
         trust: sl_server_core::test_identity::trust(),
     });
     s

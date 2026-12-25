@@ -15,13 +15,21 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/sl-plants.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 targets=$root/target/plants
 
-# name | profile | expected invariants | extra generation flags
+# name | profile | expected invariants | extra flags. A plant with a bug for each server is run on both.
 plants=(
     "trim-on-commit|baseline|PrematureTrim SilentLoss|"
     "no-dedup|identity|Duplicate|"
     "silent-evict|baseline|PrematureTrim SilentLoss|--capacity 65536 --without PowerCut"
     "resume-from-sent|link|PrematureTrim Undelivered|"
     "hidden-outage|baseline|HiddenOutage|"
+    "revoked-welcomed|everything|WrongState|"
+    "revoked-welcomed|gateway|WrongState|--server gateway"
+    "hold-credited|everything|WrongState|"
+    "hold-credited|gateway|WrongState|--server gateway"
+    "stolen-refused|everything|UnexpectedAlert|"
+    "stolen-refused|gateway|UnexpectedAlert|--server gateway"
+    "stale-applied|control|BadApply|--server gateway"
+    "stale-deferred|control|BadApply|--server gateway"
 )
 
 # Copied with new times (-m), and the control and the plants each get a target directory: cargo
