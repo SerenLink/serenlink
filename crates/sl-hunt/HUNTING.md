@@ -68,7 +68,7 @@ $H shrink --profile everything --seed 42 --differential --id DIFF-001
   `Impostor`, weight zero in every other profile. `Relay` exercises only the device's half of
   the binding check: the device refuses the server's Challenge before it signs anything, so
   the server never sees an Auth from the other channel. The server's half (an Auth signed over
-  channel A presented on channel B) is covered by `crates/sl-sim/tests/binding.rs`, on every
+  channel A presented on channel B) is covered by `crates/sl-sim/src/suite/binding.rs`, on every
   server.
   `control`: the control lane. Only this profile's devices route Offers and Chunks to
   `sl_core::control::Control`, with a `MemSink` and a trust anchor over their log's meta slots, and start at configuration

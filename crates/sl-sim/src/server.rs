@@ -111,27 +111,3 @@ pub trait NewServer: ProtocolServer + Sized {
         true
     }
 }
-
-/// Run each named generic test, `fn name<S: NewServer>()`, on every server: the reference
-/// server (`on_refserver::name`) and the gateway on `MemStore` (`on_gateway::name`).
-#[macro_export]
-macro_rules! every_server {
-    ($($name:ident),* $(,)?) => {
-        mod on_refserver {
-            $(
-                #[test]
-                fn $name() {
-                    super::$name::<$crate::refserver::RefServer>();
-                }
-            )*
-        }
-        mod on_gateway {
-            $(
-                #[test]
-                fn $name() {
-                    super::$name::<$crate::gateway::SimGateway>();
-                }
-            )*
-        }
-    };
-}

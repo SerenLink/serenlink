@@ -381,7 +381,7 @@ Known and left, from the reviews of the gateway:
   `RefServer`'s `Unreadable` doc comment wraps oddly and a wildcard arm in its unread match would
   absorb a new variant; `contract.rs` asserts `committed_next == 3` twice.
 - **Simulator and hunt.** Reads of an unknown device panic in `RefServer` and return nothing in
-  `MemStore`; `both_servers!` hard-codes `SimGateway` (now `every_server!`); a
+  `MemStore`; `both_servers!` hard-codes `SimGateway` (now `suite_on!`); a
   `World` default parameter is unused in expression position, `inject` is always true, and there
   are two copies of `stored_hashes`. Transcripts accumulate on runs without `--differential`,
   `compare_transcripts` rescans the whole transcript every op, and `record` skips an unmapped

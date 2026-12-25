@@ -2,6 +2,10 @@
 //! or device changes, downloads a boat applies and reports, and what a server refuses.
 use std::collections::BTreeMap;
 
+use crate::boat::Boat;
+use crate::refserver::{Alert, SessionId};
+use crate::server::{NewServer, ProtocolServer};
+use crate::world::World;
 use sl_proto::artifact::{ArtifactKind, MAX_CHUNK, Outcome, Reason};
 use sl_proto::ids::Class;
 use sl_proto::manifest::Manifest;
@@ -9,10 +13,6 @@ use sl_proto::refusal::Refusal;
 use sl_proto::wire::{Body, Chunk, DeviceState, Envelope, Fetch, Hello, Report, Resync};
 use sl_server_core::store::{Published, Registration};
 use sl_server_core::test_identity::{self, HARDWARE_ID, RELEASE_SEED, ROGUE_SEED};
-use sl_sim::boat::Boat;
-use sl_sim::refserver::{Alert, SessionId};
-use sl_sim::server::{NewServer, ProtocolServer};
-use sl_sim::world::World;
 
 const ROOMY: u64 = 64 << 20;
 /// A release key only the trust store version 2 below holds.
@@ -103,7 +103,7 @@ fn handshake<S: ProtocolServer>(
     server: &mut S,
     boat: &mut Boat,
 ) -> (SessionId, Hello, Vec<Envelope>) {
-    let binding = sl_sim::TEST_BINDING;
+    let binding = crate::TEST_BINDING;
     let hello = boat.connect(binding).expect("the boat says Hello");
     let Some(Body::Hello(said)) = hello.body.clone() else {
         panic!("a Hello first");
@@ -124,7 +124,7 @@ fn handshake<S: ProtocolServer>(
     (sid, said, reply.out)
 }
 
-fn the_offer_after_the_welcome_skips_what_runs<S: NewServer>() {
+pub fn the_offer_after_the_welcome_skips_what_runs<S: NewServer>() {
     let mut w = World::<S>::new(1, ROOMY);
     let device = w.boats[0].device_id;
 
@@ -165,7 +165,7 @@ fn the_offer_after_the_welcome_skips_what_runs<S: NewServer>() {
     );
 }
 
-fn a_fleet_change_and_a_pin_reoffer_mid_session<S: NewServer>() {
+pub fn a_fleet_change_and_a_pin_reoffer_mid_session<S: NewServer>() {
     let mut w = World::<S>::new(2, ROOMY);
     w.connect(0);
     w.connect(1);
@@ -238,7 +238,7 @@ fn a_fleet_change_and_a_pin_reoffer_mid_session<S: NewServer>() {
     assert!(w.server.reports(&w.boats[1].device_id).is_empty());
 }
 
-fn a_boat_downloads_applies_and_reports<S: NewServer>() {
+pub fn a_boat_downloads_applies_and_reports<S: NewServer>() {
     let mut w = World::<S>::new(1, ROOMY);
     let device = w.boats[0].device_id;
     let tables = body(40 << 10, 4);
@@ -264,7 +264,7 @@ fn a_boat_downloads_applies_and_reports<S: NewServer>() {
     );
 }
 
-fn a_download_survives_a_cut_at_every_chunk_boundary<S: NewServer>() {
+pub fn a_download_survives_a_cut_at_every_chunk_boundary<S: NewServer>() {
     let mut w = World::<S>::new(1, ROOMY);
     let device = w.boats[0].device_id;
     let tables = body(100 << 10, 5);
@@ -307,7 +307,7 @@ fn a_download_survives_a_cut_at_every_chunk_boundary<S: NewServer>() {
     );
 }
 
-fn a_trust_store_arrives_and_its_new_key_signs_the_next_artifact<S: NewServer>() {
+pub fn a_trust_store_arrives_and_its_new_key_signs_the_next_artifact<S: NewServer>() {
     let mut w = World::<S>::new(1, ROOMY);
     let device = w.boats[0].device_id;
     fleet(&mut w.server, ArtifactKind::Trust, 2, &store_with_new_key());
@@ -360,7 +360,7 @@ fn store_with_new_key() -> Vec<u8> {
 /// A boat offline through a key rotation is offered, at its next Hello, the store that adds
 /// the key and the tables that key signed, together: it takes both in that one session, and
 /// refuses nothing on the way.
-fn a_rotation_offered_at_once_lands_in_one_session<S: NewServer>() {
+pub fn a_rotation_offered_at_once_lands_in_one_session<S: NewServer>() {
     let mut w = World::<S>::new(1, ROOMY);
     let device = w.boats[0].device_id;
     let tables = body(20_000, 8);
@@ -395,7 +395,7 @@ fn a_rotation_offered_at_once_lands_in_one_session<S: NewServer>() {
     assert!(w.server.alerts().is_empty(), "{:?}", w.server.alerts());
 }
 
-fn a_pinned_configuration_reaches_only_its_device<S: NewServer>() {
+pub fn a_pinned_configuration_reaches_only_its_device<S: NewServer>() {
     let mut w = World::<S>::new(2, ROOMY);
     let (mine, other) = (w.boats[0].device_id, w.boats[1].device_id);
     let config = body(900, 7);
@@ -419,7 +419,7 @@ fn a_pinned_configuration_reaches_only_its_device<S: NewServer>() {
     assert!(w.server.alerts().is_empty());
 }
 
-fn a_stale_fetch_gets_an_empty_chunk<S: NewServer>() {
+pub fn a_stale_fetch_gets_an_empty_chunk<S: NewServer>() {
     let mut w = World::<S>::new(1, ROOMY);
     let tables = body(5000, 8);
     let m = release(ArtifactKind::Tables, 2, &tables);
@@ -454,7 +454,7 @@ fn a_stale_fetch_gets_an_empty_chunk<S: NewServer>() {
     );
 }
 
-fn a_fetch_before_active_closes<S: NewServer>() {
+pub fn a_fetch_before_active_closes<S: NewServer>() {
     let mut w = World::<S>::new(1, ROOMY);
     let tables = body(5000, 9);
     fleet(&mut w.server, ArtifactKind::Tables, 2, &tables);
@@ -476,15 +476,15 @@ fn a_fetch_before_active_closes<S: NewServer>() {
 
     // Before the Hello.
     for msg in [fetch(), report()] {
-        let sid = w.server.connect(sl_sim::TEST_BINDING);
+        let sid = w.server.connect(crate::TEST_BINDING);
         assert!(w.server.on_message(sid, msg).close);
         w.server.disconnect(sid);
     }
 
     // Challenged, not yet proved.
     for msg in [fetch(), report()] {
-        let hello = w.boats[0].connect(sl_sim::TEST_BINDING).unwrap();
-        let sid = w.server.connect(sl_sim::TEST_BINDING);
+        let hello = w.boats[0].connect(crate::TEST_BINDING).unwrap();
+        let sid = w.server.connect(crate::TEST_BINDING);
         let reply = w.server.on_message(sid, hello);
         assert!(matches!(reply.out[0].body, Some(Body::Challenge(_))));
         assert!(w.server.on_message(sid, msg).close);
@@ -494,7 +494,7 @@ fn a_fetch_before_active_closes<S: NewServer>() {
     assert!(w.server.reports(&w.boats[0].device_id).is_empty());
 }
 
-fn a_fetch_or_a_report_ends_the_resync_window<S: NewServer>() {
+pub fn a_fetch_or_a_report_ends_the_resync_window<S: NewServer>() {
     let mut w = World::<S>::new(1, ROOMY);
     let resync = || Envelope::of(Body::Resync(Resync {}));
     let fetch = Envelope::of(Body::Fetch(Fetch {
@@ -527,7 +527,7 @@ fn a_fetch_or_a_report_ends_the_resync_window<S: NewServer>() {
     }
 }
 
-fn a_refusal_is_recorded_and_alerted<S: NewServer>() {
+pub fn a_refusal_is_recorded_and_alerted<S: NewServer>() {
     let mut w = World::<S>::new(1, ROOMY);
     let device = w.boats[0].device_id;
     let tables = body(4000, 10);
@@ -561,7 +561,7 @@ fn a_refusal_is_recorded_and_alerted<S: NewServer>() {
 
 /// A default is for one hardware id: a boat of other hardware is offered nothing of it, at its
 /// Hello or later, even where its own hardware has none.
-fn a_default_for_other_hardware_is_not_offered<S: NewServer>() {
+pub fn a_default_for_other_hardware_is_not_offered<S: NewServer>() {
     let mut w = World::<S>::new(1, ROOMY);
     let b = body(3000, 14);
     let theirs = for_other_hardware(ArtifactKind::Tables, 3, &b);
@@ -590,7 +590,7 @@ fn a_default_for_other_hardware_is_not_offered<S: NewServer>() {
 }
 
 /// A configuration has a fleet default as every kind has.
-fn a_default_configuration_reaches_every_boat_of_its_hardware<S: NewServer>() {
+pub fn a_default_configuration_reaches_every_boat_of_its_hardware<S: NewServer>() {
     let mut w = World::<S>::new(2, ROOMY);
     let config = body(700, 15);
     let m = fleet(&mut w.server, ArtifactKind::Configuration, 2, &config);
@@ -605,7 +605,7 @@ fn a_default_configuration_reaches_every_boat_of_its_hardware<S: NewServer>() {
 }
 
 /// The registry may be wrong about a device's hardware. The device is not.
-fn a_boat_refuses_what_is_for_other_hardware<S: NewServer>() {
+pub fn a_boat_refuses_what_is_for_other_hardware<S: NewServer>() {
     let mut w = World::<S>::new(1, ROOMY);
     let device = w.boats[0].device_id;
     let wrong = Registration {
@@ -628,7 +628,7 @@ fn a_boat_refuses_what_is_for_other_hardware<S: NewServer>() {
 }
 
 /// The servers pass a reason on as it came, one they do not know included.
-fn a_reason_is_kept_as_the_device_sent_it<S: NewServer>() {
+pub fn a_reason_is_kept_as_the_device_sent_it<S: NewServer>() {
     let mut w = World::<S>::new(1, ROOMY);
     let device = w.boats[0].device_id;
     let (sid, _, _) = handshake(&mut w.server, &mut w.boats[0]);
@@ -651,7 +651,7 @@ fn a_reason_is_kept_as_the_device_sent_it<S: NewServer>() {
 
 /// A device that learns the time during a download refuses what it had begun to fetch: between
 /// two chunks, or after the last. The session goes on, and a Fetch is still answered.
-fn a_stale_refusal_during_a_download_is_kept_and_the_session_goes_on<S: NewServer>() {
+pub fn a_stale_refusal_during_a_download_is_kept_and_the_session_goes_on<S: NewServer>() {
     let reason: u32 = Refusal::Stale.code().into();
     let b = body(MAX_CHUNK + 100, 17);
     for fetched in 1..=2 {
@@ -705,7 +705,7 @@ fn a_stale_refusal_during_a_download_is_kept_and_the_session_goes_on<S: NewServe
     }
 }
 
-fn a_big_download_leaves_the_durable_lane_alone<S: NewServer>() {
+pub fn a_big_download_leaves_the_durable_lane_alone<S: NewServer>() {
     let mut w = World::<S>::new(1, ROOMY);
     let device = w.boats[0].device_id;
     let firmware = body(16 << 20, 11);
@@ -742,7 +742,7 @@ fn a_big_download_leaves_the_durable_lane_alone<S: NewServer>() {
     assert!(w.server.alerts().is_empty());
 }
 
-fn a_deferred_apply_reports_later<S: NewServer>() {
+pub fn a_deferred_apply_reports_later<S: NewServer>() {
     let mut w = World::<S>::new(1, ROOMY);
     let device = w.boats[0].device_id;
     w.boats[0].sink_mut().set_defer(true);
@@ -778,7 +778,7 @@ fn a_deferred_apply_reports_later<S: NewServer>() {
 /// A deferral lives in RAM: a reboot forgets it, and the shell's late word on it makes nothing
 /// active. The sink kept the body, so the next session fetches its last byte, checks it, and
 /// the sink defers it again.
-fn a_reboot_forgets_a_deferral<S: NewServer>() {
+pub fn a_reboot_forgets_a_deferral<S: NewServer>() {
     let mut w = World::<S>::new(1, ROOMY);
     let device = w.boats[0].device_id;
     w.boats[0].sink_mut().set_defer(true);
@@ -811,7 +811,7 @@ fn a_reboot_forgets_a_deferral<S: NewServer>() {
 /// A pin cleared back to an older fleet default while the boat runs the pinned version: the
 /// server filters by what the boat reported applied, so it offers nothing older, the boat
 /// refuses nothing, and its status still says applied.
-fn a_cleared_pin_offers_nothing_older_than_what_was_applied<S: NewServer>() {
+pub fn a_cleared_pin_offers_nothing_older_than_what_was_applied<S: NewServer>() {
     let mut w = World::<S>::new(1, ROOMY);
     let device = w.boats[0].device_id;
     let v3 = fleet(&mut w.server, ArtifactKind::Tables, 3, &body(4000, 3));
@@ -839,27 +839,4 @@ fn a_cleared_pin_offers_nothing_older_than_what_was_applied<S: NewServer>() {
         reported(&w.server, &device),
         vec![(ArtifactKind::Tables, 5, Outcome::Applied, NO_REASON)]
     );
-}
-
-sl_sim::every_server! {
-    a_cleared_pin_offers_nothing_older_than_what_was_applied,
-    a_rotation_offered_at_once_lands_in_one_session,
-    a_reboot_forgets_a_deferral,
-    the_offer_after_the_welcome_skips_what_runs,
-    a_fleet_change_and_a_pin_reoffer_mid_session,
-    a_boat_downloads_applies_and_reports,
-    a_download_survives_a_cut_at_every_chunk_boundary,
-    a_trust_store_arrives_and_its_new_key_signs_the_next_artifact,
-    a_pinned_configuration_reaches_only_its_device,
-    a_stale_fetch_gets_an_empty_chunk,
-    a_fetch_before_active_closes,
-    a_fetch_or_a_report_ends_the_resync_window,
-    a_refusal_is_recorded_and_alerted,
-    a_default_for_other_hardware_is_not_offered,
-    a_default_configuration_reaches_every_boat_of_its_hardware,
-    a_boat_refuses_what_is_for_other_hardware,
-    a_reason_is_kept_as_the_device_sent_it,
-    a_stale_refusal_during_a_download_is_kept_and_the_session_goes_on,
-    a_big_download_leaves_the_durable_lane_alone,
-    a_deferred_apply_reports_later,
 }

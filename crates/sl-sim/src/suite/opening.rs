@@ -1,8 +1,8 @@
 //! The tables of spec 5.2 on every server: what opens a session, which kind of session it is,
 //! and what a session skips because only a later protocol knows it.
-mod common;
-
-use common::{DEVICE, HOST, first_epoch, junk, seal, signer};
+use super::common::{self, DEVICE, HOST, first_epoch, junk, seal, signer};
+use crate::refserver::{Alert, DeviceKey, Reply, SessionId};
+use crate::server::NewServer;
 use prost::Message as _;
 use sl_proto::artifact::{ArtifactKind, Outcome};
 use sl_proto::auth::{KeySigner, Signer as _, auth_message};
@@ -13,11 +13,9 @@ use sl_proto::wire::{
     Auth, Body, Cursor, DeviceState, Envelope, Fetch, Hello, PROTOCOL_VERSION, Report, Resync,
 };
 use sl_server_core::test_identity::{self, HARDWARE_ID, RELEASE_SEED, registration};
-use sl_sim::refserver::{Alert, DeviceKey, Reply, SessionId};
-use sl_sim::server::NewServer;
 
 const GRANT: [u64; 3] = [1 << 20; 3];
-const BINDING: [u8; 32] = sl_sim::TEST_BINDING;
+const BINDING: [u8; 32] = crate::TEST_BINDING;
 
 /// One device, written out by hand, and one connection of it to a server.
 struct Opening<S> {
@@ -206,7 +204,7 @@ fn kind(msg: &Envelope) -> &'static str {
 
 const FULL: [&str; 4] = ["Welcome", "Credit", "Credit", "Credit"];
 
-fn an_unknown_device_is_challenged_and_refused_only_at_auth<S: NewServer>() {
+pub fn an_unknown_device_is_challenged_and_refused_only_at_auth<S: NewServer>() {
     let mut r = Opening::<S>::with_unknown_device();
     assert_eq!(kinds(&r.hello()), ["Challenge"]);
     assert!(r.auth().close);
@@ -216,7 +214,7 @@ fn an_unknown_device_is_challenged_and_refused_only_at_auth<S: NewServer>() {
     );
 }
 
-fn a_revoked_device_is_named_only_after_its_signature_holds<S: NewServer>() {
+pub fn a_revoked_device_is_named_only_after_its_signature_holds<S: NewServer>() {
     let mut r = Opening::<S>::in_state(DeviceState::Revoked);
     r.hello();
     assert!(r.auth_signed_by_another_key().close);
@@ -229,7 +227,7 @@ fn a_revoked_device_is_named_only_after_its_signature_holds<S: NewServer>() {
     assert_eq!(r.alerts(), [Alert::RevokedDevice(r.id())]);
 }
 
-fn other_hardware_than_the_certificates_is_alerted_and_refused<S: NewServer>() {
+pub fn other_hardware_than_the_certificates_is_alerted_and_refused<S: NewServer>() {
     let mut r = Opening::<S>::in_state(DeviceState::Active);
     r.said.hardware_id = "sl-other".into();
     assert_eq!(kinds(&r.hello()), ["Challenge"], "said only after the Auth");
@@ -246,7 +244,7 @@ fn other_hardware_than_the_certificates_is_alerted_and_refused<S: NewServer>() {
 }
 
 /// The certificate is what is signed: the registry's own field is not what the check reads.
-fn the_hardware_is_the_certificates_and_not_the_registrys<S: NewServer>() {
+pub fn the_hardware_is_the_certificates_and_not_the_registrys<S: NewServer>() {
     let said_by_the_registry = |certificate: Option<Vec<u8>>| {
         let mut r = Opening::<S>::over(S::with_grant(HOST, GRANT), None);
         let mut reg = registration(&DEVICE, signer().public_key(), DeviceState::Active);
@@ -270,7 +268,7 @@ fn the_hardware_is_the_certificates_and_not_the_registrys<S: NewServer>() {
 }
 
 /// The table is worked in order: the first line that applies answers.
-fn the_first_finding_of_an_auth_decides<S: NewServer>() {
+pub fn the_first_finding_of_an_auth_decides<S: NewServer>() {
     let mut r = Opening::<S>::in_state(DeviceState::Revoked);
     r.said.hardware_id = "sl-other".into();
     r.said.protocol_versions = vec![1];
@@ -284,7 +282,7 @@ fn the_first_finding_of_an_auth_decides<S: NewServer>() {
     assert_eq!(r.alerts(), [Alert::WrongHardware(r.id())]);
 }
 
-fn a_malformed_hello_closes<S: NewServer>() {
+pub fn a_malformed_hello_closes<S: NewServer>() {
     let answer = |change: &dyn Fn(&mut Hello)| {
         let mut r = Opening::<S>::in_state(DeviceState::Active);
         change(&mut r.said);
@@ -316,7 +314,7 @@ fn a_malformed_hello_closes<S: NewServer>() {
     assert!(answer(&|h| h.protocol_versions = vec![]));
 }
 
-fn a_device_with_no_version_in_common_can_still_update<S: NewServer>() {
+pub fn a_device_with_no_version_in_common_can_still_update<S: NewServer>() {
     let mut r = Opening::<S>::speaking(&[1]);
     r.publish_firmware_default(9, &[2]);
     r.hello();
@@ -331,7 +329,7 @@ fn a_device_with_no_version_in_common_can_still_update<S: NewServer>() {
     );
 }
 
-fn a_version_below_the_oldest_still_served_can_only_update<S: NewServer>() {
+pub fn a_version_below_the_oldest_still_served_can_only_update<S: NewServer>() {
     // The highest version both speak decides, wherever it stands in either list.
     for (device, server, min_full, full) in [
         (&[2][..], &[2, 3][..], 3, false),
@@ -356,7 +354,7 @@ fn a_version_below_the_oldest_still_served_can_only_update<S: NewServer>() {
 }
 
 /// The device tries a failed update again (spec 4.5): the server serves it as it did before.
-fn an_update_only_session_is_served_a_failed_update_again<S: NewServer>() {
+pub fn an_update_only_session_is_served_a_failed_update_again<S: NewServer>() {
     let mut r = Opening::<S>::speaking(&[1]);
     r.publish_firmware_default(9, &[2]);
     assert_eq!(kinds(&r.open()), ["UpdateRequired", "Offer"]);
@@ -370,7 +368,7 @@ fn an_update_only_session_is_served_a_failed_update_again<S: NewServer>() {
 }
 
 /// A device with nothing to update to is told so: it waits, or tries another server.
-fn an_update_only_session_is_always_sent_an_offer<S: NewServer>() {
+pub fn an_update_only_session_is_always_sent_an_offer<S: NewServer>() {
     let mut r = Opening::<S>::between(&[1], &[2, 5], 0);
     let reply = r.open();
     assert_eq!(kinds(&reply), ["UpdateRequired", "Offer"]);
@@ -392,7 +390,7 @@ fn an_update_only_session_is_always_sent_an_offer<S: NewServer>() {
     assert_eq!(r.fetch(ArtifactKind::Firmware, 9), r.firmware_body(9));
 }
 
-fn an_update_only_session_settles_no_epoch_and_takes_no_data<S: NewServer>() {
+pub fn an_update_only_session_settles_no_epoch_and_takes_no_data<S: NewServer>() {
     // A device with an epoch and a frame committed under it.
     let start = || {
         let mut r = Opening::<S>::in_state(DeviceState::Active);
@@ -430,7 +428,7 @@ fn an_update_only_session_settles_no_epoch_and_takes_no_data<S: NewServer>() {
     assert!(r.report_applied(ArtifactKind::Firmware, 9).close);
 }
 
-fn a_welcome_names_the_highest_shared_version_and_lists_the_servers<S: NewServer>() {
+pub fn a_welcome_names_the_highest_shared_version_and_lists_the_servers<S: NewServer>() {
     let welcome = |device: &[u32], server: &[u32]| {
         let mut r = Opening::<S>::between(device, server, 0);
         common::welcome_of(&r.open().out)
@@ -452,7 +450,7 @@ fn a_welcome_names_the_highest_shared_version_and_lists_the_servers<S: NewServer
     assert_eq!((w.protocol_version, w.protocol_versions), (2, vec![2, 3]));
 }
 
-fn on_hold_nothing_is_uploaded_and_the_control_lane_works<S: NewServer>() {
+pub fn on_hold_nothing_is_uploaded_and_the_control_lane_works<S: NewServer>() {
     let mut r = Opening::<S>::in_state(DeviceState::Hold);
     r.publish_firmware_default(9, &[2]);
     r.hello();
@@ -467,7 +465,7 @@ fn on_hold_nothing_is_uploaded_and_the_control_lane_works<S: NewServer>() {
     assert_eq!(r.server.committed_next(&DEVICE, Class::P0), 0);
 }
 
-fn an_unclaimed_device_has_the_control_lane_alone<S: NewServer>() {
+pub fn an_unclaimed_device_has_the_control_lane_alone<S: NewServer>() {
     let mut r = Opening::<S>::in_state(DeviceState::Unclaimed);
     r.publish_firmware_default(9, &[2]);
     assert_eq!(kinds(&r.open()), ["Welcome", "Offer"]);
@@ -475,7 +473,7 @@ fn an_unclaimed_device_has_the_control_lane_alone<S: NewServer>() {
     assert!(r.frame().close);
 }
 
-fn active_and_stolen_devices_upload<S: NewServer>() {
+pub fn active_and_stolen_devices_upload<S: NewServer>() {
     for state in [DeviceState::Active, DeviceState::Stolen] {
         let mut r = Opening::<S>::in_state(state);
         assert_eq!(kinds(&r.open()), FULL);
@@ -483,7 +481,7 @@ fn active_and_stolen_devices_upload<S: NewServer>() {
     }
 }
 
-fn a_message_from_a_later_protocol_is_skipped_once_a_session_is_open<S: NewServer>() {
+pub fn a_message_from_a_later_protocol_is_skipped_once_a_session_is_open<S: NewServer>() {
     let mut r = Opening::<S>::in_state(DeviceState::Active);
     assert!(r.message_from_a_later_protocol().close, "before the Hello");
     r.reconnect();
@@ -508,7 +506,7 @@ fn a_message_from_a_later_protocol_is_skipped_once_a_session_is_open<S: NewServe
     assert!(!r.report_applied(ArtifactKind::Firmware, 1).close);
 }
 
-fn a_report_from_a_later_protocol_is_skipped<S: NewServer>() {
+pub fn a_report_from_a_later_protocol_is_skipped<S: NewServer>() {
     let (applied, firmware) = (Outcome::Applied as u32, ArtifactKind::Firmware as u32);
     for versions in [&[PROTOCOL_VERSION], &[1]] {
         let mut r = Opening::<S>::speaking(versions);
@@ -523,23 +521,3 @@ fn a_report_from_a_later_protocol_is_skipped<S: NewServer>() {
         assert_eq!(r.server.skipped(), 2);
     }
 }
-
-sl_sim::every_server!(
-    an_unknown_device_is_challenged_and_refused_only_at_auth,
-    a_revoked_device_is_named_only_after_its_signature_holds,
-    other_hardware_than_the_certificates_is_alerted_and_refused,
-    the_hardware_is_the_certificates_and_not_the_registrys,
-    the_first_finding_of_an_auth_decides,
-    a_malformed_hello_closes,
-    a_device_with_no_version_in_common_can_still_update,
-    a_version_below_the_oldest_still_served_can_only_update,
-    an_update_only_session_is_served_a_failed_update_again,
-    an_update_only_session_is_always_sent_an_offer,
-    an_update_only_session_settles_no_epoch_and_takes_no_data,
-    a_welcome_names_the_highest_shared_version_and_lists_the_servers,
-    on_hold_nothing_is_uploaded_and_the_control_lane_works,
-    an_unclaimed_device_has_the_control_lane_alone,
-    active_and_stolen_devices_upload,
-    a_message_from_a_later_protocol_is_skipped_once_a_session_is_open,
-    a_report_from_a_later_protocol_is_skipped,
-);

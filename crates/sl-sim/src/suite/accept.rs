@@ -1,12 +1,12 @@
-//! What becomes of a frame, on the reference server and on the gateway: the table of spec 5.3 and
-//! its notes, and what a frame costs. The frames are built by hand, so that each test can lie in
-//! any field.
-mod common;
-
-use common::{
-    DEVICE, START, credited_classes, credits, handshake, junk, send, server_with, signer,
+//! What becomes of a frame: the table of spec 5.3 and its notes, and what a frame costs. The
+//! frames are built by hand, so that each test can lie in any field.
+use super::common::{
+    self, DEVICE, START, credited_classes, credits, handshake, junk, send, server_with, signer,
     welcome_of,
 };
+use crate::refserver::{Alert, Reply, SessionId};
+use crate::server::NewServer;
+use crate::world::World;
 use sl_proto::auth::Signer as _;
 use sl_proto::block::Block;
 use sl_proto::frame::{ChainHash, MAX_FRAME_BYTES};
@@ -18,9 +18,6 @@ use sl_proto::wire::{Body, DeviceState, Envelope, Frame};
 use sl_server_core::check::QuarantineReason;
 use sl_server_core::store::{FrameRow, FrameStatus};
 use sl_server_core::test_identity::{SealAs, frame_of};
-use sl_sim::refserver::{Alert, Reply, SessionId};
-use sl_sim::server::NewServer;
-use sl_sim::world::World;
 
 const GRANT: u64 = 64 * 1024;
 /// What the smallest frame costs of its class's credit (spec 5.3).
@@ -190,7 +187,7 @@ fn credit_of(out: &[Envelope], class: Class) -> u64 {
     of_class.map(|(_, bytes)| bytes).sum()
 }
 
-fn a_frame_is_stored_acknowledged_and_its_credit_returned<S: NewServer>() {
+pub fn a_frame_is_stored_acknowledged_and_its_credit_returned<S: NewServer>() {
     let mut r = Rig::<S>::active();
     let f = r.frame(0, 2);
     let cost = charge(&f);
@@ -201,7 +198,7 @@ fn a_frame_is_stored_acknowledged_and_its_credit_returned<S: NewServer>() {
     assert_eq!(r.stored(), 2);
 }
 
-fn a_malformed_frame_closes_and_leaves_no_trace<S: NewServer>() {
+pub fn a_malformed_frame_closes_and_leaves_no_trace<S: NewServer>() {
     let lies: [fn(&mut Frame); 9] = [
         |f| f.class = 3,
         |f| f.check.clear(),
@@ -226,7 +223,7 @@ fn a_malformed_frame_closes_and_leaves_no_trace<S: NewServer>() {
     }
 }
 
-fn damage_in_transit_closes_without_an_ack<S: NewServer>() {
+pub fn damage_in_transit_closes_without_an_ack<S: NewServer>() {
     let mut r = Rig::<S>::active();
     r.send(r.frame(0, 1));
     let good = r.frame(1, 1);
@@ -249,7 +246,7 @@ fn damage_in_transit_closes_without_an_ack<S: NewServer>() {
     assert_eq!((r.committed(), r.stored()), (6, 2));
 }
 
-fn a_frame_without_credit_closes<S: NewServer>() {
+pub fn a_frame_without_credit_closes<S: NewServer>() {
     // A device on hold is granted nothing.
     let mut r = Rig::<S>::in_state(DeviceState::Hold);
     assert_eq!(r.credited_classes(), []);
@@ -258,7 +255,7 @@ fn a_frame_without_credit_closes<S: NewServer>() {
     assert_eq!((r.committed(), r.frames().len()), (0, 0));
 }
 
-fn a_frame_that_overtook_another_closes<S: NewServer>() {
+pub fn a_frame_that_overtook_another_closes<S: NewServer>() {
     let mut r = Rig::<S>::active();
     let reply = r.send(r.frame(1, 1));
     assert!(reply.close && reply.out.is_empty(), "its cursor is at 3");
@@ -266,7 +263,7 @@ fn a_frame_that_overtook_another_closes<S: NewServer>() {
     assert_eq!(r.alerts(), [Alert::OutOfOrder(DEVICE, Class::P1, 3)]);
 }
 
-fn a_jump_with_the_right_cursor_is_stored<S: NewServer>() {
+pub fn a_jump_with_the_right_cursor_is_stored<S: NewServer>() {
     let mut r = Rig::<S>::active();
     r.send(r.frame(0, 1));
     // Blocks 1 to 4 are gone from the device, which says that its cursor stood at the mark.
@@ -281,7 +278,7 @@ fn a_jump_with_the_right_cursor_is_stored<S: NewServer>() {
     assert!(r.alerts().is_empty());
 }
 
-fn a_resend_is_acknowledged_and_not_stored_twice<S: NewServer>() {
+pub fn a_resend_is_acknowledged_and_not_stored_twice<S: NewServer>() {
     let mut r = Rig::<S>::active();
     r.send(r.frame(0, 1));
     r.send(r.frame(1, 1));
@@ -297,7 +294,7 @@ fn a_resend_is_acknowledged_and_not_stored_twice<S: NewServer>() {
     assert!(r.alerts().is_empty());
 }
 
-fn a_resend_grouped_differently_is_not_a_conflict<S: NewServer>() {
+pub fn a_resend_grouped_differently_is_not_a_conflict<S: NewServer>() {
     let mut r = Rig::<S>::active();
     r.send(r.frame(0, 5));
     // It ends below the mark, where the server has no chain to compare.
@@ -323,14 +320,14 @@ fn conflicts<S: NewServer>(r: &mut Rig<S>, frame: Frame) {
     assert_eq!(welcome_of(&r.welcome).marks[1].committed_next, 0);
 }
 
-fn a_resend_ending_at_the_mark_with_another_chain_is_a_conflict<S: NewServer>() {
+pub fn a_resend_ending_at_the_mark_with_another_chain_is_a_conflict<S: NewServer>() {
     let mut r = Rig::<S>::active();
     r.send(r.frame(0, 2));
     let other = r.sealed(DEVICE, r.epoch, [0x55; 32], 1, 1);
     conflicts(&mut r, other);
 }
 
-fn a_frame_across_the_mark_is_a_conflict<S: NewServer>() {
+pub fn a_frame_across_the_mark_is_a_conflict<S: NewServer>() {
     let mut r = Rig::<S>::active();
     r.send(r.frame(0, 2));
     let mut across = r.frame(1, 2);
@@ -338,14 +335,14 @@ fn a_frame_across_the_mark_is_a_conflict<S: NewServer>() {
     conflicts(&mut r, across.with_check());
 }
 
-fn a_continuation_that_does_not_chain_is_a_conflict<S: NewServer>() {
+pub fn a_continuation_that_does_not_chain_is_a_conflict<S: NewServer>() {
     let mut r = Rig::<S>::active();
     r.send(r.frame(0, 1));
     let other = r.sealed(DEVICE, r.epoch, [0x55; 32], 1, 1);
     conflicts(&mut r, other);
 }
 
-fn a_frame_that_cannot_be_opened_is_kept_as_it_came_and_the_next_one_follows<S: NewServer>() {
+pub fn a_frame_that_cannot_be_opened_is_kept_as_it_came_and_the_next_one_follows<S: NewServer>() {
     let mut r = Rig::<S>::active();
     let mut bad = r.frame(0, 1);
     *bad.frame.last_mut().unwrap() ^= 1; // the signature; the check is taken over it as it is
@@ -362,7 +359,7 @@ fn a_frame_that_cannot_be_opened_is_kept_as_it_came_and_the_next_one_follows<S: 
     assert_eq!(r.committed(), 6);
 }
 
-fn each_outer_field_that_disagrees_with_the_header_is_quarantined<S: NewServer>() {
+pub fn each_outer_field_that_disagrees_with_the_header_is_quarantined<S: NewServer>() {
     let lies: [fn(&mut Frame); 4] = [
         |f| f.class = Class::P2 as u32,
         |f| f.first_seq += 1,
@@ -378,7 +375,7 @@ fn each_outer_field_that_disagrees_with_the_header_is_quarantined<S: NewServer>(
     }
 }
 
-fn a_frame_of_another_device_or_epoch_is_quarantined<S: NewServer>() {
+pub fn a_frame_of_another_device_or_epoch_is_quarantined<S: NewServer>() {
     let mut r = Rig::<S>::active();
     let other = r.sealed([9; 16], r.epoch, START, 0, 1);
     r.quarantines(other, QuarantineReason::WrongDevice);
@@ -389,7 +386,7 @@ fn a_frame_of_another_device_or_epoch_is_quarantined<S: NewServer>() {
     assert_eq!(r.stored(), 1);
 }
 
-fn an_unknown_codec_is_quarantined<S: NewServer>() {
+pub fn an_unknown_codec_is_quarantined<S: NewServer>() {
     let mut r = Rig::<S>::active();
     let mut f = r.frame(0, 1);
     let public = signer().public_key();
@@ -405,7 +402,7 @@ fn an_unknown_codec_is_quarantined<S: NewServer>() {
     r.quarantines(f.with_check(), reason);
 }
 
-fn a_quarantined_frame_with_a_wrong_chain_brings_a_fresh_epoch_at_the_next<S: NewServer>() {
+pub fn a_quarantined_frame_with_a_wrong_chain_brings_a_fresh_epoch_at_the_next<S: NewServer>() {
     let mut r = Rig::<S>::active();
     let mut bad = r.frame(0, 1);
     bad.chain_after = vec![0x55; 32];
@@ -414,7 +411,7 @@ fn a_quarantined_frame_with_a_wrong_chain_brings_a_fresh_epoch_at_the_next<S: Ne
     conflicts(&mut r, next);
 }
 
-fn a_full_quarantine_costs_the_class_its_credit_and_nothing_else<S: NewServer>() {
+pub fn a_full_quarantine_costs_the_class_its_credit_and_nothing_else<S: NewServer>() {
     let mut r = Rig::<S>::active();
     let mut credits = 0;
     while credits < 200 {
@@ -448,7 +445,7 @@ fn a_full_quarantine_costs_the_class_its_credit_and_nothing_else<S: NewServer>()
     assert_eq!(r.committed(), last + 1);
 }
 
-fn a_small_frame_costs_the_least_and_a_large_one_its_length<S: NewServer>() {
+pub fn a_small_frame_costs_the_least_and_a_large_one_its_length<S: NewServer>() {
     let mut r = Rig::<S>::active();
     let small = r.frame(0, 1);
     assert!((small.frame.len() as u64) < LEAST);
@@ -464,7 +461,7 @@ fn a_small_frame_costs_the_least_and_a_large_one_its_length<S: NewServer>() {
     }
 }
 
-fn what_small_frames_are_charged_is_what_a_release_gives_back<S: NewServer>() {
+pub fn what_small_frames_are_charged_is_what_a_release_gives_back<S: NewServer>() {
     // Fill the quarantine until a small frame more leaves no room for a whole one: from there
     // on nothing comes back, and the class spends its grant.
     let mut r = Rig::<S>::active();
@@ -500,7 +497,7 @@ fn what_small_frames_are_charged_is_what_a_release_gives_back<S: NewServer>() {
     assert_eq!(r.committed(), mark);
 }
 
-fn no_class_stalls_over_a_day_of_small_frames<S: NewServer>() {
+pub fn no_class_stalls_over_a_day_of_small_frames<S: NewServer>() {
     // A frame per class a minute, each of them small. If a device and a server counted one of
     // them differently, even by 50 bytes, a class would run out of its grant before the day ends.
     let mut w = World::<S>::new(1, 64 << 20);
@@ -528,27 +525,4 @@ fn no_class_stalls_over_a_day_of_small_frames<S: NewServer>() {
         assert!(small.count() > 1_200, "{class:?}");
     }
     assert!(w.server.alerts().is_empty());
-}
-
-sl_sim::every_server! {
-    a_frame_is_stored_acknowledged_and_its_credit_returned,
-    a_malformed_frame_closes_and_leaves_no_trace,
-    damage_in_transit_closes_without_an_ack,
-    a_frame_without_credit_closes,
-    a_frame_that_overtook_another_closes,
-    a_jump_with_the_right_cursor_is_stored,
-    a_resend_is_acknowledged_and_not_stored_twice,
-    a_resend_grouped_differently_is_not_a_conflict,
-    a_resend_ending_at_the_mark_with_another_chain_is_a_conflict,
-    a_frame_across_the_mark_is_a_conflict,
-    a_continuation_that_does_not_chain_is_a_conflict,
-    a_frame_that_cannot_be_opened_is_kept_as_it_came_and_the_next_one_follows,
-    each_outer_field_that_disagrees_with_the_header_is_quarantined,
-    a_frame_of_another_device_or_epoch_is_quarantined,
-    an_unknown_codec_is_quarantined,
-    a_quarantined_frame_with_a_wrong_chain_brings_a_fresh_epoch_at_the_next,
-    a_full_quarantine_costs_the_class_its_credit_and_nothing_else,
-    a_small_frame_costs_the_least_and_a_large_one_its_length,
-    what_small_frames_are_charged_is_what_a_release_gives_back,
-    no_class_stalls_over_a_day_of_small_frames,
 }
