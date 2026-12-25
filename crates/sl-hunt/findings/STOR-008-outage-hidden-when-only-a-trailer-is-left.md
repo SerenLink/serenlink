@@ -6,6 +6,8 @@
 - **Found with:** `sl-hunt run --profile storage --seeds 0..3000`: 1 of 3000 seeds, 1071, on the
   first weights of the format 2 faults
 - **Test:** `tests/findings_storage.rs::stor_008_hiddenoutage`
+- **Fixed:** #196. When the log has used a sequence number and nothing names a boot, `measure_outage`
+  declares the outage from boot 0, 0 ms, and spec 4.2 says so. What follows is as it was found.
 
 ## Reproduction
 
@@ -68,6 +70,6 @@ RotEdge { device: 0, class: 1, part: Header, bits: 2 },
 Reboot { dev: 0 },
 ```
 
-Checked by experiment, not proposed as the fix: with `measure_outage` declaring an outage from the
+Checked by experiment, before it became the fix: with `measure_outage` declaring an outage from the
 start of time when `last_boot()` is `None` and the log has used a sequence number, these four seeds
 and `storage` 1071 pass.

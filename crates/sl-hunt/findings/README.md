@@ -13,15 +13,13 @@ one are left out.
 
 ## Current status
 
-Five known failing seeds, all STOR-008: `storage` 1071 and `everything` 3982, 4081, 5507 and 5651.
-Last run wide on 2026-12-23, with format 2, protocol 2 and their own faults in the hunt
-(`HUNTING.md`): `everything` 0..10000 on each server, 0..2000 of it compared, `storage` 0..3000, `byzantine` and `gateway` 0..2000 on the gateway, `identity`
-0..1000, `control` 0..500 and `credit` 0..500 on the gateway.
+No known failing seed. Last run on 2026-12-24, with STOR-008 fixed: `everything` 0..10000 on each
+server, and `storage` 1071. The other profiles were last run wide on 2026-12-23, with format 2,
+protocol 2 and their own faults in the hunt (`HUNTING.md`): `everything` 0..2000 with the servers
+compared, `storage` 0..3000, `byzantine` and `gateway` 0..2000 on the gateway, `identity` 0..1000,
+`control` 0..500 and `credit` 0..500 on the gateway.
 
-One finding is open, STOR-008 (`HiddenOutage:Heal`): the only record a log ever held rots in its
-header, and the outage after it is not declared. The spec does not say from when it should be. It
-takes a rot before the metadata is first written, so a wide enough run with rot can meet it. Its
-test is the only one ignored.
+No finding is open, and no test is ignored.
 
 Residual 1's four seeds (`storage` 872, 917 and 1139, `everything` 11) are kept as shrunk
 scenarios in `tests/findings_storage.rs`, for the seeds themselves have come to mean other
@@ -69,7 +67,7 @@ With the faults of protocol 2, 2026-12-23:
 
 | ID | Severity | Class | Signature | Statement |
 |---|---|---|---|---|
-| STOR-008 | data-loss | spec-gap | `HiddenOutage:Heal` | The only record a log ever held rots in its header before the metadata names one. The record is declared lost, but not the time the device was off after it. Open. |
+| STOR-008 | data-loss | spec-gap | `HiddenOutage:Heal` | The only record a log ever held rots in its header before the metadata names one. The record is declared lost, but not the time the device was off after it. Fixed. |
 | HARNESS-002 | none | harness | `OutOfOrder:Heal`, `OutOfOrder:Pump` | A block quarantined because the driver damaged its frame was judged by when its second copy was stored. Fixed. |
 
 Masking: STOR-003 and STOR-004 fail every run at small capacity, so eviction in every class order
