@@ -2776,6 +2776,13 @@ git add -A && git commit -m "sim: a boat's day on both servers closes M2 slice A
 >
 >    20 in `sl-server-core`'s `check.rs`: 17 caught, 3 do not build.
 
+> **Amended 2026-12-24 (#196).** STOR-008 is fixed, and point 1 above is settled.
+>
+> 1. *The rule.* When the log has used a sequence number and neither a record nor the metadata names a boot, the outage is declared from boot 0, 0 ms. Spec 4.2 has one new sentence that says so. A log that has used no number still declares nothing.
+> 2. *Where.* `Recorder::measure_outage` asks `next_seq` of each class, after the numbers that owed gaps name are used up and before this boot appends anything. `a_declaration_with_no_room_is_owed_not_an_error` wrote to the log before it started its recorder, which no device does; it now starts the recorder first.
+> 3. *The spec's status is "implemented".* `everything` 0..10000 passes on both servers, 3982, 4081, 5507 and 5651 included, and so does `storage` 1071. No oracle or seed was changed. With the fix taken out, all five fail again with `HiddenOutage`.
+> 4. *`docs/architecture.md`* said that the private server's CI runs the hunt profiles. It does not yet, and the text now says so.
+
 ---
 
 ## Coverage of the spec
