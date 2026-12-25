@@ -216,6 +216,16 @@ fn awaiting_welcome() -> Device<MemStorage, MemSink> {
     d
 }
 
+/// A device in an update-only session with a server that speaks `protocol_versions`.
+fn update_only(protocol_versions: Vec<u32>) -> Device<MemStorage, MemSink> {
+    let mut d = awaiting_welcome();
+    let update = UpdateRequired { protocol_versions };
+    d.receive(Envelope::of(Body::UpdateRequired(update)), 0)
+        .unwrap();
+    assert_eq!(d.phase(), Phase::UpdateOnly);
+    d
+}
+
 /// A device in an active session, its store fresh until `keys::FRESH_UNTIL_MS`.
 fn active() -> Device<MemStorage, MemSink> {
     let mut d = awaiting_welcome();
@@ -282,14 +292,6 @@ fn offered_firmware(d: &mut Device<MemStorage, MemSink>) -> Envelope {
 
 #[test]
 fn an_update_only_session_installs_what_its_server_speaks() {
-    let update_only = |protocol_versions: Vec<u32>| {
-        let mut d = awaiting_welcome();
-        let update = UpdateRequired { protocol_versions };
-        d.receive(Envelope::of(Body::UpdateRequired(update)), 0)
-            .unwrap();
-        assert_eq!(d.phase(), Phase::UpdateOnly);
-        d
-    };
     // The one it shares is not the one this build speaks.
     let mut d = update_only(vec![1]);
     let Some(Body::Fetch(fetch)) = offered_firmware(&mut d).body else {
@@ -643,4 +645,62 @@ fn what_already_runs_is_not_reported_stale_later() {
     offer(&mut d, &[&t], 1);
     assert!(d.poll(1).is_empty());
     assert_eq!(d.running(ArtifactKind::Tables), 2);
+}
+
+/// The first delay of spec 4.5: five minutes.
+const FIRST_RETRY_MS: u64 = 300_000;
+
+/// Tables 2 offered at 0 to `d` and served twice with a wrong body, which the device reports.
+fn failed_tables(d: &mut Device<MemStorage, MemSink>) -> (Vec<u8>, Vec<u8>) {
+    let (t, body) = tables(2);
+    offer(d, &[&t], 0);
+    let wrong = vec![0; body.len()];
+    download(d, 2, &wrong, 0);
+    download(d, 2, &wrong, 0);
+    let failed = report(2, Outcome::Failed, Reason::Hash as u32);
+    assert_eq!(d.poll(0), [failed]);
+    (t, body)
+}
+
+#[test]
+fn an_update_only_session_tries_a_failed_update_again_after_the_delay() {
+    let mut d = update_only(vec![1]);
+    let (t, body) = failed_tables(&mut d);
+    assert!(d.poll(FIRST_RETRY_MS - 1).is_empty());
+    offer(&mut d, &[&t], FIRST_RETRY_MS - 1);
+    assert!(
+        d.poll(FIRST_RETRY_MS - 1).is_empty(),
+        "another Offer does not shorten the delay"
+    );
+    // The sink holds the whole wrong body: its last byte is asked for, its hash fails, and the
+    // body is fetched once more.
+    let last = body.len() as u64 - 1;
+    assert_eq!(fetched(&mut d, 2, FIRST_RETRY_MS), last);
+    chunk(&mut d, 2, &body, last, FIRST_RETRY_MS);
+    download(&mut d, 2, &body, FIRST_RETRY_MS);
+    assert_eq!(d.running(ArtifactKind::Tables), 2);
+    assert_eq!(
+        d.poll(FIRST_RETRY_MS),
+        [report(2, Outcome::Applied, Reason::None as u32)]
+    );
+    assert!(d.poll(FIRST_RETRY_MS * 1_000).is_empty());
+}
+
+#[test]
+fn an_active_session_never_tries_a_failed_update_again() {
+    let mut d = active();
+    let (t, _) = failed_tables(&mut d);
+    assert!(d.poll(FIRST_RETRY_MS).is_empty());
+    offer(&mut d, &[&t], FIRST_RETRY_MS * 1_000);
+    assert!(d.poll(FIRST_RETRY_MS * 1_000).is_empty());
+}
+
+#[test]
+fn a_failed_update_gone_stale_is_refused_when_its_delay_ends() {
+    let mut d = update_only(vec![1]);
+    failed_tables(&mut d);
+    d.anchor(anchor(1, STALE_MS, AnchorSource::Gnss));
+    assert!(d.poll(FIRST_RETRY_MS - 1).is_empty());
+    assert_eq!(d.poll(FIRST_RETRY_MS), [stale(2)]);
+    assert!(d.poll(FIRST_RETRY_MS * 1_000).is_empty());
 }

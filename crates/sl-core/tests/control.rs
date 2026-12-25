@@ -90,6 +90,12 @@ impl Rig {
         self.control.poll(&mut self.sink, self.now_utc_ms)
     }
 
+    /// A poll at `now_ms` of an update-only session.
+    fn poll_update_only(&mut self, now_ms: u64) -> Vec<Envelope> {
+        self.control.retry_failed(now_ms, self.now_utc_ms);
+        self.poll()
+    }
+
     fn chunk(&mut self, chunk: Chunk) -> Event {
         self.control.on_chunk(
             chunk,
@@ -1267,4 +1273,133 @@ fn a_deferred_apply_refused_offline_is_reported_once_in_the_next_session() {
     let out = r.pump();
     assert_eq!(reports(&out), vec![refused(Tables, 2, Refusal::Stale)]);
     assert!(fetches(&out).is_empty());
+}
+
+const MINUTE_MS: u64 = 60_000;
+
+/// Answer the one `Fetch` of `out` with a write that fails, and see it reported at `now_ms`.
+fn fail_at(r: &mut Rig, out: &[Envelope], now_ms: u64) {
+    let [f] = &fetches(out)[..] else {
+        panic!("not one fetch: {out:?}");
+    };
+    let c = r.answer(f);
+    r.sink.fail_next_write();
+    r.chunk(c);
+    assert_eq!(
+        r.poll_update_only(now_ms),
+        [Envelope::of(Body::Report(rep(
+            Tables,
+            f.version,
+            Outcome::Failed,
+            Reason::Storage
+        )))]
+    );
+}
+
+#[test]
+fn the_delay_before_a_retry_doubles_up_to_a_day() {
+    let mut r = Rig::new();
+    let t2 = r.release(Tables, 2, body(100, 0));
+    let t3 = r.release(Tables, 3, body(100, 1));
+    r.offer(vec![t2.clone()]);
+    let mut now = 7;
+    let mut out = r.poll_update_only(now);
+    for minutes in [5, 10, 20, 40, 80, 160, 320, 640, 1280, 1440, 1440] {
+        fail_at(&mut r, &out, now);
+        now += minutes * MINUTE_MS;
+        assert!(r.poll_update_only(now - 1).is_empty(), "{minutes}");
+        out = r.poll_update_only(now);
+    }
+    fail_at(&mut r, &out, now);
+
+    // Another version is fetched at once, and its delay is its own.
+    r.offer(vec![t3]);
+    let out = r.poll_update_only(now);
+    fail_at(&mut r, &out, now);
+    now += 5 * MINUTE_MS;
+    assert!(r.poll_update_only(now - 1).is_empty());
+    assert_eq!(fetches(&r.poll_update_only(now)).len(), 1);
+
+    // A dropped link forgets the failures: the next session fetches at once, and a failure
+    // there waits the first delay again.
+    r.control.on_disconnected();
+    r.offer(vec![t2]);
+    let out = r.poll_update_only(now);
+    fail_at(&mut r, &out, now);
+    now += 5 * MINUTE_MS;
+    assert!(r.poll_update_only(now - 1).is_empty());
+    assert_eq!(fetches(&r.poll_update_only(now)).len(), 1);
+}
+
+#[test]
+fn a_deferred_apply_that_failed_is_tried_again_in_an_update_only_session() {
+    let mut r = Rig::new();
+    r.sink.set_defer(true);
+    let t = r.release(Tables, 2, body(100, 1));
+    r.offer(vec![t]);
+    r.pump();
+    assert!(r.finish(Tables, 2, Outcome::Failed));
+    assert_eq!(reports(&r.poll_update_only(0)).len(), 1);
+    assert!(r.poll_update_only(5 * MINUTE_MS - 1).is_empty());
+    assert_eq!(fetches(&r.poll_update_only(5 * MINUTE_MS)).len(), 1);
+}
+
+#[test]
+fn what_was_refused_is_never_tried_again() {
+    let mut r = Rig::new();
+    let forged = r.release_by(&OTHER, Tables, 2, body(100, 0));
+    // Its manifest verifies. The store inside does not, and the same bytes never would.
+    let store = r.release(Trust, 2, sign_store(&store_of(2, &[RELEASE]), &[OTHER]));
+    r.offer(vec![forged, store]);
+    // A failed write first, so that there is a retry to call off.
+    let f = fetches(&r.poll_update_only(0)).remove(0);
+    let c = r.answer(&f);
+    r.sink.fail_next_write();
+    r.chunk(c);
+    assert_eq!(
+        reports(&r.poll_update_only(0)),
+        [
+            rep(Trust, 2, Outcome::Failed, Reason::Storage),
+            refused(Tables, 2, Refusal::ThresholdNotMet),
+        ]
+    );
+    let f = fetches(&r.poll_update_only(5 * MINUTE_MS)).remove(0);
+    assert_eq!(f.kind, Trust as u32);
+    let c = r.answer(&f);
+    r.chunk(c);
+    let day = 1440 * MINUTE_MS;
+    assert_eq!(
+        r.poll_update_only(day),
+        [Envelope::of(Body::Report(refused(
+            Trust,
+            2,
+            Refusal::ThresholdNotMet
+        )))]
+    );
+    for days in 2..5 {
+        assert!(r.poll_update_only(days * day).is_empty());
+    }
+}
+
+#[test]
+fn a_trust_store_tried_again_goes_before_a_download_under_way() {
+    let mut r = Rig::new();
+    let s = r.release(Trust, 2, sign_store(&store_of(2, &[RELEASE]), &[RELEASE]));
+    let t = r.release(Tables, 2, body(40 * 1024, 9));
+    r.offer(vec![s, t]);
+    let f = fetches(&r.poll_update_only(0)).remove(0);
+    let c = r.answer(&f);
+    r.sink.fail_next_write();
+    r.chunk(c);
+    let f = fetches(&r.poll_update_only(0)).remove(0);
+    assert_eq!((f.kind, f.offset), (Tables as u32, 0));
+    let c = r.answer(&f);
+    r.chunk(c);
+    let out = r.poll_update_only(5 * MINUTE_MS);
+    assert_eq!(fetches(&out)[0].kind, Trust as u32);
+    let c = r.answer(&fetches(&out)[0]);
+    assert_eq!(r.chunk(c), Event::TrustChanged);
+    // The tables go on from what the sink held.
+    let f = fetches(&r.poll_update_only(5 * MINUTE_MS)).remove(0);
+    assert_eq!((f.kind, f.offset), (Tables as u32, MAX_CHUNK as u64));
 }

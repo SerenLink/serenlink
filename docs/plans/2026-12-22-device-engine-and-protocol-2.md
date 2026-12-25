@@ -2570,6 +2570,8 @@ git add -A crates && git commit -m "protocol: version 2, with an update-only ses
 > 6. **Names.** `Phase::is_open()` is `Active` or `UpdateOnly`, for the shells that route the control lane. `ProtocolServer::skipped` and `NewServer::with_versions` let one test drive both servers. `world.rs` and `limits.rs` needed no change.
 > 7. **Open: unknown fields are skipped but not counted.** Spec 4.5 has a device count an unknown message, field or enum value. The protobuf decoder drops an unknown field without a word, before the session sees the message, so `skipped` counts messages and classes only.
 
+> **Amended 2026-12-25 (#200, owner's decision).** In an update-only session a failed update is tried again after a delay; Step 3 left it until the link dropped. `Control::retry_failed(&mut self, now_ms: u64, now_utc_ms: Option<u64>)` is new, and `Device::poll` calls it before `Control::poll` in `Phase::UpdateOnly` only. The delay is 5 minutes, doubled by each further failure of the same kind and version, up to 24 hours (spec 4.5). It runs from the first poll after the failure, and a shell has only to go on polling. A trust store refused once its body is read is not tried again. Neither server changes: `an_update_only_session_is_served_a_failed_update_again` shows that both serve the same artifact again.
+
 ---
 
 ### Task 11: The hunt learns the new faults

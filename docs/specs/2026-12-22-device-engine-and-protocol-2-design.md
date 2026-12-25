@@ -189,6 +189,10 @@ anything, marks bounded by what was sent, lineage by chain, `Resync` on divergen
   cover the hostname and the device's hardware id.
 - `UpdateRequired` puts the session in a new phase, `UpdateOnly`. The control lane works; nothing
   is uploaded, and the recorder goes on recording.
+- **Retry.** In an update-only session an update that failed is fetched again after 5 minutes. Each
+  further failure of the same kind and version doubles the delay, up to 24 hours. The delay runs on
+  the device's monotonic clock. A refused update is not tried again, and in an active session
+  neither is a failed one. A dropped link forgets the failures: the next session tries at once.
 - Once a session is active or update-only, an unknown message, field or enum value is skipped and
   counted, never an error. An unknown device state is treated as `Hold`.
 - **Install check.** The control lane refuses a firmware manifest when none of its protocol
