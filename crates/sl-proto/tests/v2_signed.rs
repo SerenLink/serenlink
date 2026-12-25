@@ -433,6 +433,74 @@ fn an_unknown_signer_is_checked_before_it_is_ignored() {
     );
 }
 
+/// `bytes` with the items of the signer at `at`, `[protected, unprotected, signature]`, passed
+/// through `edit` as raw CBOR, so that they may be what coset cannot hold.
+fn with_signer(bytes: &[u8], at: usize, edit: impl FnOnce(&mut Vec<Value>)) -> Vec<u8> {
+    let s = CoseSign::from_tagged_slice(bytes).unwrap();
+    let mut object = s.to_cbor_value().unwrap();
+    let signer = object.as_array_mut().unwrap()[3].as_array_mut().unwrap()[at]
+        .as_array_mut()
+        .unwrap();
+    edit(signer);
+    let mut out = Vec::new();
+    let tagged = Value::Tag(CoseSign::TAG, Box::new(object));
+    sl_proto::coset::cbor::ser::into_writer(&tagged, &mut out).unwrap();
+    out
+}
+
+#[test]
+fn an_unknown_signers_signature_is_a_byte_string() {
+    let (a, c) = (secret(1), secret(3));
+    let keys = [a.public(Roles::ALL)];
+    let mut signers = vec![
+        (&a, Alg::Ed25519),
+        (&a, Alg::SlhDsaSha2_128s),
+        (&c, Alg::Ed25519),
+    ];
+    signers.sort_by_key(|(s, _)| s.kid());
+    let at = signers.iter().position(|(s, _)| s.kid() == c.kid());
+    let at = at.unwrap();
+    let sealed = signed_by(&signers, |_| {});
+    let open = |bytes: &[u8], kind| {
+        [
+            open_multi(bytes, kind, CAP, &keys, Roles::TRUST, 1).err(),
+            payload_unverified(bytes, kind, CAP).err(),
+        ]
+    };
+    // Its length is not a rule: the signature of a key not known is not checked.
+    for sig in [vec![], b"s".to_vec(), vec![0; 64]] {
+        let b = with_signer(&sealed, at, |s| s[2] = Value::Bytes(sig));
+        assert_eq!(open(&b, Kind::TrustStore), [None; 2]);
+    }
+    let unknown_alg = signed_by(&signers, |h| {
+        h.alg = Some(RegisteredLabelWithPrivate::PrivateUse(-70_000));
+    });
+    for sig in [
+        Value::Null,
+        Value::Text("s".into()),
+        Value::Integer(1.into()),
+    ] {
+        let b = with_signer(&sealed, at, |s| s[2] = sig.clone());
+        assert_eq!(
+            open(&b, Kind::TrustStore),
+            [Some(Refusal::Malformed); 2],
+            "{sig:?}"
+        );
+        // Before the body's kind, and before what any signer's header says.
+        assert_eq!(open(&b, Kind::IdentityCert), [Some(Refusal::Malformed); 2]);
+        let b = with_signer(&unknown_alg, at, |s| s[2] = sig.clone());
+        assert_eq!(open(&b, Kind::TrustStore), [Some(Refusal::Malformed); 2]);
+    }
+    // Nor is a signer of other than three items one.
+    let short = with_signer(&sealed, at, |s| s.truncate(2));
+    assert_eq!(
+        open(&short, Kind::TrustStore),
+        [Some(Refusal::Malformed); 2]
+    );
+    let long = with_signer(&sealed, at, |s| s.push(Value::Null));
+    assert_eq!(open(&long, Kind::TrustStore), [Some(Refusal::Malformed); 2]);
+}
+
 #[test]
 fn signatures_must_be_in_kid_then_alg_order() {
     let (a, b) = (secret(1), secret(2));

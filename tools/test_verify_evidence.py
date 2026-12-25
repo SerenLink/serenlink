@@ -133,6 +133,25 @@ class Vectors(unittest.TestCase):
                 self.assertEqual((code, err), (1, ""), out)
                 self.assertEqual(out, f"REFUSED: Refused: unknown algorithm {shown}\n")
 
+    def test_a_signer_it_does_not_know_still_has_a_byte_string_signature(self):
+        # As v2_signed.rs: the release key's own signatures are untouched, and still count.
+        body, unprotected, payload, signers = cbor2.loads((VECTORS / "identity-cert.cose").read_bytes()).value
+
+        def add_signer(sig):
+            unknown = [cbor2.dumps({1: ve.ED25519, 4: b"\xff" * 16}), {}, sig]
+            (self.d / "identity-cert.cose").write_bytes(
+                cbor2.dumps(cbor2.CBORTag(98, [body, unprotected, payload, [*signers, unknown]])))
+
+        for sig in (b"", b"s", bytes(64)):  # its length is not a rule
+            with self.subTest(sig=sig):
+                add_signer(sig)
+                code, out, err = run(self.d)
+                self.assertEqual(code, 0, out + err)
+        for sig in (None, "s", 1):
+            with self.subTest(sig=sig):
+                add_signer(sig)
+                self.refused("signature is not a")
+
     def test_changed_byte(self):
         p = self.d / "evidence.cose"
         b = bytearray(p.read_bytes())
@@ -319,14 +338,14 @@ class BodyHeader(unittest.TestCase):
         raises(self, "deterministic order", ve.header, h, "frame")
 
 
-def signer(kid, alg, extra=None):
+def signer(kid, alg, extra=None, sig=b"s"):
     h = {1: alg, 4: kid}
     h.update(extra or {})
-    return [cbor2.dumps(h, canonical=True), {}, b"s"]
+    return [cbor2.dumps(h, canonical=True), {}, sig]
 
 
-def cose_sign(signers):
-    body = cbor2.dumps({2: [ve.FORMAT], 3: ve.CONTENT["trust-store"], ve.FORMAT: 2})
+def cose_sign(signers, kind="trust-store"):
+    body = cbor2.dumps({2: [ve.FORMAT], 3: ve.CONTENT[kind], ve.FORMAT: 2})
     return cbor2.dumps(cbor2.CBORTag(98, [body, {}, b"\xa0", signers]))
 
 
@@ -355,6 +374,29 @@ class Signers(unittest.TestCase):
     def test_unknown_keys_are_skipped(self):
         a, b = bytes(16), bytes([1]) * 16
         self.refuses([signer(a, ve.ED25519), signer(a, ve.SLH_DSA), signer(b, ve.ED25519)], "threshold not met")
+
+    def test_an_unknown_keys_signature_is_a_byte_string(self):
+        for sig in (None, "s", 1, True, [b"s"], {}, cbor2.CBORTag(24, b"s"), 1 << 64):
+            with self.subTest(sig=sig):
+                self.refuses([signer(bytes(16), ve.ED25519, sig=sig)], "signature is not a")
+
+    def test_a_signer_is_an_array_of_three(self):
+        s = signer(bytes(16), ve.ED25519)
+        for bad in (s[:2], [*s, b""], [], None, b"s", {}):
+            with self.subTest(signer=bad):
+                self.refuses([bad], "signer is not an array")
+
+    def test_every_signers_shape_comes_before_what_any_header_says(self):
+        # As v2_signed.rs: what is not a COSE_Sign is malformed, whatever else is wrong with it.
+        a, b = bytes(16), bytes([1]) * 16
+        for bad, why in ((signer(a, ve.ED25519, sig=None), "signature is not a"),
+                         (signer(a, ve.ED25519)[:2], "signer is not an array")):
+            self.refuses([signer(a, -8), bad], why)
+            self.refuses([signer(b, ve.ED25519), bad], why)  # and out of order
+            raises(self, why, ve.open_sign, cose_sign([bad], "identity-cert"), "trust-store", [], ve.ROLE_TRUST, 1)
+        # That there is a signer at all is checked after the body's header.
+        self.refuses([], "signatures is not an array of 1")
+        raises(self, "content type", ve.open_sign, cose_sign([], "identity-cert"), "trust-store", [], ve.ROLE_TRUST, 1)
 
 
 def uv(n):

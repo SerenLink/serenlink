@@ -301,13 +301,17 @@ ALG_ORDER = {ED25519: 0, SLH_DSA: 1}  # bytewise order of the labels' encodings
 
 def open_sign(data, kind, keys, role, threshold):
     """Spec 1.2: a signer's header is exactly a known alg and a 16-byte kid, whether or not
-    the key is known; signers in strictly ascending (kid, alg) order, so none repeats."""
+    the key is known; signers in strictly ascending (kid, alg) order, so none repeats. Before
+    that, and once the body's format is known, each is a COSE_Signature (RFC 9052 4.1): an array
+    of three, the last a byte string, of any length if the key is not known."""
     protected, unprotected, payload, signatures = untag(data, 98)
+    for signer in array(signatures, "signatures", 0, U32):
+        bstr(array(signer, "signer", 3, 3)[2], "signature")
     need(unprotected == {}, "unprotected header not empty")
     header(protected, kind)
     halves, prev = {}, None
     for signer in array(signatures, "signatures", 1, U32):
-        sp, su, sig = array(signer, "signer", 3, 3)
+        sp, su, sig = signer
         need(su == {}, "signer's unprotected header not empty")
         h = labels(canonical(sp), "signer's header")
         need(set(h) == {1, 4} and all(type(k) is int for k in h), "a signer's header holds other than alg and kid")
