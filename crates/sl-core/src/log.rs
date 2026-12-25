@@ -254,7 +254,8 @@ fn v1_log<S: Storage>(storage: &S, class: Class) -> Result<Option<u8>, StorageEr
     Ok(sound.then_some(1))
 }
 
-/// The block of a record, or `None` when it does not match the header's checksum.
+/// The block of a record, or `None` when it is not the one the header describes. The checksum
+/// lets rot pass once in 2^32; the hash does not, and it is what a frame's chain is made of.
 fn block_of<S: Storage>(
     storage: &S,
     class: Class,
@@ -262,15 +263,17 @@ fn block_of<S: Storage>(
 ) -> Result<Option<Vec<u8>>, StorageError> {
     let mut block = vec![0u8; found.header.len as usize];
     storage.read(class, found.offset + HEADER_LEN as u64, &mut block)?;
-    Ok((crc32fast::hash(&block) == found.header.block_crc).then_some(block))
+    let intact = crc32fast::hash(&block) == found.header.block_crc
+        && block_hash(&block) == found.header.hash;
+    Ok(intact.then_some(block))
 }
 
 /// Walks the records of one class from an offset. Bytes that are not a record are skipped,
 /// and so is any record whose sequence numbers lie below those already passed: sequences
 /// only ever grow along the log, so such a record is a leftover, not data.
 ///
-/// What it steps past is recorded in `lost`: a record whose block fails its checksum, and
-/// the sequence numbers hidden by bytes that are no longer a record. A jump in sequence with
+/// What it steps past is recorded in `lost`: a record whose block is not intact, and the
+/// sequence numbers hidden by bytes that are no longer a record. A jump in sequence with
 /// nothing skipped is not recorded: only `DurableLog::skip` makes one, and it is declared.
 struct Scan<'a, S: Storage> {
     storage: &'a S,
@@ -926,7 +929,7 @@ impl<S: Storage> DurableLog<S> {
         self.front_seq[class.index()]
     }
 
-    /// The block of a record found by `front_records`, or `None` if it fails its checksum.
+    /// The block of a record found by `front_records`, or `None` if it is not intact.
     pub fn read_block(
         &self,
         class: Class,

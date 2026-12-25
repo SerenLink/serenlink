@@ -6,7 +6,7 @@ use sl_core::log::{DECLARATION_RESERVE, DurableLog, Lineage, LostRange, OpenErro
 use sl_core::mem_storage::MemStorage;
 use sl_core::meta::Meta;
 use sl_core::record::{
-    HEADER_LEN, MAX_RECORD_BLOCK, OVERHEAD, TRAILER_LEN, Trailer, VERSION, build,
+    HEADER_LEN, Header, MAX_RECORD_BLOCK, OVERHEAD, TRAILER_LEN, Trailer, VERSION, build,
 };
 use sl_core::storage::{Storage, StorageError};
 use sl_proto::frame::{ChainHash, MAX_FRAME_BLOCKS_BYTES, block_hash, chain_hash};
@@ -858,6 +858,32 @@ fn blocks_are_read_up_to_the_first_rotted_one_which_is_then_undeclared() {
     let headers = log.unsent(Class::P1).unwrap();
     assert_eq!(headers.len(), 3);
     assert_eq!(log.read_blocks(Class::P1, &headers).unwrap().len(), 1);
+    assert_eq!(log.undeclared(), [lost(3, 3)]);
+}
+
+#[test]
+fn a_block_that_is_not_the_one_its_header_hashes_is_lost_though_its_checksum_fits() {
+    // What rot that the CRC-32 lets pass looks like.
+    let mut storage = log_of(3).into_storage();
+    let mut tail = vec![0; LEN as usize];
+    storage.read(Class::P1, 2 * LEN, &mut tail).unwrap();
+    let mut head = [0; HEADER_LEN];
+    storage.read(Class::P1, LEN, &mut head).unwrap();
+    let h = Header::parse(&head).unwrap();
+    let other = vec![b'x'; BLOCK.len()];
+    let (_, record) = build(4, h.sealed_at_ms, 3, 3, h.chain_before, h.hash, &other);
+    storage.truncate(Class::P1, LEN).unwrap();
+    storage.append(Class::P1, &record).unwrap();
+    storage.append(Class::P1, &tail).unwrap();
+
+    // A restart finds it, so the loss is not forgotten before a gap declares it.
+    let (mut log, corrupt) = reopen(storage);
+    assert_eq!(corrupt, [lost(3, 3)]);
+    assert_eq!(first_seqs(&log, Class::P1), [0, 6]);
+    let headers = log.unsent(Class::P1).unwrap();
+    assert_eq!(log.read_blocks(Class::P1, &headers).unwrap().len(), 1);
+    let second = log.front_records(Class::P1, u64::MAX).unwrap()[1];
+    assert_eq!(log.read_block(Class::P1, &second).unwrap(), None);
     assert_eq!(log.undeclared(), [lost(3, 3)]);
 }
 
