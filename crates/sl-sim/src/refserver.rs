@@ -1,7 +1,7 @@
 //! An in-memory server that states the server half of the protocol on its own: it shares data
 //! types with `sl-server-core`, never a decision. It is the oracle the simulator checks
 //! devices against, and the behaviour the real gateway has to match: handshake, epochs, marks,
-//! quarantine, backup, and the server half of the control lane. `sl-sim/tests/` is the suite the
+//! quarantine, backup, and the server half of the control lane. `sl_sim::suite` is the suite the
 //! gateway is run against, on `RefServer` and on `SyncGateway`; under `Config::reference` the
 //! two send the same bytes, so change a protocol rule in both, in one commit.
 use std::borrow::Cow;

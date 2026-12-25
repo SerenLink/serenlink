@@ -4,6 +4,7 @@ pub mod boat;
 pub mod gateway;
 pub mod refserver;
 pub mod server;
+pub mod suite;
 pub mod world;
 
 /// The channel binding of a simulated connection: derived, so that no

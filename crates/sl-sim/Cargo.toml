@@ -13,6 +13,4 @@ sl-core = { path = "../sl-core", features = ["zstd"] }
 sl-server-core = { workspace = true }
 prost = "0.13"
 sha2 = "0.10"
-
-[dev-dependencies]
 rand = { version = "0.8", features = ["small_rng"] }

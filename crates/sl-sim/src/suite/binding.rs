@@ -2,11 +2,11 @@
 //! worthless on any other, so a relay cannot pass a genuine device's Auth along. Nor, since
 //! the Challenge proves the server's identity for the channel, can a relay get the
 //! device to sign at all without the identity key.
+use crate::boat::{Boat, HOSTNAME};
+use crate::refserver::{Alert, SessionId};
+use crate::server::NewServer;
 use sl_proto::wire::{Body, DeviceState, Envelope};
 use sl_server_core::test_identity;
-use sl_sim::boat::{Boat, HOSTNAME};
-use sl_sim::refserver::{Alert, SessionId};
-use sl_sim::server::NewServer;
 
 const A: [u8; 32] = [0xA1; 32];
 const B: [u8; 32] = [0xB2; 32];
@@ -77,7 +77,7 @@ fn handshake<S: NewServer>(
     panic!("the handshake never ended");
 }
 
-fn an_auth_for_another_channel_is_refused<S: NewServer>() {
+pub fn an_auth_for_another_channel_is_refused<S: NewServer>() {
     let mut server = S::with_grant(HOSTNAME, [1_000; 3]);
     let mut boat = Boat::new(0, 1 << 20);
     let reg = test_identity::registration(&boat.device_id, boat.public_key(), DeviceState::Active);
@@ -121,8 +121,4 @@ fn an_auth_for_another_channel_is_refused<S: NewServer>() {
         [Alert::BadSignature(boat.device_id)],
         "no new alert"
     );
-}
-
-sl_sim::every_server! {
-    an_auth_for_another_channel_is_refused,
 }

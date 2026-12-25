@@ -1,9 +1,9 @@
-//! Seeded random scenarios, run on the reference server and on the gateway.
+//! Seeded random scenarios.
+use crate::server::NewServer;
+use crate::world::World;
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
 use sl_proto::ids::Class;
-use sl_sim::server::NewServer;
-use sl_sim::world::World;
 
 const BOATS: usize = 3;
 const STEPS: usize = 400;
@@ -28,7 +28,7 @@ fn run<S: NewServer>(seed: u64) -> World<S> {
     w
 }
 
-fn nothing_is_lost_or_duplicated_under_random_faults<S: NewServer>() {
+pub fn nothing_is_lost_or_duplicated_under_random_faults<S: NewServer>() {
     for seed in 0..40 {
         let w = run::<S>(seed);
         for (i, boat) in w.boats.iter().enumerate() {
@@ -43,7 +43,7 @@ fn nothing_is_lost_or_duplicated_under_random_faults<S: NewServer>() {
     }
 }
 
-fn the_faults_actually_happen<S: NewServer>() {
+pub fn the_faults_actually_happen<S: NewServer>() {
     let w = run::<S>(1);
     assert!(
         w.boats.iter().any(|b| b.boot_id > 1),
@@ -53,9 +53,4 @@ fn the_faults_actually_happen<S: NewServer>() {
         w.boats.iter().all(|b| b.truth[0].len() > 100),
         "boats recorded too little"
     );
-}
-
-sl_sim::every_server! {
-    nothing_is_lost_or_duplicated_under_random_faults,
-    the_faults_actually_happen,
 }

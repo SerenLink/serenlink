@@ -1,6 +1,10 @@
-//! Named scenarios with simulated boats, run on the reference server and on the gateway.
+//! Named scenarios with simulated boats.
 use std::collections::VecDeque;
 
+use crate::boat::{Boat, HOSTNAME};
+use crate::refserver::Alert;
+use crate::server::{Fault, NewServer, ProtocolServer};
+use crate::world::World;
 use prost::Message;
 use sl_proto::block::Block;
 use sl_proto::frame::block_hash;
@@ -9,10 +13,6 @@ use sl_proto::value::Value;
 use sl_proto::wire::{Body, DeviceState, Envelope, Frame};
 use sl_server_core::store::FrameStatus;
 use sl_server_core::test_identity;
-use sl_sim::boat::{Boat, HOSTNAME};
-use sl_sim::refserver::Alert;
-use sl_sim::server::{Fault, NewServer, ProtocolServer};
-use sl_sim::world::World;
 
 const ROOMY: u64 = 64 << 20;
 
@@ -29,7 +29,7 @@ fn assert_server_matches_boats<S: ProtocolServer>(w: &World<S>) {
     }
 }
 
-fn everything_recorded_arrives_once<S: NewServer>() {
+pub fn everything_recorded_arrives_once<S: NewServer>() {
     let mut w = World::<S>::new(3, ROOMY);
     for i in 0..3 {
         w.connect(i);
@@ -42,7 +42,7 @@ fn everything_recorded_arrives_once<S: NewServer>() {
     assert!(w.server.alerts().is_empty());
 }
 
-fn after_an_outage_the_track_uploads_before_everything_else<S: NewServer>() {
+pub fn after_an_outage_the_track_uploads_before_everything_else<S: NewServer>() {
     let mut w = World::<S>::new(1, ROOMY);
     w.boats[0].run(600);
     w.connect(0);
@@ -64,7 +64,7 @@ fn after_an_outage_the_track_uploads_before_everything_else<S: NewServer>() {
     assert_server_matches_boats(&w);
 }
 
-fn power_cuts_lose_only_what_was_not_yet_sealed<S: NewServer>() {
+pub fn power_cuts_lose_only_what_was_not_yet_sealed<S: NewServer>() {
     let mut w = World::<S>::new(1, ROOMY);
     w.connect(0);
     for round in 0..40u64 {
@@ -82,7 +82,7 @@ fn power_cuts_lose_only_what_was_not_yet_sealed<S: NewServer>() {
     assert_server_matches_boats(&w);
 }
 
-fn a_device_keeps_data_until_it_is_backed_up<S: NewServer>() {
+pub fn a_device_keeps_data_until_it_is_backed_up<S: NewServer>() {
     let mut w = World::<S>::new(1, ROOMY);
     w.boats[0].run(60);
     w.boats[0].flush();
@@ -102,7 +102,7 @@ fn a_device_keeps_data_until_it_is_backed_up<S: NewServer>() {
     assert_eq!(w.boats[0].log().storage().used(), 0);
 }
 
-fn a_server_restore_loses_nothing<S: NewServer>() {
+pub fn a_server_restore_loses_nothing<S: NewServer>() {
     let mut w = World::<S>::new(2, ROOMY);
     for i in 0..2 {
         w.boats[i].run(60);
@@ -134,7 +134,7 @@ fn a_server_restore_loses_nothing<S: NewServer>() {
     assert_server_matches_boats(&w);
 }
 
-fn on_hold_everything_waits_on_the_boat<S: NewServer>() {
+pub fn on_hold_everything_waits_on_the_boat<S: NewServer>() {
     let mut w = World::<S>::new(1, ROOMY);
     let id = w.boats[0].device_id;
     w.server.set_state(&id, DeviceState::Hold);
@@ -200,7 +200,7 @@ fn change_one_frame<S: NewServer>(
     (changed.expect("a P1 frame was sent"), held)
 }
 
-fn a_frame_the_server_cannot_open_does_not_wedge_the_cursor<S: NewServer>() {
+pub fn a_frame_the_server_cannot_open_does_not_wedge_the_cursor<S: NewServer>() {
     // These are the bytes the device means to send: the check says so. It would send them again
     // whatever the server answered, so they are kept as they came, and the class goes on.
     let mut w = World::<S>::new(1, ROOMY);
@@ -232,7 +232,7 @@ fn a_frame_the_server_cannot_open_does_not_wedge_the_cursor<S: NewServer>() {
     assert_eq!(w.boats[0].log().storage().used(), 0);
 }
 
-fn a_frame_damaged_on_its_way_is_not_acknowledged_and_comes_again<S: NewServer>() {
+pub fn a_frame_damaged_on_its_way_is_not_acknowledged_and_comes_again<S: NewServer>() {
     let mut w = World::<S>::new(1, ROOMY);
     let id = w.boats[0].device_id;
     let (sent, _) = change_one_frame(&mut w, |mut f| {
@@ -247,7 +247,7 @@ fn a_frame_damaged_on_its_way_is_not_acknowledged_and_comes_again<S: NewServer>(
     assert_server_matches_boats(&w);
 }
 
-fn a_cloned_device_raises_an_alert_and_neither_copy_loses_data<S: NewServer>() {
+pub fn a_cloned_device_raises_an_alert_and_neither_copy_loses_data<S: NewServer>() {
     let mut w = World::<S>::new(1, ROOMY);
     let id = w.boats[0].device_id;
     w.boats[0].run(60);
@@ -280,7 +280,7 @@ fn a_cloned_device_raises_an_alert_and_neither_copy_loses_data<S: NewServer>() {
     }
 }
 
-fn a_full_buffer_gives_up_raw_capture_first_and_says_so<S: NewServer>() {
+pub fn a_full_buffer_gives_up_raw_capture_first_and_says_so<S: NewServer>() {
     let mut w = World::<S>::new(1, 40_000);
     let id = w.boats[0].device_id;
     w.boats[0].run(3_000);
@@ -313,7 +313,7 @@ fn append_distinct(boat: &mut Boat, tag: i64) -> [u8; 32] {
     block_hash(&encoded)
 }
 
-fn clones_whose_counters_match_but_whose_content_differs_both_arrive<S: NewServer>() {
+pub fn clones_whose_counters_match_but_whose_content_differs_both_arrive<S: NewServer>() {
     let mut w = World::<S>::new(1, ROOMY);
     let id = w.boats[0].device_id;
     w.boats[0].run(20);
@@ -356,7 +356,7 @@ fn clones_whose_counters_match_but_whose_content_differs_both_arrive<S: NewServe
     );
 }
 
-fn a_hold_applied_while_connected_loses_nothing<S: NewServer>() {
+pub fn a_hold_applied_while_connected_loses_nothing<S: NewServer>() {
     // The boat still has credit for every class when the hold lands. What it sends under
     // that credit must not vanish: it comes back once the hold is lifted.
     let mut w = World::<S>::new(1, ROOMY);
@@ -377,7 +377,7 @@ fn a_hold_applied_while_connected_loses_nothing<S: NewServer>() {
     assert_server_matches_boats(&w);
 }
 
-fn a_rotted_newest_record_after_upload_costs_nothing<S: NewServer>() {
+pub fn a_rotted_newest_record_after_upload_costs_nothing<S: NewServer>() {
     let mut w = World::<S>::new(1, ROOMY);
     let id = w.boats[0].device_id;
     w.connect(0);
@@ -412,7 +412,7 @@ fn a_rotted_newest_record_after_upload_costs_nothing<S: NewServer>() {
 /// queued Credits there come from the boat reading one message per turn, and the test checks
 /// the boat side: the upload completes, and what is stored matches what was recorded, once
 /// and in order.
-fn a_boat_within_its_credit_is_never_closed_while_credit_is_on_the_wire<S: NewServer>() {
+pub fn a_boat_within_its_credit_is_never_closed_while_credit_is_on_the_wire<S: NewServer>() {
     fn wire(m: Envelope) -> Envelope {
         Envelope::decode(m.encode_to_vec().as_slice()).expect("decodes")
     }
@@ -421,8 +421,8 @@ fn a_boat_within_its_credit_is_never_closed_while_credit_is_on_the_wire<S: NewSe
     let mut boat = Boat::new(4, 16 << 20);
     let reg = test_identity::registration(&boat.device_id, boat.public_key(), DeviceState::Active);
     gw.register(boat.device_id, reg);
-    let sid = gw.connect(sl_sim::TEST_BINDING);
-    let mut out: Vec<Envelope> = boat.connect(sl_sim::TEST_BINDING).into_iter().collect();
+    let sid = gw.connect(crate::TEST_BINDING);
+    let mut out: Vec<Envelope> = boat.connect(crate::TEST_BINDING).into_iter().collect();
     // What the server sent and the boat has not read yet: a socket buffer.
     let mut wire_down: VecDeque<Envelope> = VecDeque::new();
     let mut turn = 0u64;
@@ -472,21 +472,4 @@ fn a_boat_within_its_credit_is_never_closed_while_credit_is_on_the_wire<S: NewSe
             "{class:?}"
         );
     }
-}
-
-sl_sim::every_server! {
-    everything_recorded_arrives_once,
-    after_an_outage_the_track_uploads_before_everything_else,
-    power_cuts_lose_only_what_was_not_yet_sealed,
-    a_device_keeps_data_until_it_is_backed_up,
-    a_server_restore_loses_nothing,
-    on_hold_everything_waits_on_the_boat,
-    a_frame_the_server_cannot_open_does_not_wedge_the_cursor,
-    a_frame_damaged_on_its_way_is_not_acknowledged_and_comes_again,
-    a_cloned_device_raises_an_alert_and_neither_copy_loses_data,
-    a_full_buffer_gives_up_raw_capture_first_and_says_so,
-    clones_whose_counters_match_but_whose_content_differs_both_arrive,
-    a_hold_applied_while_connected_loses_nothing,
-    a_rotted_newest_record_after_upload_costs_nothing,
-    a_boat_within_its_credit_is_never_closed_while_credit_is_on_the_wire,
 }

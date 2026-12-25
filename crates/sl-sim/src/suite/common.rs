@@ -1,5 +1,6 @@
-//! A device's side of a session against either server, written out by hand.
-#![allow(dead_code)]
+//! A device's side of a session against a server, written out by hand.
+use crate::refserver::{Reply, SessionId};
+use crate::server::{NewServer, ProtocolServer};
 use sl_proto::auth::{KeySigner, Signer, auth_message};
 use sl_proto::block::Block;
 use sl_proto::frame::ChainHash;
@@ -10,8 +11,6 @@ use sl_proto::wire::{
 };
 use sl_server_core::entropy::{CounterEntropy, Entropy as _};
 use sl_server_core::test_identity::{self, SealAs, frame_of, registration};
-use sl_sim::refserver::{Reply, SessionId};
-use sl_sim::server::{NewServer, ProtocolServer};
 
 pub const DEVICE: [u8; 16] = [0xd1; 16];
 pub const HOST: &str = "ingest.sim";
@@ -53,7 +52,7 @@ pub fn handshake<S: ProtocolServer>(
     epoch: &[u8],
     next_seq: [u64; 3],
 ) -> (SessionId, Vec<Envelope>) {
-    let sid = server.connect(sl_sim::TEST_BINDING);
+    let sid = server.connect(crate::TEST_BINDING);
     let reply = server.on_message(sid, hello(epoch, next_seq));
     let Some(Body::Challenge(challenge)) = reply.out[0].body.clone() else {
         panic!("expected Challenge");
@@ -63,7 +62,7 @@ pub fn handshake<S: ProtocolServer>(
             &challenge.nonce,
             &DEVICE,
             HOST,
-            &sl_sim::TEST_BINDING,
+            &crate::TEST_BINDING,
         ))
         .to_vec();
     let reply = server.on_message(sid, Envelope::of(Body::Auth(Auth { signature })));

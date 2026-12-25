@@ -17,7 +17,19 @@ use crate::server::{Fault, NewServer, ProtocolServer};
 
 pub type SimGateway = SyncGateway<MemStore>;
 
-impl NewServer for SimGateway {
+/// A store that a test can make: what a server on it needs to be a `NewServer`.
+pub trait NewStore: TestStore {
+    /// One with nothing in it, shared with nobody.
+    fn new_store() -> Self;
+}
+
+impl NewStore for MemStore {
+    fn new_store() -> Self {
+        MemStore::new()
+    }
+}
+
+impl<S: NewStore> NewServer for SyncGateway<S> {
     fn with_versions(
         hostname: &str,
         grant: [u64; 3],
@@ -25,7 +37,7 @@ impl NewServer for SimGateway {
         min_full_version: u32,
     ) -> Self {
         SyncGateway::new(
-            MemStore::new(),
+            S::new_store(),
             Config {
                 protocol_versions,
                 min_full_version,
@@ -40,7 +52,7 @@ impl NewServer for SimGateway {
         let mut config = Config::reference(hostname, grant);
         config.limits.quarantine_quota = quota;
         SyncGateway::new(
-            MemStore::new(),
+            S::new_store(),
             config,
             Box::new(CounterEntropy::default()),
             Witness::Snapshot,

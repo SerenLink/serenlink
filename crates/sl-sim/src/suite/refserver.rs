@@ -1,18 +1,15 @@
-//! The server half of the protocol, run on the reference server and on the gateway. What becomes of
-//! a frame is in `accept.rs`.
-mod common;
-
-use common::{
+//! The server half of the protocol. What becomes of a frame is in `accept.rs`.
+use super::common::{
     DEVICE, HOST, START, ack_of, block_of, chain_of, credited_classes, credits, first_epoch,
     handshake, hello, junk, seal, send, server_with, welcome_of,
 };
+use crate::refserver::{Alert, SessionId};
+use crate::server::{Fault, NewServer, ProtocolServer};
 use sl_proto::block::Block;
 use sl_proto::frame::ChainHash;
 use sl_proto::ids::Class;
 use sl_proto::value::Value;
 use sl_proto::wire::{Auth, Body, Cursor, DeviceState, Envelope, Frame, Hello, Resync};
-use sl_sim::refserver::{Alert, SessionId};
-use sl_sim::server::{Fault, NewServer, ProtocolServer};
 
 /// Room for two small frames, each charged 4096 bytes, and part of a third.
 const GRANT: u64 = 10_000;
@@ -55,7 +52,7 @@ fn send_series<S: ProtocolServer>(server: &mut S, sid: SessionId, class: Class, 
 
 /// Every Welcome and Ack carries the check over its fields, taken as it was sent, so the
 /// device can tell one damaged on the way from one that was not.
-fn every_welcome_and_ack_carries_its_check<S: NewServer>() {
+pub fn every_welcome_and_ack_carries_its_check<S: NewServer>() {
     let mut server = server::<S>(DeviceState::Active);
     let (sid, out) = handshake(&mut server, &[], [0; 3]);
     let epoch = welcome_of(&out).epoch;
@@ -83,7 +80,7 @@ fn every_welcome_and_ack_carries_its_check<S: NewServer>() {
     assert!(welcome.is_intact());
 }
 
-fn a_first_connection_gets_an_epoch_marks_and_credit<S: NewServer>() {
+pub fn a_first_connection_gets_an_epoch_marks_and_credit<S: NewServer>() {
     let mut server = server::<S>(DeviceState::Active);
     let (_, out) = handshake(&mut server, &[], [0; 3]);
     let welcome = welcome_of(&out);
@@ -94,9 +91,9 @@ fn a_first_connection_gets_an_epoch_marks_and_credit<S: NewServer>() {
     assert!(server.alerts().is_empty());
 }
 
-fn a_bad_signature_closes_the_session<S: NewServer>() {
+pub fn a_bad_signature_closes_the_session<S: NewServer>() {
     let mut server = server::<S>(DeviceState::Active);
-    let sid = server.connect(sl_sim::TEST_BINDING);
+    let sid = server.connect(crate::TEST_BINDING);
     server.on_message(sid, hello(&[], [0; 3]));
     let reply = server.on_message(
         sid,
@@ -108,11 +105,11 @@ fn a_bad_signature_closes_the_session<S: NewServer>() {
     assert_eq!(server.alerts(), [Alert::BadSignature(DEVICE)]);
 }
 
-fn an_unknown_device_is_challenged_and_refused_like_a_bad_signature<S: NewServer>() {
+pub fn an_unknown_device_is_challenged_and_refused_like_a_bad_signature<S: NewServer>() {
     // Ids cannot be probed. An unknown id gets a Challenge, and its Auth is refused
     // with the same visible answer as a known device's bad signature.
     let mut unknown = S::with_grant(HOST, [GRANT; 3]);
-    let sid = unknown.connect(sl_sim::TEST_BINDING);
+    let sid = unknown.connect(crate::TEST_BINDING);
     let reply = unknown.on_message(sid, hello(&[], [0; 3]));
     assert!(!reply.close);
     assert!(matches!(
@@ -134,7 +131,7 @@ fn an_unknown_device_is_challenged_and_refused_like_a_bad_signature<S: NewServer
     );
 
     let mut known = server::<S>(DeviceState::Active);
-    let sid = known.connect(sl_sim::TEST_BINDING);
+    let sid = known.connect(crate::TEST_BINDING);
     known.on_message(sid, hello(&[], [0; 3]));
     let bad = known.on_message(
         sid,
@@ -148,7 +145,7 @@ fn an_unknown_device_is_challenged_and_refused_like_a_bad_signature<S: NewServer
     );
 }
 
-fn hold_grants_no_credit_and_takes_no_frame<S: NewServer>() {
+pub fn hold_grants_no_credit_and_takes_no_frame<S: NewServer>() {
     let mut server = server::<S>(DeviceState::Hold);
     for class in Class::ALL {
         let (sid, out) = handshake(&mut server, &[], [0; 3]);
@@ -162,7 +159,7 @@ fn hold_grants_no_credit_and_takes_no_frame<S: NewServer>() {
     }
 }
 
-fn changing_a_devices_state_ends_its_session<S: NewServer>() {
+pub fn changing_a_devices_state_ends_its_session<S: NewServer>() {
     let mut server = server::<S>(DeviceState::Active);
     let (sid, _) = handshake(&mut server, &[], [0; 3]);
     server.set_state(&DEVICE, DeviceState::Hold);
@@ -174,7 +171,7 @@ fn changing_a_devices_state_ends_its_session<S: NewServer>() {
     assert!(credited_classes(&out).is_empty());
 }
 
-fn an_unclaimed_device_gets_no_credit_and_nothing_is_stored<S: NewServer>() {
+pub fn an_unclaimed_device_gets_no_credit_and_nothing_is_stored<S: NewServer>() {
     let mut server = server::<S>(DeviceState::Unclaimed);
     let (sid, out) = handshake(&mut server, &[], [0; 3]);
     assert!(credited_classes(&out).is_empty());
@@ -182,7 +179,7 @@ fn an_unclaimed_device_gets_no_credit_and_nothing_is_stored<S: NewServer>() {
     assert!(server.stored(&DEVICE, Class::P0).is_empty());
 }
 
-fn the_same_sequence_with_different_content_is_a_conflict<S: NewServer>() {
+pub fn the_same_sequence_with_different_content_is_a_conflict<S: NewServer>() {
     let mut server = server::<S>(DeviceState::Active);
     let (sid, out) = handshake(&mut server, &[], [0; 3]);
     let first_epoch = welcome_of(&out).epoch;
@@ -204,7 +201,7 @@ fn the_same_sequence_with_different_content_is_a_conflict<S: NewServer>() {
     );
 }
 
-fn a_cursor_below_the_mark_gets_a_fresh_epoch<S: NewServer>() {
+pub fn a_cursor_below_the_mark_gets_a_fresh_epoch<S: NewServer>() {
     let mut server = server::<S>(DeviceState::Active);
     let (sid, out) = handshake(&mut server, &[], [0; 3]);
     let epoch = welcome_of(&out).epoch;
@@ -214,7 +211,7 @@ fn a_cursor_below_the_mark_gets_a_fresh_epoch<S: NewServer>() {
     assert_eq!(server.alerts(), [Alert::CursorBelowMark(DEVICE)]);
 }
 
-fn an_epoch_the_server_does_not_hold_is_replaced<S: NewServer>() {
+pub fn an_epoch_the_server_does_not_hold_is_replaced<S: NewServer>() {
     let mut server = server::<S>(DeviceState::Active);
     let (_, out) = handshake(&mut server, &[], [0; 3]);
     let epoch = welcome_of(&out).epoch;
@@ -224,7 +221,7 @@ fn an_epoch_the_server_does_not_hold_is_replaced<S: NewServer>() {
     assert_eq!(server.alerts(), [Alert::StaleEpoch(DEVICE)]);
 }
 
-fn a_frame_that_does_not_continue_from_the_mark_ends_the_session<S: NewServer>() {
+pub fn a_frame_that_does_not_continue_from_the_mark_ends_the_session<S: NewServer>() {
     // Three frames sent one after the other, before any Ack. The third arrives second.
     let mut server = server::<S>(DeviceState::Active);
     let (sid, out) = handshake(&mut server, &[], [0; 3]);
@@ -254,7 +251,7 @@ fn a_frame_that_does_not_continue_from_the_mark_ends_the_session<S: NewServer>()
     assert_eq!(server.stored(&DEVICE, Class::P0).len(), 3);
 }
 
-fn a_jump_is_taken_only_from_a_cursor_at_the_mark<S: NewServer>() {
+pub fn a_jump_is_taken_only_from_a_cursor_at_the_mark<S: NewServer>() {
     for cursor_seq in [0, 1, 3, 9, 10, u64::MAX] {
         let mut server = server::<S>(DeviceState::Active);
         let (sid, _) = handshake(&mut server, &[], [0; 3]);
@@ -270,7 +267,7 @@ fn a_jump_is_taken_only_from_a_cursor_at_the_mark<S: NewServer>() {
     }
 }
 
-fn a_direct_continuation_must_state_the_mark_too<S: NewServer>() {
+pub fn a_direct_continuation_must_state_the_mark_too<S: NewServer>() {
     let mut server = server::<S>(DeviceState::Active);
     let (sid, _) = handshake(&mut server, &[], [0; 3]);
     let last = send_series(&mut server, sid, Class::P0, 2);
@@ -280,7 +277,7 @@ fn a_direct_continuation_must_state_the_mark_too<S: NewServer>() {
     assert_eq!(server.alerts(), [Alert::OutOfOrder(DEVICE, Class::P0, 2)]);
 }
 
-fn a_frame_changed_on_the_way_ends_the_session_and_nothing_is_believed<S: NewServer>() {
+pub fn a_frame_changed_on_the_way_ends_the_session_and_nothing_is_believed<S: NewServer>() {
     // Each of these, believed, moves the mark past records the server does not hold: a
     // higher first sequence reads as a jump the device made, a higher end as more records,
     // another class as that class's records, changed bytes as a frame to set aside.
@@ -322,7 +319,7 @@ fn a_frame_changed_on_the_way_ends_the_session_and_nothing_is_believed<S: NewSer
     }
 }
 
-fn a_frame_of_no_records_is_malformed<S: NewServer>() {
+pub fn a_frame_of_no_records_is_malformed<S: NewServer>() {
     // It ends where the last commit ended, so it would otherwise read as a resend of it.
     let mut server = server::<S>(DeviceState::Active);
     let (sid, _) = handshake(&mut server, &[], [0; 3]);
@@ -336,7 +333,7 @@ fn a_frame_of_no_records_is_malformed<S: NewServer>() {
     assert!(server.alerts().is_empty());
 }
 
-fn a_resend_is_acknowledged_whatever_cursor_it_states<S: NewServer>() {
+pub fn a_resend_is_acknowledged_whatever_cursor_it_states<S: NewServer>() {
     // What a resend states is where the cursor stood when it was first sent, or where a
     // Rewind put it. The server holds the frame already and has nothing to place.
     let mut server = server::<S>(DeviceState::Active);
@@ -352,7 +349,7 @@ fn a_resend_is_acknowledged_whatever_cursor_it_states<S: NewServer>() {
     assert!(server.alerts().is_empty());
 }
 
-fn a_quarantined_frame_moves_the_mark_the_next_one_continues_from<S: NewServer>() {
+pub fn a_quarantined_frame_moves_the_mark_the_next_one_continues_from<S: NewServer>() {
     let mut server = server::<S>(DeviceState::Active);
     let (sid, _) = handshake(&mut server, &[], [0; 3]);
     let bad = junk(Class::P0, 0, 40);
@@ -364,7 +361,7 @@ fn a_quarantined_frame_moves_the_mark_the_next_one_continues_from<S: NewServer>(
     assert_eq!(server.stored(&DEVICE, Class::P0).len(), 2);
 }
 
-fn a_fresh_epoch_starts_every_cursor_from_nothing<S: NewServer>() {
+pub fn a_fresh_epoch_starts_every_cursor_from_nothing<S: NewServer>() {
     let mut server = server::<S>(DeviceState::Active);
     let (sid, _) = handshake(&mut server, &[], [0; 3]);
     send_series(&mut server, sid, Class::P0, 3);
@@ -383,7 +380,7 @@ fn a_fresh_epoch_starts_every_cursor_from_nothing<S: NewServer>() {
     assert_eq!(server.quarantined(&DEVICE, Class::P0), 0);
 }
 
-fn backup_advances_the_second_mark_and_tells_active_sessions<S: NewServer>() {
+pub fn backup_advances_the_second_mark_and_tells_active_sessions<S: NewServer>() {
     let mut server = server::<S>(DeviceState::Active);
     let (sid, _) = handshake(&mut server, &[], [0; 3]);
     send(&mut server, sid, frame(START, Class::P0, 0, 1));
@@ -395,7 +392,7 @@ fn backup_advances_the_second_mark_and_tells_active_sessions<S: NewServer>() {
     );
 }
 
-fn a_restore_forgets_what_was_not_backed_up<S: NewServer>() {
+pub fn a_restore_forgets_what_was_not_backed_up<S: NewServer>() {
     let mut server = server::<S>(DeviceState::Active);
     let (sid, out) = handshake(&mut server, &[], [0; 3]);
     let epoch = welcome_of(&out).epoch;
@@ -430,7 +427,7 @@ fn a_restore_forgets_what_was_not_backed_up<S: NewServer>() {
     assert_eq!(server.stored(&DEVICE, Class::P0).len(), 2);
 }
 
-fn a_new_session_evicts_the_old_one<S: NewServer>() {
+pub fn a_new_session_evicts_the_old_one<S: NewServer>() {
     let mut server = server::<S>(DeviceState::Active);
     let (old, out) = handshake(&mut server, &[], [0; 3]);
     let epoch = welcome_of(&out).epoch;
@@ -438,7 +435,7 @@ fn a_new_session_evicts_the_old_one<S: NewServer>() {
     assert!(send(&mut server, old, frame(START, Class::P0, 0, 1)).close);
 }
 
-fn the_welcome_carries_the_chain_of_the_last_commit<S: NewServer>() {
+pub fn the_welcome_carries_the_chain_of_the_last_commit<S: NewServer>() {
     let mut server = server::<S>(DeviceState::Active);
     let (sid, out) = handshake(&mut server, &[], [0; 3]);
     let epoch = welcome_of(&out).epoch;
@@ -454,7 +451,7 @@ fn the_welcome_carries_the_chain_of_the_last_commit<S: NewServer>() {
     assert!(welcome.marks[1].chain.is_empty());
 }
 
-fn after_a_gap_the_chain_is_taken_from_the_device<S: NewServer>() {
+pub fn after_a_gap_the_chain_is_taken_from_the_device<S: NewServer>() {
     let mut server = server::<S>(DeviceState::Active);
     let (sid, _) = handshake(&mut server, &[], [0; 3]);
     send_series(&mut server, sid, Class::P0, 2);
@@ -467,7 +464,7 @@ fn after_a_gap_the_chain_is_taken_from_the_device<S: NewServer>() {
     assert!(server.alerts().is_empty());
 }
 
-fn a_resync_starts_a_fresh_epoch_in_the_same_session<S: NewServer>() {
+pub fn a_resync_starts_a_fresh_epoch_in_the_same_session<S: NewServer>() {
     let mut server = server::<S>(DeviceState::Active);
     let (sid, out) = handshake(&mut server, &[], [0; 3]);
     let epoch = welcome_of(&out).epoch;
@@ -490,7 +487,7 @@ fn a_resync_starts_a_fresh_epoch_in_the_same_session<S: NewServer>() {
     assert_eq!(server.stored(&DEVICE, Class::P0).len(), 4);
 }
 
-fn a_resync_is_an_answer_to_the_welcome_and_nothing_else<S: NewServer>() {
+pub fn a_resync_is_an_answer_to_the_welcome_and_nothing_else<S: NewServer>() {
     // Each one costs the server a new epoch and a full upload, so a device gets one, and
     // only where the protocol has it.
     let resync = || Envelope::of(Body::Resync(Resync {}));
@@ -504,7 +501,7 @@ fn a_resync_is_an_answer_to_the_welcome_and_nothing_else<S: NewServer>() {
     assert!(server.on_message(sid, resync()).close, "after a frame");
 }
 
-fn a_hello_is_bounded_before_the_device_has_proved_anything<S: NewServer>() {
+pub fn a_hello_is_bounded_before_the_device_has_proved_anything<S: NewServer>() {
     let damaged = |damage: fn(&mut Hello)| {
         let mut env = hello(&[], [0; 3]);
         if let Some(Body::Hello(h)) = env.body.as_mut() {
@@ -518,7 +515,7 @@ fn a_hello_is_bounded_before_the_device_has_proved_anything<S: NewServer>() {
     ];
     for damage in cases {
         let mut server = server::<S>(DeviceState::Active);
-        let sid = server.connect(sl_sim::TEST_BINDING);
+        let sid = server.connect(crate::TEST_BINDING);
         assert!(server.on_message(sid, damaged(damage)).close);
     }
 }
@@ -532,7 +529,7 @@ fn blobs(prev: ChainHash, first_seq: u64, lens: &[usize]) -> Frame {
     seal(first_epoch(), prev, Class::P0, first_seq, &[block])
 }
 
-fn a_frame_larger_than_the_allowance_does_not_enlarge_it<S: NewServer>() {
+pub fn a_frame_larger_than_the_allowance_does_not_enlarge_it<S: NewServer>() {
     let mut server = server::<S>(DeviceState::Active);
     let (sid, _) = handshake(&mut server, &[], [0; 3]);
     let big = blobs(START, 0, &[4_000; 8]);
@@ -569,7 +566,7 @@ fn a_frame_larger_than_the_allowance_does_not_enlarge_it<S: NewServer>() {
     }
 }
 
-fn small_frames_are_charged_the_least_a_frame_costs<S: NewServer>() {
+pub fn small_frames_are_charged_the_least_a_frame_costs<S: NewServer>() {
     // Only where commits can be held is the balance to be seen: three frames of a few hundred
     // bytes are all that 10,000 bytes allow. `accept.rs` shows the same of the credit that a
     // full quarantine holds back, on both servers.
@@ -587,35 +584,4 @@ fn small_frames_are_charged_the_least_a_frame_costs<S: NewServer>() {
             assert_eq!(credits(&reply.out), [(0, 4_096)]);
         }
     }
-}
-
-sl_sim::every_server! {
-    every_welcome_and_ack_carries_its_check,
-    a_first_connection_gets_an_epoch_marks_and_credit,
-    a_bad_signature_closes_the_session,
-    an_unknown_device_is_challenged_and_refused_like_a_bad_signature,
-    hold_grants_no_credit_and_takes_no_frame,
-    changing_a_devices_state_ends_its_session,
-    an_unclaimed_device_gets_no_credit_and_nothing_is_stored,
-    the_same_sequence_with_different_content_is_a_conflict,
-    a_cursor_below_the_mark_gets_a_fresh_epoch,
-    an_epoch_the_server_does_not_hold_is_replaced,
-    a_frame_that_does_not_continue_from_the_mark_ends_the_session,
-    a_jump_is_taken_only_from_a_cursor_at_the_mark,
-    a_direct_continuation_must_state_the_mark_too,
-    a_frame_changed_on_the_way_ends_the_session_and_nothing_is_believed,
-    a_frame_of_no_records_is_malformed,
-    a_resend_is_acknowledged_whatever_cursor_it_states,
-    a_quarantined_frame_moves_the_mark_the_next_one_continues_from,
-    a_fresh_epoch_starts_every_cursor_from_nothing,
-    backup_advances_the_second_mark_and_tells_active_sessions,
-    a_restore_forgets_what_was_not_backed_up,
-    a_new_session_evicts_the_old_one,
-    the_welcome_carries_the_chain_of_the_last_commit,
-    after_a_gap_the_chain_is_taken_from_the_device,
-    a_resync_starts_a_fresh_epoch_in_the_same_session,
-    a_resync_is_an_answer_to_the_welcome_and_nothing_else,
-    a_hello_is_bounded_before_the_device_has_proved_anything,
-    a_frame_larger_than_the_allowance_does_not_enlarge_it,
-    small_frames_are_charged_the_least_a_frame_costs,
 }
