@@ -5,7 +5,7 @@ use std::fmt;
 
 use sl_core::session::Phase;
 use sl_proto::artifact::{ArtifactKind, Outcome, Reason};
-use sl_proto::frame::ChainHash;
+use sl_proto::frame::{ChainHash, MAX_FRAME_BYTES};
 use sl_proto::ids::Class;
 use sl_proto::manifest::Manifest;
 use sl_proto::trust::TrustStore;
@@ -130,8 +130,8 @@ pub enum Said {
     /// A Welcome naming this state.
     Welcome(i32),
     UpdateRequired,
-    /// Credit for this class.
-    Credit(u32),
+    /// Credit for this class, of so many bytes.
+    Credit(u32, u64),
     Other,
 }
 
@@ -146,8 +146,53 @@ pub struct Answer {
     pub closed: bool,
     /// The server raised an alert that says why it refuses an Auth.
     pub alerted: bool,
-    /// The classes with something in quarantine, whose credit may be held back (spec 5.3).
-    pub quarantined: [bool; 3],
+    /// The bytes the server keeps in quarantine per class: a full one holds the class's credit
+    /// back (spec 5.3).
+    pub kept: [u64; 3],
+    /// Of a frame: its class, and what it costs that class's credit.
+    pub cost: Option<(Class, u64)>,
+    /// The server holds no commit back: every frame it took has been dealt with.
+    pub settled: bool,
+}
+
+/// What a server is configured to give out, per device and class.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Allowance {
+    /// The credit a session starts with.
+    pub grant: [u64; 3],
+    /// The bytes that may be kept in quarantine.
+    pub quota: u64,
+}
+
+impl Allowance {
+    /// Whether a class that keeps `kept` bytes may be given credit: one more whole frame fits in
+    /// its quota (spec 5.3).
+    fn has_room(&self, kept: u64) -> bool {
+        kept.saturating_add(MAX_FRAME_BYTES as u64) <= self.quota
+    }
+}
+
+/// Values of one class and boot that a device was given and no block holds, between two blocks
+/// that were read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Unsealed {
+    pub class: usize,
+    pub boot: u32,
+    /// When the first and the last were recorded.
+    pub from_ms: u64,
+    pub to_ms: u64,
+    pub samples: u64,
+    /// The sequence numbers between those blocks that no block read holds. A block that is dropped
+    /// uses its numbers up (spec 4.2), so fewer than `samples` means some went without a trace.
+    pub numbers: u64,
+}
+
+/// What a device was given, against what it sealed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Account {
+    pub unsealed: Vec<Unsealed>,
+    /// The sequence numbers it has used up per class, `[first, end)`.
+    pub used: [(u64, u64); 3],
 }
 
 /// Things that happened during an op that the snapshot cannot show.
@@ -187,6 +232,16 @@ pub enum Event {
     CommitFault,
     /// The server answered on a session, or sent something of its own accord.
     Answer(Answer),
+    /// An operator released what was quarantined of this device id and class; what that sent has
+    /// had its `Answer`. `open` holds the device's sessions whose links are up, `kept` what is
+    /// quarantined still.
+    Released {
+        device_id: DevKey,
+        class: Class,
+        open: Vec<u64>,
+        kept: u64,
+        settled: bool,
+    },
 }
 
 /// What may explain an `Alert::Artifact` (control profile).
@@ -200,18 +255,17 @@ pub enum Expected {
     Hash(ArtifactKind, u32),
     /// A deferred apply of this kind and version failed when the gates opened.
     Apply(ArtifactKind, u32),
-    /// The power was cut: a write that met it fails `Storage`, of any kind.
-    Storage,
 }
 
 impl Expected {
-    /// What would explain an alert of this outcome and reason; `None` if nothing may.
+    /// What would explain an alert of this outcome and reason; `None` if nothing may. Nothing
+    /// explains a failed write (`Storage`): in the hunt only a power cut fails one, and the reboot
+    /// that follows discards the report with the rest of the RAM.
     pub fn of(kind: ArtifactKind, version: u32, outcome: Outcome, reason: u32) -> Option<Expected> {
         match (outcome, Reason::from_u32(reason)) {
             (Outcome::Refused, _) => Some(Expected::Refused(kind, version, reason)),
             (Outcome::Failed, Some(Reason::Hash)) => Some(Expected::Hash(kind, version)),
             (Outcome::Failed, Some(Reason::Apply)) => Some(Expected::Apply(kind, version)),
-            (Outcome::Failed, Some(Reason::Storage)) => Some(Expected::Storage),
             _ => None,
         }
     }
@@ -270,6 +324,13 @@ pub enum Invariant {
     /// state in its Welcome, gave credit to or took a frame from one whose state or session takes
     /// no data, or withheld a class's credit from one whose state does.
     WrongState,
+    /// Q1: the server gave a class credit while its quarantine had no room for another frame, did
+    /// not give back what a frame cost or what it had withheld once there was room, or gave back
+    /// more than it took (spec 5.3).
+    WrongCredit,
+    /// L6: a device dropped something it was given before it reached the log, and used up no
+    /// sequence numbers for it, or used some up that no gap declares (spec 4.2).
+    SilentDrop,
 }
 
 impl fmt::Display for Invariant {
@@ -370,6 +431,13 @@ pub struct Oracle {
     proved: BTreeSet<u64>,
     /// An `Event::CommitFault` has happened.
     commit_fault: bool,
+    /// What the server is configured to give out; `None` leaves `WrongCredit` unjudged.
+    pub allowance: Option<Allowance>,
+    /// Per session, the credit of each class that the server has yet to give: the grant from its
+    /// Welcome on, and what each frame cost.
+    owed: BTreeMap<u64, [u64; 3]>,
+    /// Per device id, the session that last proved itself: the one a release gives credit to.
+    current: BTreeMap<DevKey, u64>,
     /// How much of the alert log has been checked against `revoked`.
     alerts_seen: usize,
     /// Per device, how many of its applies have been checked, and the trust store it held at
@@ -434,11 +502,13 @@ impl Oracle {
                     }
                     let takes_data = takes_data(named);
                     self.sessions.insert(a.sid, Opened::Welcomed { takes_data });
-                    let withheld = Class::ALL.into_iter().find(|c| {
-                        takes_data
-                            && !a.quarantined[c.index()]
-                            && !a.said.contains(&Said::Credit(*c as u32))
-                    });
+                    let credited = |class: Class| {
+                        let of = |s: &Said| matches!(s, Said::Credit(c, _) if *c == class as u32);
+                        a.said.iter().any(of)
+                    };
+                    let withheld = Class::ALL
+                        .into_iter()
+                        .find(|c| takes_data && a.kept[c.index()] == 0 && !credited(*c));
                     if let Some(class) = withheld {
                         return Err(format!("{what} was welcomed without credit for {class:?}"));
                     }
@@ -446,7 +516,7 @@ impl Oracle {
                 Said::UpdateRequired => {
                     self.sessions.insert(a.sid, Opened::UpdateOnly);
                 }
-                Said::Credit(class) => {
+                Said::Credit(class, _) => {
                     let full = Opened::Welcomed { takes_data: true };
                     if !takes_data(state) || self.sessions.get(&a.sid) != Some(&full) {
                         return Err(format!("{what} was given credit for class {class}"));
@@ -464,6 +534,86 @@ impl Oracle {
         {
             return Err(format!(
                 "{what} sent a frame, and its session was not closed"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Q1, on what the server did on one session, in the order it did it.
+    fn check_credit(&mut self, a: &Answer) -> Result<(), String> {
+        let Some(allowance) = self.allowance else {
+            return Ok(());
+        };
+        let what = format!("device {:02x?} (session {})", &a.device_id[..4], a.sid);
+        // The Welcome that follows a Resync opens the session anew.
+        if a.heard == Heard::Resync {
+            self.owed.remove(&a.sid);
+        }
+        if a.heard == Heard::Auth && !a.closed {
+            self.current.insert(a.device_id, a.sid);
+        }
+        let owed = self.owed.entry(a.sid).or_default();
+        if let Some((class, cost)) = a.cost {
+            owed[class.index()] += cost;
+        }
+        for said in &a.said {
+            match said {
+                Said::Welcome(state) if DeviceState::try_from(*state).is_ok_and(takes_data) => {
+                    for (owed, grant) in owed.iter_mut().zip(allowance.grant) {
+                        *owed += grant;
+                    }
+                }
+                Said::Credit(class, bytes) => {
+                    let class = Class::from_u32(*class)
+                        .ok_or_else(|| format!("{what} was given credit for class {class}"))?;
+                    let (kept, owed) = (a.kept[class.index()], &mut owed[class.index()]);
+                    if !allowance.has_room(kept) {
+                        return Err(format!(
+                            "{what} was given credit for {class:?} while {kept} bytes of it are \
+                             quarantined, of {} allowed",
+                            allowance.quota
+                        ));
+                    }
+                    *owed = owed.checked_sub(*bytes).ok_or_else(|| {
+                        format!("{what} was given {bytes} bytes of credit for {class:?}, and owed {owed}")
+                    })?;
+                }
+                _ => {}
+            }
+        }
+        if a.closed {
+            self.owed.remove(&a.sid);
+            return Ok(());
+        }
+        let withheld = Class::ALL
+            .into_iter()
+            .find(|c| owed[c.index()] > 0 && allowance.has_room(a.kept[c.index()]));
+        match withheld {
+            Some(class) if a.settled => Err(format!(
+                "{what} is owed {} bytes of credit for {class:?}, whose quarantine has room",
+                owed[class.index()]
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    /// Q1, on a release: the device's session has been given all that was withheld.
+    fn check_release(
+        &self,
+        device_id: &DevKey,
+        class: Class,
+        open: &[u64],
+        kept: u64,
+    ) -> Result<(), String> {
+        let session = self.current.get(device_id).filter(|sid| open.contains(sid));
+        let owed = session
+            .and_then(|sid| self.owed.get(sid))
+            .map_or(0, |owed| owed[class.index()]);
+        if owed > 0 && self.allowance.is_some_and(|a| a.has_room(kept)) {
+            return Err(format!(
+                "device {:02x?} is still owed {owed} bytes of credit for {class:?} after its \
+                 quarantine was released",
+                &device_id[..4]
             ));
         }
         Ok(())
@@ -555,6 +705,8 @@ impl Oracle {
                 }
                 Event::State { device_id, state } => {
                     self.states.insert(*device_id, *state);
+                    // Its session ends.
+                    self.current.remove(device_id);
                     if *state == DeviceState::Revoked {
                         self.revoked.insert(*device_id);
                     } else {
@@ -568,6 +720,20 @@ impl Oracle {
                 Event::Answer(answer) => {
                     self.check_state(answer)
                         .map_err(|detail| fail(Invariant::WrongState, detail))?;
+                    self.check_credit(answer)
+                        .map_err(|detail| fail(Invariant::WrongCredit, detail))?;
+                }
+                Event::Released {
+                    device_id,
+                    class,
+                    open,
+                    kept,
+                    settled,
+                } => {
+                    if *settled {
+                        self.check_release(device_id, *class, open, *kept)
+                            .map_err(|detail| fail(Invariant::WrongCredit, detail))?;
+                    }
                 }
                 Event::Expect { device_id, why } => {
                     self.expected.insert((*device_id, *why));
@@ -981,8 +1147,7 @@ impl Oracle {
                         Invariant::UnexpectedAlert,
                         format!(
                             "device {:02x?} reported {kind:?} version {version} {outcome:?} (reason {reason}), \
-                             which no forged op, unverifiable offer, power cut or failed deferred \
-                             apply explains",
+                             which no forged op, unverifiable offer or failed deferred apply explains",
                             &device[..4]
                         ),
                     ));
@@ -997,6 +1162,45 @@ impl Oracle {
         }
         Ok(())
     }
+}
+
+/// L6, once the world has healed: every value a device was given is in a block, was in memory
+/// when it stopped, or went with sequence numbers that a gap declares. `accounts` is per device,
+/// as `snap.devices`.
+pub fn check_accounts(
+    op_index: usize,
+    snap: &Snapshot,
+    accounts: &[Account],
+) -> Result<(), Failure> {
+    let fail = |detail: String| Failure {
+        invariant: Invariant::SilentDrop,
+        op_index,
+        op_kind: "Heal",
+        detail,
+    };
+    for (i, (d, account)) in snap.devices.iter().zip(accounts).enumerate() {
+        if let Some(u) = account.unsealed.iter().find(|u| u.samples > u.numbers) {
+            return Err(fail(format!(
+                "device {i} was given {} values of class {} at {}..={} ms of boot {} that no block \
+                 holds, and used up {} sequence numbers there",
+                u.samples, u.class, u.from_ms, u.to_ms, u.boot, u.numbers
+            )));
+        }
+        for (c, (first, end)) in account.used.into_iter().enumerate() {
+            let sealed = d.ledger.iter().filter(|r| r.class == c);
+            let mut known: Vec<(u64, u64)> = sealed.map(|r| (r.first_seq, r.end_seq())).collect();
+            if let Some(declared) = snap.declared.get(&d.device_id) {
+                known.extend(&declared[c]);
+            }
+            if first < end && !covers(&merged(&known), first, end) {
+                return Err(fail(format!(
+                    "device {i} used up numbers {first}..{end} of class {c}, and some are in no \
+                     block and no gap"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Sort and merge `[first, end)` ranges.

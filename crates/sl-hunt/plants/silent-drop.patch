@@ -1,0 +1,11 @@
+--- a/crates/sl-core/src/recorder.rs
++++ b/crates/sl-core/src/recorder.rs
+@@ -516,7 +516,7 @@
+                 return Err(failed);
+             }
+         }
+-        self.drop_block(class, block, now_ms, log, sealed)
++        Ok(())
+     }
+ 
+     /// Note where the definitions and values of a block now are.

@@ -1,7 +1,12 @@
 //! Each invariant fires on a hand-built bad snapshot, and stays quiet on a good one.
 use sl_core::session::Phase;
 use sl_hunt::device::SealRec;
-use sl_hunt::oracle::{Answer, DeviceView, Event, Heard, Invariant, Oracle, Said, Snapshot};
+use sl_hunt::oracle::{
+    Account, Allowance, Answer, DeviceView, Event, Heard, Invariant, Oracle, Said, Snapshot,
+    Unsealed, check_accounts,
+};
+use sl_proto::frame::MAX_FRAME_BYTES;
+use sl_proto::ids::Class;
 use sl_proto::wire::DeviceState;
 use sl_server_core::types::Alert;
 
@@ -257,11 +262,20 @@ fn answer(heard: Heard, said: &[Said], closed: bool) -> Event {
         said: said.to_vec(),
         closed,
         alerted: false,
-        quarantined: [false; 3],
+        kept: [0; 3],
+        cost: None,
+        settled: true,
     })
 }
 
-const CREDITS: [Said; 3] = [Said::Credit(0), Said::Credit(1), Said::Credit(2)];
+/// What the servers here grant each class.
+const GRANT: u64 = 100;
+
+const CREDITS: [Said; 3] = [
+    Said::Credit(0, GRANT),
+    Said::Credit(1, GRANT),
+    Said::Credit(2, GRANT),
+];
 
 fn welcome(state: DeviceState, credits: &[Said]) -> Event {
     let mut said = vec![Said::Welcome(state as i32)];
@@ -293,7 +307,7 @@ fn a_revoked_device_is_told_nothing_after_its_challenge() {
     for said in [
         Said::Welcome(Revoked as i32),
         Said::UpdateRequired,
-        Said::Credit(0),
+        Said::Credit(0, GRANT),
         Said::Other,
     ] {
         let told = answer(Heard::Auth, &[said], false);
@@ -370,10 +384,7 @@ fn a_refusal_or_a_missing_credit_may_have_its_reason() {
     let again = [welcome(active, &CREDITS), refused()];
     assert_eq!(in_state(active, &again), None);
     // Its quarantine may be full.
-    let full = with(
-        |a| a.quarantined = [true, false, false],
-        welcome(active, &CREDITS[1..]),
-    );
+    let full = with(|a| a.kept = [1, 0, 0], welcome(active, &CREDITS[1..]));
     assert_eq!(in_state(active, &[full]), None);
 }
 
@@ -480,4 +491,129 @@ fn a_block_in_a_quarantined_frame_is_kept_though_it_is_not_stored() {
         assert_eq!(f.invariant, Invariant::PrematureTrim);
         assert!(f.detail.contains("seq 2..5"), "{f}");
     }
+}
+
+/// The bytes the servers here keep in quarantine before a class gets no more credit: one is too
+/// many.
+const FULL: u64 = 1;
+
+/// What `events` fail on an active device of a server whose configuration the oracle knows.
+fn credit_verdict(events: &[Event]) -> Option<Invariant> {
+    let mut o = Oracle::new();
+    o.allowance = Some(Allowance {
+        grant: [GRANT; 3],
+        quota: MAX_FRAME_BYTES as u64,
+    });
+    let seen = o.observe(0, "Test", &snap(&[], &[], &[]), events);
+    seen.err().map(|f| f.invariant)
+}
+
+/// An answer to a P0 frame that cost `cost`, or to nothing, with `kept` bytes of P0 quarantined.
+fn p0(cost: Option<u64>, credit: Option<u64>, kept: u64, settled: bool) -> Event {
+    let said: Vec<Said> = credit
+        .map(|bytes| Said::Credit(0, bytes))
+        .into_iter()
+        .collect();
+    let heard = cost.map_or(Heard::Nothing, |_| Heard::Frame);
+    let Event::Answer(mut a) = answer(heard, &said, false) else {
+        unreachable!()
+    };
+    (a.kept[0], a.settled) = (kept, settled);
+    a.cost = cost.map(|bytes| (Class::P0, bytes));
+    Event::Answer(a)
+}
+
+fn released(open: &[u64], kept: u64, settled: bool) -> Event {
+    Event::Released {
+        device_id: DEV,
+        class: Class::P0,
+        open: open.to_vec(),
+        kept,
+        settled,
+    }
+}
+
+const CREDIT: Option<Invariant> = Some(Invariant::WrongCredit);
+
+/// Spec 5.3: a frame's whole cost comes back once it is dealt with, and no more.
+#[test]
+fn what_a_frame_cost_comes_back_once() {
+    let start = || welcome(DeviceState::Active, &CREDITS);
+    for (credit, verdict) in [
+        (Some(7), None),
+        (Some(6), CREDIT),
+        (Some(8), CREDIT),
+        (None, CREDIT),
+    ] {
+        let got = credit_verdict(&[start(), p0(Some(7), credit, 0, true)]);
+        assert_eq!(got, verdict, "{credit:?}");
+    }
+    // Its commit may be held back, and then it is owed until that lands.
+    let held = p0(Some(7), None, 0, false);
+    assert_eq!(credit_verdict(&[start(), held.clone()]), None);
+    let landed = |bytes| p0(None, Some(bytes), 0, true);
+    assert_eq!(credit_verdict(&[start(), held.clone(), landed(7)]), None);
+    assert_eq!(credit_verdict(&[start(), held, landed(6)]), CREDIT);
+    // The grant is as configured.
+    let short = welcome(
+        DeviceState::Active,
+        &[Said::Credit(0, 99), CREDITS[1], CREDITS[2]],
+    );
+    assert_eq!(credit_verdict(&[short]), CREDIT);
+}
+
+/// Spec 5.3: a full quarantine withholds credit, and a release gives it back.
+#[test]
+fn a_full_quarantine_withholds_credit_until_it_is_released() {
+    let start = || welcome(DeviceState::Active, &CREDITS);
+    let withheld = || p0(Some(7), None, FULL, true);
+    assert_eq!(credit_verdict(&[start(), withheld()]), None);
+    let ignored = p0(Some(7), Some(7), FULL, true);
+    assert_eq!(credit_verdict(&[start(), ignored]), CREDIT);
+
+    let given = p0(None, Some(7), 0, true);
+    let events = [start(), withheld(), given, released(&[1], 0, true)];
+    assert_eq!(credit_verdict(&events), None);
+    for (release, verdict) in [
+        (released(&[1], 0, true), CREDIT),
+        // The device's link is down, the quarantine is still full, or commits are held.
+        (released(&[], 0, true), None),
+        (released(&[1], FULL, true), None),
+        (released(&[1], 0, false), None),
+    ] {
+        let got = credit_verdict(&[start(), withheld(), release.clone()]);
+        assert_eq!(got, verdict, "{release:?}");
+    }
+    // A change of state ends the session, and what it was owed.
+    let events = [start(), withheld(), state(false), released(&[1], 0, true)];
+    assert_eq!(credit_verdict(&events), None);
+}
+
+/// Spec 4.2: a block that is dropped uses up its sequence numbers, and a gap declares them.
+#[test]
+fn what_never_reached_the_log_is_dropped_with_numbers_that_a_gap_declares() {
+    let verdict = |numbers, declared: &[(u64, u64)]| {
+        let mut s = snap(&[rec(0, 0, 5, 1)], &[], &[1]);
+        s.declared.get_mut(&DEV).unwrap()[0].extend(declared);
+        let account = Account {
+            unsealed: vec![Unsealed {
+                class: 0,
+                boot: 1,
+                from_ms: 5_000,
+                to_ms: 7_000,
+                samples: 3,
+                numbers,
+            }],
+            used: [(0, 5 + numbers), (0, 0), (0, 0)],
+        };
+        check_accounts(1, &s, &[account]).err().map(|f| f.invariant)
+    };
+    let silent = Some(Invariant::SilentDrop);
+    assert_eq!(verdict(3, &[(5, 8)]), None);
+    // A definition that went with them has a number too.
+    assert_eq!(verdict(4, &[(5, 9)]), None);
+    assert_eq!(verdict(0, &[]), silent, "no trace of it");
+    assert_eq!(verdict(2, &[(5, 7)]), silent, "fewer numbers than values");
+    assert_eq!(verdict(3, &[]), silent, "numbers that nothing declares");
+    assert_eq!(verdict(3, &[(5, 7)]), silent);
 }

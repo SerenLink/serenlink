@@ -1,0 +1,37 @@
+--- a/crates/sl-server-core/src/machine.rs
++++ b/crates/sl-server-core/src/machine.rs
+@@ -316,6 +316,7 @@
+     may_resync: bool,
+     /// Acks owed, per class, in arrival order.
+     pending: [VecDeque<PendingAck>; 3],
++    acked_at: Option<u64>,
+ }
+ 
+ impl ActiveSession {
+@@ -1449,6 +1450,7 @@
+             credit: [0; 3],
+             withheld: [0; 3],
+             may_resync,
++            acked_at: None,
+             pending: Default::default(),
+         };
+         if takes_data(state) {
+@@ -1648,7 +1650,9 @@
+         // All of the charge is handed back when the frame commits, so the allowance never grows,
+         // and never shrinks but by what a full quarantine withholds.
+         let charge = frame_charge(frame.len());
+-        active.credit[i] = outstanding.saturating_sub(i64::try_from(charge).unwrap_or(i64::MAX));
++        let again = active.acked_at == Some(now_ms) && !active.pending[i].is_empty();
++        let taken = charge * (1 + u64::from(again));
++        active.credit[i] = outstanding.saturating_sub(i64::try_from(taken).unwrap_or(i64::MAX));
+         dev.damage.clear(class, outer.first_seq);
+         if place == Place::New {
+             st.accepted_next = outer.end_seq;
+@@ -1753,6 +1757,7 @@
+             }
+             let bytes = front.credit;
+             active.pending[i].pop_front();
++            active.acked_at = Some(self.now_ms);
+             let ack = Ack {
+                 class: class as u32,
+                 committed_next: st.committed_next,

@@ -30,6 +30,13 @@ plants=(
     "stolen-refused|gateway|UnexpectedAlert|--server gateway"
     "stale-applied|control|BadApply|--server gateway"
     "stale-deferred|control|BadApply|--server gateway"
+    "storage-failed|control|UnexpectedAlert|--server gateway"
+    "later-backlog|credit|CreditClose|--server gateway"
+    "quota-ignored|everything|WrongCredit|"
+    "quota-ignored|byzantine|WrongCredit|--server gateway"
+    "release-forgets-credit|everything|WrongCredit|"
+    "release-forgets-credit|byzantine|WrongCredit|--server gateway"
+    "silent-drop|storage|SilentDrop|"
 )
 
 # Copied with new times (-m), and the control and the plants each get a target directory: cargo
