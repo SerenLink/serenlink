@@ -717,8 +717,8 @@ impl Control {
 
     /// An artifact the shell applied outside a live deferral, such as firmware that passed its
     /// probation after a reboot (`deferred` is RAM only, so `finish_activation` cannot know it).
-    /// Raises what runs and queues the `Applied` report for the next `poll`. The shell must also
-    /// call `Session::set_running`.
+    /// Raises what runs and queues the `Applied` report for the next `poll`. `Session::set_running`
+    /// must then be given what `running` says, as `Device` does.
     pub fn report_applied(&mut self, kind: ArtifactKind, version: u32) {
         self.raise(kind, version);
         self.reports.push(applied(kind, version));

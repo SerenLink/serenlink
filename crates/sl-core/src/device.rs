@@ -353,6 +353,22 @@ impl<S: Storage, K: ArtifactSink> Device<S, K> {
         taken
     }
 
+    /// `Control::report_applied`: an artifact that a restart made active, such as firmware that
+    /// passed its probation. The next Hello names what then runs, so the shell need not call
+    /// `set_running`. The report is kept in RAM until a `poll` sends it.
+    pub fn report_applied(&mut self, kind: ArtifactKind, version: u32) {
+        self.control.report_applied(kind, version);
+        self.session.set_running(kind, self.running(kind));
+    }
+
+    /// `Control::report_failed`: an artifact that the shell gave up on across a restart, such as
+    /// firmware that failed its probation and was rolled back. What runs stays as it was. The
+    /// report is kept in RAM until a `poll` sends it.
+    pub fn report_failed(&mut self, kind: ArtifactKind, version: u32, reason: Reason, now_ms: u64) {
+        let utc = self.now_utc_ms(now_ms);
+        self.control.report_failed(kind, version, reason, utc);
+    }
+
     /// What the Hello names for `kind` from now on.
     pub fn set_running(&mut self, kind: ArtifactKind, version: u32) {
         self.session.set_running(kind, version);

@@ -651,6 +651,59 @@ fn a_power_cut_between_the_two_steps_leaves_nothing_reported_as_applied() {
     assert!(d.poll(1).is_empty());
 }
 
+/// A device restarted to make tables version 2 active, which opens as running `running`, and
+/// the signed manifest of those tables.
+fn restarted(running: u32) -> (Device<MemStorage, MemSink>, Vec<u8>) {
+    let (mut d, t) = deferring();
+    assert!(begin(&mut d, 1));
+    let (storage, sink) = d.into_parts();
+    let mut after = DeviceConfig {
+        restart: Restart::Update,
+        ..cfg(2)
+    };
+    after.running[ArtifactKind::Tables.index()] = running;
+    let (d, ..) = Device::open(after, storage, sink, &baseline(), 0).unwrap();
+    assert!(!d.control().is_deferred(ArtifactKind::Tables, 2));
+    (d, t)
+}
+
+#[test]
+fn what_a_restart_made_active_is_reported_applied_after_it() {
+    // Whether or not the shell opened the device with the new version already.
+    for running in [1, 2] {
+        let (mut d, t) = restarted(running);
+        d.report_applied(ArtifactKind::Tables, 2);
+        assert_eq!(d.running(ArtifactKind::Tables), 2);
+        assert_eq!(said_to_run(&mut d), 2);
+        d.disconnect();
+
+        let mut d = activated(d);
+        assert_eq!(d.poll(1), [report(2, Outcome::Applied, 0)]);
+        offer(&mut d, &[&t], 1);
+        assert!(d.poll(1).is_empty(), "reported once, and not fetched");
+
+        // A late word on an older version does not lower what the Hello names.
+        d.report_applied(ArtifactKind::Tables, 1);
+        d.disconnect();
+        assert_eq!(said_to_run(&mut d), 2);
+    }
+}
+
+#[test]
+fn what_failed_across_a_restart_is_reported_failed_after_it() {
+    let (mut d, t) = restarted(1);
+    d.report_failed(ArtifactKind::Tables, 2, Reason::Apply, 0);
+    assert_eq!(d.running(ArtifactKind::Tables), 1);
+
+    let mut d = activated(d);
+    let failed = report(2, Outcome::Failed, Reason::Apply as u32);
+    assert_eq!(d.poll(1), [failed]);
+    offer(&mut d, &[&t], 1);
+    assert!(d.poll(1).is_empty(), "not fetched again in this session");
+    d.disconnect();
+    assert_eq!(said_to_run(&mut d), 1);
+}
+
 #[test]
 fn a_deferred_apply_that_went_stale_is_refused_the_permission() {
     let (mut d, t) = deferring();
