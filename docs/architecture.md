@@ -96,8 +96,8 @@ The reasons for each choice are in `docs/adr/`.
 - The server depends on these crates by **git tag**. It never forks a protocol rule.
 - A protocol change is one PR here that changes `sl-core`, `sl-server-core` and the reference
   server together; it is tagged, then the server takes the tag in a bump PR.
-- The server's CI runs this repository's hunt profiles against its PostgreSQL store, so the real
-  store is checked against the same invariants as the in-memory one.
+- The server's CI will run this repository's hunt profiles against its PostgreSQL store, so that
+  the real store is checked against the same invariants as the in-memory one. It does not yet.
 
 ## Design principles
 
