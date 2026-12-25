@@ -2653,6 +2653,8 @@ grep -rn 'super::' crates/sl-proto/src | head
 
 `v2/mod.rs` also has `pub use coset;`: move that line to `lib.rs`, with its comment. `MAX_BLOCK_BYTES` was v1's: write it out in `block.rs` as `1024 * 1024`. From `record.rs` remove v1's `Define` and `TimeAnchor`; `Gap`, `GapReason`, `Kind` and `AnchorSource` stay. `lp.rs` stays: it builds the strings signed in `Auth` and `Challenge`, which do not change (spec 5.1). Test files keep their `v2_*` names: the Python verifier's tests refer to them.
 
+> **Amended 2026-12-24 (#211).** `MAX_BLOCK_BYTES` is not kept: nothing enforced it. See the amendment of the same date under Task 9 of the format plan.
+
 - [ ] **Step 3: Show that nothing of v1 is left and no byte moved**
 
 ```bash
