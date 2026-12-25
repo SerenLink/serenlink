@@ -1,0 +1,22 @@
+--- a/crates/sl-server-core/src/machine.rs
++++ b/crates/sl-server-core/src/machine.rs
+@@ -271,7 +271,7 @@
+     /// Whether the class may be given credit: one more whole frame still fits in what may be
+     /// quarantined (spec 5.3).
+     fn has_room(&self, class: Class, quota: u64) -> bool {
+-        self.quarantined_bytes[class.index()].saturating_add(MAX_FRAME_BYTES as u64) <= quota
++        self.quarantined_bytes[class.index()].min(1).saturating_add(MAX_FRAME_BYTES as u64) <= quota
+     }
+ }
+ 
+--- a/crates/sl-sim/src/refserver.rs
++++ b/crates/sl-sim/src/refserver.rs
+@@ -70,7 +70,7 @@
+     /// Whether one more whole frame fits in the quota. Without that the class gets no credit.
+     fn has_room(&self, quota: usize) -> bool {
+         let kept: usize = self.quarantined().map(|row| row.frame.len()).sum();
+-        kept + FRAME_BYTES <= quota
++        kept.min(1) + FRAME_BYTES <= quota
+     }
+ }
+ 

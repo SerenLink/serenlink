@@ -48,8 +48,8 @@ $H shrink --profile everything --seed 42 --differential --id DIFF-001
   checks `UnexpectedAlert`.
   `credit` puts Credits in flight. In its `SlowRead` op the device seals a block per class in
   each of the first rounds and sends all its credit allows at once, and reads one server message
-  per round, while the gateway holds its commits and applies them every few rounds, so Credits
-  queue on the link behind a commit backlog. The grant is 6 KiB a class (`CREDIT_GRANT`, one and
+  per round, while the gateway holds its commits throughout and applies what it holds every few
+  rounds, so Credits queue on the link behind one commit backlog after another. The grant is 6 KiB a class (`CREDIT_GRANT`, one and
   a half times the least a frame is charged; every other profile has 64 KiB), so two small frames
   take a device below zero. Every op in the profile is honest (`driver::honest`): no power cut,
   reboot, corruption, restore, clone, state change, failed commit, crash or byzantine op, so
@@ -124,8 +124,9 @@ $H shrink --profile everything --seed 42 --differential --id DIFF-001
   against a quiet scenario; instead every one must be explained: a refusal by a forged
   manifest of that kind and version offered to that device id and refused for that reason,
   or by a genuine one it could not verify (above), a failed hash by a forged
-  chunk of it, a failed apply by a deferred apply of it that failed when the gates opened,
-  a storage failure by a power cut on that device. Any other is `UnexpectedAlert`.
+  chunk of it, or a failed apply by a deferred apply of it that failed when the gates opened.
+  Any other is `UnexpectedAlert`. Nothing explains a storage failure: only a power cut makes a
+  write fail here, and the reboot that follows loses the report with the rest of the RAM.
   In every profile `Alert::RevokedDevice` is explained only while a `SetState` has that device
   id revoked.
   `SetState` (`identity`, `everything` and `gateway`) draws all five states. The oracle holds each
@@ -133,7 +134,7 @@ $H shrink --profile everything --seed 42 --differential --id DIFF-001
   of spec 5.4 (`WrongState`).
   `storage`, `byzantine` and `everything` also hold the faults of protocol 2 (tests in
   `tests/protocol2.rs`). `DamageFrame` takes the next good frame in the up queue, one that waits
-  there or else the first to come. `Envelope` flips a bit in it and leaves the check, as damage
+  there or else the first to come; several damage as many frames, in order. `Envelope` flips a bit in it and leaves the check, as damage
   on the way would: the server keeps nothing and closes. The others take the check again, as a
   faulty device would, so the server quarantines the frame: `Signature` flips a bit of the
   signature, `Codec` names a compression that does not exist and signs the frame again, and
@@ -146,7 +147,8 @@ $H shrink --profile everything --seed 42 --differential --id DIFF-001
   the credit held back for it goes out. These three profiles have a quota of little over one full
   frame per class (`SMALL_QUARANTINE`; the others have the reference's 8 MiB), or no scenario
   would ever fill it. `OldProtocol` makes the device's next Hellos name protocol 1 alone, so its
-  sessions can only update. The heal ends it, and releases every quarantine.
+  sessions can only update. The heal ends it, and releases every quarantine, first of all, while
+  the sessions that wait for the credit are still open.
 - `--server ref|gateway` (default `ref`) picks the server for `run`, `replay` and `shrink`. The
   gateway is `SyncGateway<MemStore>` with the reference limits (`sl_sim::gateway::SimGateway`).
 - `--differential` (on `run`, `replay` and `shrink`) runs each seed on both servers in lockstep
@@ -182,7 +184,10 @@ $H shrink --profile everything --seed 42 --differential --id DIFF-001
   `SetState` drew `Active` twice as often before it drew `Stolen`. The two take data alike, so an
   older seed of `identity`, `everything` or `gateway` keeps its ops but for that state, and its
   uploads. An older seed of `control` keeps its ops, and runs them with anchors and artifacts that
-  expire.
+  expire. Older seeds of these profiles keep their ops, which now do more: `SlowRead` goes on
+  holding commits after its first release (`credit`), a `DamageFrame` no longer replaces one that
+  still waits for its frame (`storage`, `byzantine`, `everything`), and the heal releases the
+  quarantines before it sets the states (all).
 - `run` prints one line per failing seed and a summary: each signature, its seed count and
   share, and its first seed. A signature is `<Invariant>:<OpKind>`, where OpKind is the op after
   which the failure showed (`Heal` for the end-of-run check).
@@ -202,7 +207,7 @@ $H shrink --profile everything --seed 42 --differential --id DIFF-001
 | `Undelivered` | after the heal, a block is still on a device and not on the server. Two kinds of quarantined frame count as delivered here and in `SilentLoss`, for the server has the bytes, and still count once released: one of an earlier epoch, and one `DamageFrame` damaged, by the driver's own record of what it did. Any other frame of the current epoch does not: it should have been stored |
 | `UnopenedFrame` | a frame the server holds as `Stored` does not open under its device's key, or holds a block that device never sealed in that class |
 | `HiddenOutage` | after the heal, a device was off for some time after sealing something, and no gap in its own P0 blocks on the server, of time missing or of lost P0 records, spans it, compared as `(boot, ms)` |
-| `UnexpectedAlert` | alerts in a scenario with no clone, corruption, restore, byzantine op or gateway crash. `Relay` and `ForgedServer` are deliberately not on that list: a scenario holding them stays quiet, so any alert they cause surfaces. In every profile, a device refused as revoked while it was not. In the control profile, also an artifact alert that no forged op, power cut or failed deferred apply explains |
+| `UnexpectedAlert` | alerts in a scenario with no clone, corruption, restore, byzantine op or gateway crash. `Relay` and `ForgedServer` are deliberately not on that list: a scenario holding them stays quiet, so any alert they cause surfaces. In every profile, a device refused as revoked while it was not. In the control profile, also an artifact alert that no forged op, unverifiable offer or failed deferred apply explains |
 | `Diverged` | (`--differential` only) the two servers sent a device different bytes, or disagree about the oracle's verdict, marks, epochs, stored blocks or alerts |
 | `Panic` | something panicked; the detail is the message |
 | `Livelock` | one pump exchanged messages 10 000 times without going quiet |
@@ -210,6 +215,8 @@ $H shrink --profile everything --seed 42 --differential --id DIFF-001
 | `BadApply` | a device's sink applied something that does not verify under the trust store it held before or after the op (a forged signature, another device's configuration), is not newer than the last apply of its kind, was never published, or has another body than the one published; or its trust anchor holds a store that is neither the baseline nor one published, or older than the one it held; or it installed something it knew to be past its `fresh_until` |
 | `OfferStuck` | in the heal's last round, a device connected and active was last offered something other than the driver's ops say, or does not run, of some kind, the version that Offer holds, and has not deferred that apply and does not know it to be stale |
 | `WrongState` | the server did not treat a device as its state asks (spec 5.4). It told a revoked device more than its Challenge; closed the session of another at a good Auth, with no alert that says why (not judged once `CommitFail` or `GatewayCrash` has run: a gateway may then load the device again); named another state in its Welcome (but `Hold` for an `Active` device after an `EpochFight` alert); gave credit to, or did not close on a frame from, a device whose state or session takes no data; or welcomed one whose state does without credit for a class that has nothing in quarantine |
+| `WrongCredit` | the server did not keep the credit of spec 5.3. The oracle counts, per session and class, what the server owes: the grant, and what each frame cost. The server gave more than it owed; gave some while the bytes it keeps in quarantine left no room for a whole frame; or, with no commit held back, still owed some though there was room, after an answer to that session or after a release. Judged where the scenario says how the server is configured (`Driver::expect`) |
+| `SilentDrop` | after the heal, a device was given a value that is in no block it sealed, and it used up fewer sequence numbers there than the values that are missing; or it used up a number that is in no block of its own and in no gap on the server. What followed the last sealed block of a boot that has ended is not judged: it may have been in memory when the device stopped. Nor is a log under twice the declaration reserve, the least the recorder supports |
 | `CreditClose` | in an honest scenario (`driver::honest`: only `Record`, `Flush`, `Connect`, `Deliver`, `Pump`, `Cut`, `JumpClock`, `Backup`, `CommitDelay`, `SlowRead`), the server closed a session in answer to a frame: it lost count of a device's credit |
 
 "Declared" means a `Gap` record stored on the server, from that device id, names the class and a

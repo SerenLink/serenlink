@@ -7,7 +7,7 @@ use std::sync::OnceLock;
 use sha2::{Digest, Sha256};
 use sl_core::device::{Device, DeviceConfig};
 use sl_core::framer::Limits;
-use sl_core::log::DurableLog;
+use sl_core::log::{DurableLog, Outgoing};
 use sl_core::mem_sink::MemSink;
 use sl_core::mem_storage::MemStorage;
 use sl_core::record::{HEADER_LEN, TRAILER_LEN};
@@ -17,7 +17,7 @@ use sl_core::sink::{ApplyResult, ArtifactSink, SinkError};
 use sl_core::storage::Storage;
 use sl_proto::artifact::{ArtifactKind, Outcome, Reason};
 use sl_proto::auth::KeySigner;
-use sl_proto::block::{Define, Leap, TimeAnchor};
+use sl_proto::block::{Block, Define, Leap, TimeAnchor};
 use sl_proto::compress::Compression;
 use sl_proto::frame::ChainHash;
 use sl_proto::ids::Class;
@@ -31,7 +31,7 @@ use sl_proto::wire::{Body, Envelope, Fetch, Offer, Report};
 use sl_server_core::test_identity::{self, HARDWARE_ID};
 
 use crate::op::Edge;
-use crate::oracle::{Install, Span};
+use crate::oracle::{Account, Install, Span, Unsealed};
 
 pub const HOSTNAME: &str = "ingest.sim";
 
@@ -151,6 +151,29 @@ impl SealRec {
     }
 }
 
+/// What a block read from a device's log holds.
+struct ReadBlock {
+    boot_id: u32,
+    end_seq: u64,
+    /// When each value was recorded, and of which signal.
+    samples: Vec<(u64, u32)>,
+}
+
+impl ReadBlock {
+    fn of(r: &Outgoing) -> ReadBlock {
+        let block = Block::decode_bounded(&r.block, r.header.count).expect("the device sealed it");
+        let samples = block.columns.iter().flat_map(|c| {
+            let of_column = move |(ms, _): &(u64, Value)| (*ms, c.local_id);
+            c.samples.iter().map(of_column)
+        });
+        ReadBlock {
+            boot_id: block.boot_id,
+            end_seq: r.end_seq(),
+            samples: samples.collect(),
+        }
+    }
+}
+
 pub struct HuntDevice {
     /// Position in the driver's device list.
     pub index: usize,
@@ -192,6 +215,12 @@ pub struct HuntDevice {
     pub anchoring: bool,
     /// Every value recorded while anchoring, by boot, local id and monotonic time.
     pub truth: BTreeMap<(u32, u32, u64), Value>,
+    /// Every value it was given, per boot and class: when, and of which signal, in order.
+    given: BTreeMap<(u32, usize), Vec<(u64, u32)>>,
+    /// The next sequence number of each class at the start of each boot.
+    boot_seqs: BTreeMap<u32, [u64; 3]>,
+    /// Each block read from the log so far, once.
+    read: [BTreeMap<BlockKey, ReadBlock>; 3],
     /// The boot whose first anchor has been recorded.
     anchored_boot: Option<u32>,
     /// Whether Offers and Chunks reach the control lane (`enable_control`): the control
@@ -358,6 +387,9 @@ impl HuntDevice {
             spared: Default::default(),
             anchoring: false,
             truth: BTreeMap::new(),
+            given: BTreeMap::new(),
+            boot_seqs: BTreeMap::from([(1, [0; 3])]),
+            read: Default::default(),
             anchored_boot: None,
             control_lane: false,
             last_fetch: None,
@@ -474,6 +506,8 @@ impl HuntDevice {
                 value.clone(),
             );
         }
+        let of_boot = self.given.entry((self.boot_id, class.index())).or_default();
+        of_boot.push((mono_ms, self.defs[def].local_id));
         let device = self.device.as_mut().expect("device is present");
         device.sample(class, &self.defs[def], def == 0, mono_ms, value);
     }
@@ -517,6 +551,10 @@ impl HuntDevice {
         for class in Class::ALL {
             let records = self.log().read_all(class).ok()?;
             for r in records {
+                let key = (r.header.first_seq, r.header.hash);
+                self.read[class.index()]
+                    .entry(key)
+                    .or_insert_with(|| ReadBlock::of(&r));
                 let sealed = (r.header.boot_id, r.header.sealed_at_ms);
                 self.newest = self.newest.max(Some(sealed));
                 held[class.index()].push(SealRec {
@@ -531,6 +569,68 @@ impl HuntDevice {
             self.learn(*rec);
         }
         Some(held)
+    }
+
+    /// Set what it has been given against what it sealed. A class's blocks are sealed in the order
+    /// they were filled, so a value before one that a block holds had its turn: it is in a block, or
+    /// its block was dropped or left the log before it was read here, and used up a number for each
+    /// value it held. After the last block of a boot that has ended, what is missing may have been
+    /// in memory still, which no restart declares by number. Call once everything is sealed.
+    pub fn account(&self) -> Account {
+        let mut account = Account::default();
+        for (&(boot, class), given) in &self.given {
+            let blocks = &self.read[class];
+            let held: BTreeMap<(u64, u32), (u64, u64)> = blocks
+                .iter()
+                .filter(|(_, b)| b.boot_id == boot)
+                .flat_map(|((first, _), b)| {
+                    b.samples.iter().map(move |s| (*s, (*first, b.end_seq)))
+                })
+                .collect();
+            // The numbers from one block to the next that no block between them holds.
+            let unread = |from: u64, to: u64| {
+                let between = blocks.range((from, [0; 32])..(to.max(from), [0; 32]));
+                let taken: u64 = between.map(|((first, _), b)| b.end_seq - first).sum();
+                to.saturating_sub(from).saturating_sub(taken)
+            };
+            let mut from = self.boot_seqs[&boot][class];
+            let mut missing: Option<Unsealed> = None;
+            for sample in given {
+                let Some(&(first, end)) = held.get(sample) else {
+                    let ms = sample.0;
+                    let run = missing.get_or_insert(Unsealed {
+                        class,
+                        boot,
+                        from_ms: ms,
+                        to_ms: ms,
+                        samples: 0,
+                        numbers: 0,
+                    });
+                    (run.to_ms, run.samples) = (ms, run.samples + 1);
+                    continue;
+                };
+                if let Some(run) = missing.take() {
+                    let numbers = unread(from, first);
+                    account.unsealed.push(Unsealed { numbers, ..run });
+                }
+                from = end;
+            }
+            if let Some(run) = missing
+                && boot == self.boot_id
+            {
+                let numbers = unread(from, self.log().next_seq(Class::ALL[class]));
+                account.unsealed.push(Unsealed { numbers, ..run });
+            }
+        }
+        let first = self.boot_seqs.values().next().copied().unwrap_or_default();
+        account.used = Class::ALL.map(|c| (first[c.index()], self.log().next_seq(c)));
+        account
+    }
+
+    /// The device has just started: the numbers it goes on from.
+    fn note_boot(&mut self) {
+        let next = Class::ALL.map(|class| self.log().next_seq(class));
+        self.boot_seqs.insert(self.boot_id, next);
     }
 
     /// Lose power once `bytes` more bytes have reached storage.
@@ -672,6 +772,7 @@ impl HuntDevice {
         let (device, sealed) = open(cfg, storage, sink, &self.baseline, self.mono_ms);
         self.device = Some(device);
         self.forget_gone();
+        self.note_boot();
         self.note_restart(newest);
         self.note(sealed);
         // The new device starts disconnected: only the hunt's view of the link is left to drop.
@@ -1072,6 +1173,9 @@ impl HuntDevice {
             spared: self.spared.clone(),
             anchoring: self.anchoring,
             truth: self.truth.clone(),
+            given: BTreeMap::new(),
+            boot_seqs: BTreeMap::new(),
+            read: Default::default(),
             anchored_boot: None,
             control_lane: self.control_lane,
             last_fetch: None,
@@ -1087,6 +1191,7 @@ impl HuntDevice {
             explained: Vec::new(),
         };
         twin.forget_gone();
+        twin.note_boot();
         twin.note_restart(self.newest);
         twin.note(sealed);
         twin

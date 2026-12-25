@@ -1,10 +1,11 @@
 //! Runs a scenario: devices, a server and the links between them, one op at a time, with the
 //! oracle checking after each. The server is the reference server or the gateway.
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use prost::Message;
 use sha2::{Digest, Sha256};
+use sl_core::log::DECLARATION_RESERVE;
 use sl_core::session::Phase;
 use sl_proto::artifact::{ArtifactKind, MAX_CHUNK};
 use sl_proto::block::Block;
@@ -17,7 +18,7 @@ use sl_proto::refusal::Refusal;
 use sl_proto::signed::{Kind, payload_one_unverified};
 use sl_proto::trust::TrustStore;
 use sl_proto::wire::{
-    Body, Challenge, Chunk, DeviceState, Envelope, Mark, PROTOCOL_VERSION, Welcome,
+    Body, Challenge, Chunk, DeviceState, Envelope, Mark, PROTOCOL_VERSION, Welcome, frame_charge,
 };
 use sl_server_core::store::{FrameRow, FrameStatus};
 use sl_server_core::test_identity::{self, HARDWARE_ID, RELEASE_SEED, ROGUE_SEED};
@@ -34,8 +35,8 @@ use crate::device::{
 use crate::link::Link;
 use crate::op::{Dir, FrameDamage, MAX_DEVICES, Op, Profile, Scenario};
 use crate::oracle::{
-    Answer, DevKey, DeviceView, Event, Expected, Failure, Heard, Invariant, Missing, OpenedFrame,
-    Oracle, Said, Snapshot, Span,
+    Account, Allowance, Answer, DevKey, DeviceView, Event, Expected, Failure, Heard, Invariant,
+    Missing, OpenedFrame, Oracle, Said, Snapshot, Span, check_accounts,
 };
 
 pub use crate::op::GRANT;
@@ -238,8 +239,8 @@ pub struct Driver<S: ProtocolServer = RefServer> {
     published: Published,
     /// Set in the heal by a device that does not run what it was last offered (`OfferStuck`).
     stuck: Option<String>,
-    /// The devices whose next good frame `DamageFrame` damages, and how.
-    to_damage: BTreeMap<usize, FrameDamage>,
+    /// How `DamageFrame` damages each device's next good frames, one each, in order.
+    to_damage: BTreeMap<usize, VecDeque<FrameDamage>>,
     /// Every frame `DamageFrame` has damaged, but for `Envelope`'s, which no server keeps.
     damaged: Vec<Damaged>,
     /// What an operator let go of that had counted as delivered, now and in the last backup.
@@ -249,6 +250,10 @@ pub struct Driver<S: ProtocolServer = RefServer> {
     opened: BTreeMap<(DevKey, usize), Opened>,
     /// The devices that speak the old protocol.
     old_protocol: BTreeSet<usize>,
+    /// The log capacity of every device, in bytes.
+    capacity: u64,
+    /// For how many more ops the server holds its commits.
+    held_ticks: u32,
 }
 
 /// Run a scenario to the end and through the heal, on the reference server.
@@ -508,6 +513,8 @@ impl<S: ProtocolServer> Driver<S> {
             released_backed: Released::new(),
             opened: BTreeMap::new(),
             old_protocol: BTreeSet::new(),
+            capacity,
+            held_ticks: 0,
         }
     }
 
@@ -516,6 +523,10 @@ impl<S: ProtocolServer> Driver<S> {
     /// Chunks to their control lane, and learn the time. Call before the first op.
     pub fn expect(&mut self, s: &Scenario) {
         self.oracle.frames_taken = honest(s);
+        self.oracle.allowance = Some(Allowance {
+            grant: s.profile.grant(),
+            quota: s.profile.quarantine_quota(),
+        });
         if s.profile == Profile::Control {
             self.enable_control();
             for d in &mut self.devices {
@@ -628,7 +639,13 @@ impl<S: ProtocolServer> Driver<S> {
 
     /// Check what must hold once the world has healed.
     pub fn finish(&mut self, index: usize, snap: &Snapshot, quiet: bool) -> Result<(), Failure> {
-        self.oracle.finish(index, snap, quiet)
+        self.oracle.finish(index, snap, quiet)?;
+        // The recorder promises nothing in a smaller store: it may have no room to declare a loss.
+        if self.capacity < 2 * DECLARATION_RESERVE {
+            return Ok(());
+        }
+        let accounts: Vec<Account> = self.devices.iter().map(HuntDevice::account).collect();
+        check_accounts(index, snap, &accounts)
     }
 
     /// Apply one op, catch any panic, then snapshot and check.
@@ -642,6 +659,7 @@ impl<S: ProtocolServer> Driver<S> {
             self.server.set_clock(HUNT_EPOCH_MS + 1_000 * index as u64);
             f(self);
             self.server.tick();
+            self.held_ticks = self.held_ticks.saturating_sub(1);
             self.route_deferred();
             self.sync_links();
             for d in &mut self.devices {
@@ -705,13 +723,6 @@ impl<S: ProtocolServer> Driver<S> {
             Op::Pump { dev } if valid(dev, self) => self.pump(dev),
             Op::Cut { dev } if valid(dev, self) => self.cut(dev),
             Op::PowerCut { dev, after_bytes } if valid(dev, self) => {
-                // A trust store being written when the power goes fails `Storage`.
-                if self.devices[dev].control_lane() {
-                    self.events.push(Event::Expect {
-                        device_id: self.devices[dev].device_id,
-                        why: Expected::Storage,
-                    });
-                }
                 self.devices[dev].cut_power_after(after_bytes)
             }
             Op::Reboot { dev } if valid(dev, self) => self.devices[dev].reboot(),
@@ -755,7 +766,7 @@ impl<S: ProtocolServer> Driver<S> {
                 self.links[dev].replay(dir, pick)
             }
             Op::CommitDelay { ops } => {
-                self.server.inject(Fault::CommitDelay { ops });
+                self.hold_commits(ops);
             }
             Op::CommitFail { dev, all } if valid(dev, self) => {
                 let device = (!all).then(|| self.devices[dev].device_id);
@@ -768,6 +779,7 @@ impl<S: ProtocolServer> Driver<S> {
                     keep_in_flight: keep,
                 });
                 if crashed {
+                    self.held_ticks = 0;
                     self.events.push(Event::CommitFault);
                     self.drop_all_links();
                 }
@@ -825,7 +837,7 @@ impl<S: ProtocolServer> Driver<S> {
             Op::FinishDeferred { dev } if valid(dev, self) => self.finish_deferred(dev),
             Op::Rotate { kind } => self.rotate(kind),
             Op::DamageFrame { device, how } if valid(device, self) => {
-                self.to_damage.insert(device, how);
+                self.to_damage.entry(device).or_default().push_back(how);
                 self.queue_up(device);
             }
             Op::RotEdge {
@@ -948,7 +960,8 @@ impl<S: ProtocolServer> Driver<S> {
         let rows = self.server.frames(id, class);
         let gone = self.set_aside_blocks(id, class, &rows);
         self.released.entry(*id).or_default()[class.index()].extend(gone);
-        for (sid, msg) in self.server.release_quarantined(id, class) {
+        let sent = self.server.release_quarantined(id, class);
+        for (sid, msg) in sent {
             self.record(sid, std::slice::from_ref(&msg), false);
             if let Some(i) = self
                 .links
@@ -958,6 +971,45 @@ impl<S: ProtocolServer> Driver<S> {
                 self.send_down_unrecorded(i, &msg);
             }
         }
+        self.route_deferred();
+        let up = self.links.iter().zip(&self.devices);
+        let open = up
+            .filter(|(l, d)| d.device_id == *id && !l.server_closed)
+            .filter_map(|(l, _)| l.sid)
+            .collect();
+        self.events.push(Event::Released {
+            device_id: *id,
+            class,
+            open,
+            kept: self.kept(id, class),
+            settled: self.held_ticks == 0,
+        });
+    }
+
+    /// The bytes the server keeps in quarantine of a device and class.
+    fn kept(&self, id: &DevKey, class: Class) -> u64 {
+        if self.server.quarantined(id, class) == 0 {
+            return 0;
+        }
+        let rows = self.server.frames(id, class);
+        let set_aside = rows.iter().filter(|r| r.status != FrameStatus::Stored);
+        set_aside.map(|r| r.frame.len() as u64).sum()
+    }
+
+    /// A server that can hold its commits does so for `ticks` ops, or more if it was to already.
+    /// False if it cannot.
+    fn hold_commits(&mut self, ticks: u32) -> bool {
+        let held = self.server.inject(Fault::CommitDelay { ops: ticks });
+        if held {
+            self.held_ticks = self.held_ticks.max(ticks);
+        }
+        held
+    }
+
+    /// The server applies the commits it holds, and holds no more.
+    fn release_commits(&mut self) {
+        self.server.inject(Fault::CommitRelease);
+        self.held_ticks = 0;
         self.route_deferred();
     }
 
@@ -1428,7 +1480,7 @@ impl<S: ProtocolServer> Driver<S> {
     /// Note in the transcript of the session's device what the server emitted for it,
     /// whether or not that session is still connected.
     fn record(&mut self, sid: SessionId, out: &[Envelope], close: bool) {
-        self.judge(sid, Heard::Nothing, out, close, false);
+        self.judge(sid, (Heard::Nothing, None), out, close, false);
         let Some(&i) = self.session_device.get(&sid) else {
             return;
         };
@@ -1442,11 +1494,11 @@ impl<S: ProtocolServer> Driver<S> {
 
     /// Give the oracle what the server just did on session `sid`, to judge against the state of
     /// the device its Hello named. One whose Hello named no device of the hunt gets nothing that
-    /// a state decides.
+    /// a state decides. `heard` is what it answers, and of a frame its class and cost.
     fn judge(
         &mut self,
         sid: SessionId,
-        heard: Heard,
+        (heard, cost): (Heard, Option<(Class, u64)>),
         out: &[Envelope],
         closed: bool,
         alerted: bool,
@@ -1469,7 +1521,7 @@ impl<S: ProtocolServer> Driver<S> {
                 Some(Body::Challenge(_)) => Said::Challenge,
                 Some(Body::Welcome(w)) => Said::Welcome(w.state),
                 Some(Body::UpdateRequired(_)) => Said::UpdateRequired,
-                Some(Body::Credit(c)) => Said::Credit(c.class),
+                Some(Body::Credit(c)) => Said::Credit(c.class, c.bytes),
                 _ => Said::Other,
             })
             .collect();
@@ -1480,7 +1532,9 @@ impl<S: ProtocolServer> Driver<S> {
             said,
             closed,
             alerted,
-            quarantined: Class::ALL.map(|c| self.server.quarantined(&device_id, c) > 0),
+            kept: Class::ALL.map(|c| self.kept(&device_id, c)),
+            cost,
+            settled: self.held_ticks == 0,
         }));
     }
 
@@ -1527,10 +1581,10 @@ impl<S: ProtocolServer> Driver<S> {
                 self.send(i, Dir::Up, &msg);
             }
         }
-        if let Some(how) = self.to_damage.get(&i).copied()
+        while let Some(&how) = self.to_damage.get(&i).and_then(VecDeque::front)
             && self.damage_frame(i, how)
         {
-            self.to_damage.remove(&i);
+            self.to_damage.get_mut(&i).map(VecDeque::pop_front);
         }
     }
 
@@ -1562,6 +1616,12 @@ impl<S: ProtocolServer> Driver<S> {
                 continue;
             }
             let frame = matches!(msg.body, Some(Body::Frame(_)));
+            let cost = match &msg.body {
+                Some(Body::Frame(f)) => {
+                    Class::from_u32(f.class).map(|class| (class, frame_charge(f.frame.len())))
+                }
+                _ => None,
+            };
             let heard = match &msg.body {
                 Some(Body::Auth(_)) => Heard::Auth,
                 Some(Body::Frame(_)) => Heard::Frame,
@@ -1582,7 +1642,7 @@ impl<S: ProtocolServer> Driver<S> {
                     Alert::BadSignature(_) | Alert::WrongHardware(_) | Alert::RevokedDevice(_)
                 )
             });
-            self.judge(sid, heard, &reply.out, reply.close, alerted);
+            self.judge(sid, (heard, cost), &reply.out, reply.close, alerted);
             for out in &reply.out {
                 self.send_down(i, out);
             }
@@ -1650,7 +1710,7 @@ impl<S: ProtocolServer> Driver<S> {
     /// hold its commits holds them throughout, applying them every `release` rounds and at
     /// the end, so Credits come back in bursts behind a commit backlog.
     fn slow_read(&mut self, i: usize, rounds: u32, release: u32) {
-        let held = self.server.inject(Fault::CommitDelay { ops: u32::MAX });
+        let held = self.hold_commits(u32::MAX);
         for round in 1..=rounds {
             if round <= SLOW_READ_RECORDS && self.links[i].is_open() {
                 self.devices[i].record(SLOW_READ_SECONDS);
@@ -1658,8 +1718,8 @@ impl<S: ProtocolServer> Driver<S> {
             }
             let up = self.deliver_up(i, usize::MAX);
             if held && round % release.max(1) == 0 {
-                self.server.inject(Fault::CommitRelease);
-                self.route_deferred();
+                self.release_commits();
+                self.hold_commits(u32::MAX);
             }
             let down = self.deliver_down(i, 1);
             if up == 0 && down == 0 && self.links[i].down.is_empty() {
@@ -1667,8 +1727,7 @@ impl<S: ProtocolServer> Driver<S> {
             }
         }
         if held {
-            self.server.inject(Fault::CommitRelease);
-            self.route_deferred();
+            self.release_commits();
         }
     }
 
@@ -1703,17 +1762,19 @@ impl<S: ProtocolServer> Driver<S> {
     /// until nothing changes.
     fn heal(&mut self) {
         self.server.quiesce();
+        self.held_ticks = 0;
         self.route_deferred();
         let ids: BTreeSet<DevKey> = self.devices.iter().map(|d| d.device_id).collect();
         for id in &ids {
+            // First, while the sessions that wait for the credit are still open.
+            for class in Class::ALL {
+                self.release_quarantine(id, class);
+            }
             self.server.set_state(id, DeviceState::Active);
             self.events.push(Event::State {
                 device_id: *id,
                 state: DeviceState::Active,
             });
-            for class in Class::ALL {
-                self.release_quarantine(id, class);
-            }
         }
         self.old_protocol.clear();
         self.to_damage.clear();

@@ -1,0 +1,23 @@
+--- a/crates/sl-server-core/src/machine.rs
++++ b/crates/sl-server-core/src/machine.rs
+@@ -959,8 +959,7 @@
+         };
+         for class in Class::ALL {
+             if active.withheld[class.index()] > 0 && dev.has_room(class, quota) {
+-                let bytes = std::mem::take(&mut active.withheld[class.index()]);
+-                self.out.push(active.give(sid, class, bytes));
++                active.withheld[class.index()] = 0;
+             }
+         }
+     }
+--- a/crates/sl-sim/src/refserver.rs
++++ b/crates/sl-sim/src/refserver.rs
+@@ -687,7 +687,7 @@
+         let Some((sid, active)) = session else {
+             return Vec::new();
+         };
+-        let bytes = std::mem::take(&mut active.withheld[class.index()]);
++        let bytes = std::mem::take(&mut active.withheld[class.index()]) * 0;
+         if bytes == 0 {
+             return Vec::new();
+         }

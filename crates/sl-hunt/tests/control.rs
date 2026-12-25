@@ -955,7 +955,7 @@ fn an_unexplained_artifact_alert_is_unexpected() {
             Some(Expected::Apply(fw(4).0, 4)),
             true,
         ),
-        (Outcome::Failed, storage, Some(Expected::Storage), true),
+        // Not even a power cut explains it: the reboot loses the report.
         (Outcome::Failed, storage, None, false),
     ] {
         let mut snap = view(Vec::new(), test_identity::trust());
