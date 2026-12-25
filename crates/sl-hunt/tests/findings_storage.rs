@@ -1,10 +1,10 @@
 //! Findings of the storage hunter. STOR-001 to STOR-004 are fixed by declare-before-destroy
 //! (`findings/README.md` says what that is, and what the residuals are), STOR-005 by holding the
 //! backup mark at the first undeclared loss, residual 2 by keeping the declared gaps in metadata,
-//! residual 1 by the record's trailer, which says what a rotted header no longer can, and
-//! HARNESS-001 in the harness. Their tests guard against them coming back. STOR-006 and STOR-007
-//! are accepted, and their tests say what that comes to. STOR-008 is open, and its test ignored.
-//! See `findings/STOR-*.md`.
+//! residual 1 by the record's trailer, which says what a rotted header no longer can, STOR-008 by
+//! declaring an outage that nothing dates from the start of time, and HARNESS-001 in the harness.
+//! Their tests guard against them coming back. STOR-006 and STOR-007 are accepted, and their tests
+//! say what that comes to. See `findings/STOR-*.md`.
 use sl_core::storage::Storage;
 use sl_hunt::op::{Op, Profile, Scenario};
 
@@ -418,10 +418,9 @@ fn residual_2_declaration_rots_after_a_restart() {
 
 /// The only record a log ever held rots in two bits of its header, before its metadata has named
 /// a newest record. The trailer still tells which sequences are lost, but nothing tells the boot
-/// and the time, so `last_boot` is `None`, the recorder takes the log for a new one, and the
-/// outage is never declared. The lost record is.
+/// and the time, so `last_boot` is `None`. The recorder took the log for a new one and declared no
+/// outage. Now it declares one from boot 0, 0 ms, since the log has used a sequence number.
 #[test]
-#[ignore = "STOR-008"]
 fn stor_008_hiddenoutage() {
     use sl_hunt::op::{Edge::*, Op::*};
     let s = one_device(
