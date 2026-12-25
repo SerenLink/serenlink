@@ -296,7 +296,8 @@ impl<S: Storage, K: ArtifactSink> Device<S, K> {
 
     /// Frames first, then, with the control lane on and the session open, its reports and
     /// its one Fetch. A storage error reading them yields none and is kept for
-    /// `take_storage_fault`; the control lane still polls.
+    /// `take_storage_fault`; the control lane still polls. In an update-only session these polls
+    /// are also what tries a failed update again, so a shell goes on polling with nothing to send.
     pub fn poll(&mut self, now_ms: u64) -> Vec<Envelope> {
         let mut out = match self.session.poll(&mut self.log, now_ms) {
             Ok(out) => out,
@@ -307,6 +308,9 @@ impl<S: Storage, K: ArtifactSink> Device<S, K> {
         };
         if self.cfg.control_lane && self.session.phase().is_open() {
             let utc = self.now_utc_ms(now_ms);
+            if self.session.phase() == Phase::UpdateOnly {
+                self.control.retry_failed(now_ms, utc);
+            }
             out.extend(self.control.poll(&mut self.sink, utc));
         }
         out

@@ -14,7 +14,10 @@
 //! UTC now by the device's own valid GNSS anchor, `None` before the first, and never the
 //! server's. It is passed in and not kept, since an anchor may come, or a `fresh_until` pass,
 //! long after the `Offer`. With `None`, freshness is not checked.
-use alloc::collections::BTreeSet;
+//!
+//! What failed is not fetched again in the session, except in an update-only one, where the update
+//! is all the device can do: there `retry_failed` tries it again after a delay that grows.
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -45,6 +48,28 @@ pub enum Event {
 /// reported nor remembered, though the manifest is still not fetched: a byzantine server can
 /// offer endlessly many bad manifests, and the device's memory must not grow with them.
 pub const MAX_REFUSED: usize = 32;
+
+/// How long an update-only session waits, after an update failed, before it tries it again. Each
+/// further failure of the same (kind, version) doubles the wait, up to `RETRY_MAX_MS`.
+pub const RETRY_FIRST_MS: u64 = 5 * 60 * 1000;
+/// The longest wait: each try may fetch a whole artifact, over a link that may be metered.
+pub const RETRY_MAX_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// The failures of one (kind, version) this session.
+#[derive(Default)]
+struct Failures {
+    count: u32,
+    /// When it may be fetched again, on the device's monotonic clock; `None` until the next
+    /// `retry_failed` sets it.
+    again_ms: Option<u64>,
+}
+
+impl Failures {
+    fn delay_ms(&self) -> u64 {
+        let doublings = self.count.saturating_sub(1).min(32);
+        (RETRY_FIRST_MS << doublings).min(RETRY_MAX_MS)
+    }
+}
 
 /// A manifest that verified, and the bytes it verified as: what it is judged again by when the
 /// trust store changes.
@@ -82,8 +107,12 @@ pub struct Control {
     /// (kind, version) already reported refused this session, so each is reported once; at
     /// most `MAX_REFUSED` of them.
     refused: BTreeSet<(ArtifactKind, u32)>,
-    /// Failed this session: not fetched again until the next one.
+    /// Failed this session, or a trust store refused once read: not fetched again until the
+    /// next one, or until `retry_failed` takes it out.
     failed: BTreeSet<(ArtifactKind, u32)>,
+    /// What `retry_failed` tries again. A refused trust store is not here: the same bytes would
+    /// be refused again.
+    retries: BTreeMap<(ArtifactKind, u32), Failures>,
     /// The server answered an empty `Chunk`: no longer offered, until the next `Offer` says.
     gone: BTreeSet<(ArtifactKind, u32)>,
     /// Verified and held by the sink, waiting on the device's own gates for `finish`. Kept
@@ -142,6 +171,7 @@ impl Control {
             in_flight: None,
             refused: BTreeSet::new(),
             failed: BTreeSet::new(),
+            retries: BTreeMap::new(),
             gone: BTreeSet::new(),
             deferred: Vec::new(),
             reports: Vec::new(),
@@ -163,7 +193,8 @@ impl Control {
     }
 
     /// The session ended. The sink keeps its partial, so the next session resumes it; what was
-    /// refused or failed is tried afresh, and queued reports wait for the next `poll`.
+    /// refused or failed is tried afresh, with no delay and its failures forgotten, and queued
+    /// reports wait for the next `poll`.
     pub fn on_disconnected(&mut self) {
         self.offer = None;
         self.store = None;
@@ -172,6 +203,7 @@ impl Control {
         self.in_flight = None;
         self.refused.clear();
         self.failed.clear();
+        self.retries.clear();
         self.gone.clear();
     }
 
@@ -354,10 +386,40 @@ impl Control {
             .push(report(kind, version, Outcome::Refused, code));
     }
 
-    /// Queue a `Failed` report and stop fetching (kind, version) this session. A trust store
-    /// that fails frees what waited on it.
-    fn fail(&mut self, kind: ArtifactKind, version: u32, reason: Reason, now_utc_ms: Option<u64>) {
+    /// (kind, version) failed: it is not fetched again before `retry_failed` allows it.
+    fn note_failure(&mut self, kind: ArtifactKind, version: u32) {
         self.failed.insert((kind, version));
+        let failures = self.retries.entry((kind, version)).or_default();
+        failures.count = failures.count.saturating_add(1);
+        failures.again_ms = None;
+    }
+
+    /// For an update-only session, before each `poll`: what failed may be fetched again once its
+    /// delay has passed (spec 4.5). The delay runs from the first call after the failure, by
+    /// `now_ms`, the device's monotonic clock.
+    pub fn retry_failed(&mut self, now_ms: u64, now_utc_ms: Option<u64>) {
+        let mut due = false;
+        for (at, failures) in &mut self.retries {
+            if !self.failed.contains(at) {
+                continue;
+            }
+            let again_ms = *failures
+                .again_ms
+                .get_or_insert(now_ms.saturating_add(failures.delay_ms()));
+            if now_ms >= again_ms {
+                self.failed.remove(at);
+                due = true;
+            }
+        }
+        if due {
+            self.judge(now_utc_ms);
+        }
+    }
+
+    /// Queue a `Failed` report and stop fetching (kind, version), as `note_failure` says. A
+    /// trust store that fails frees what waited on it.
+    fn fail(&mut self, kind: ArtifactKind, version: u32, reason: Reason, now_utc_ms: Option<u64>) {
+        self.note_failure(kind, version);
         self.reports
             .push(report(kind, version, Outcome::Failed, reason as u32));
         if kind == ArtifactKind::Trust {
@@ -557,9 +619,7 @@ impl Control {
         }
         match outcome {
             Outcome::Applied => self.raise(kind, version),
-            _ => {
-                self.failed.insert((kind, version));
-            }
+            _ => self.note_failure(kind, version),
         }
         self.reports
             .push(report(kind, version, outcome, reason as u32));
@@ -585,7 +645,7 @@ impl Control {
     /// The failing twin of `report_applied`: an artifact the shell tried outside a live
     /// deferral and gave up on, such as firmware that failed its probation after a reboot and
     /// was rolled back (amended in the final review). Queues `Report{failed, reason}` for the
-    /// next `poll`, and (kind, version) is not fetched again this session.
+    /// next `poll`, and (kind, version) is not fetched again before `retry_failed` allows it.
     pub fn report_failed(
         &mut self,
         kind: ArtifactKind,
@@ -648,6 +708,7 @@ impl Control {
         let refuse = |c: &mut Self, refusal: Refusal| {
             // Not fetched again this session: the same bytes would be refused again.
             c.failed.insert((ArtifactKind::Trust, v));
+            c.retries.remove(&(ArtifactKind::Trust, v));
             c.reports.push(report(
                 ArtifactKind::Trust,
                 v,

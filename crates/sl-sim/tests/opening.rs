@@ -355,6 +355,20 @@ fn a_version_below_the_oldest_still_served_can_only_update<S: NewServer>() {
     }
 }
 
+/// The device tries a failed update again (spec 4.5): the server serves it as it did before.
+fn an_update_only_session_is_served_a_failed_update_again<S: NewServer>() {
+    let mut r = Opening::<S>::speaking(&[1]);
+    r.publish_firmware_default(9, &[2]);
+    assert_eq!(kinds(&r.open()), ["UpdateRequired", "Offer"]);
+    let (firmware, failed) = (ArtifactKind::Firmware as u32, Outcome::Failed as u32);
+    for _ in 0..12 {
+        assert_eq!(r.fetch(ArtifactKind::Firmware, 9), r.firmware_body(9));
+        assert!(!r.report(firmware, 9, failed).close);
+    }
+    assert_eq!(r.fetch(ArtifactKind::Firmware, 9), r.firmware_body(9));
+    assert!(!r.report_applied(ArtifactKind::Firmware, 9).close);
+}
+
 /// A device with nothing to update to is told so: it waits, or tries another server.
 fn an_update_only_session_is_always_sent_an_offer<S: NewServer>() {
     let mut r = Opening::<S>::between(&[1], &[2, 5], 0);
@@ -519,6 +533,7 @@ sl_sim::every_server!(
     a_malformed_hello_closes,
     a_device_with_no_version_in_common_can_still_update,
     a_version_below_the_oldest_still_served_can_only_update,
+    an_update_only_session_is_served_a_failed_update_again,
     an_update_only_session_is_always_sent_an_offer,
     an_update_only_session_settles_no_epoch_and_takes_no_data,
     a_welcome_names_the_highest_shared_version_and_lists_the_servers,
