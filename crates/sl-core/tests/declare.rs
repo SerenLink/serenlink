@@ -1583,7 +1583,8 @@ fn an_outage_is_declared_before_anything_is_sealed() {
     );
     assert_eq!(
         (gap.from_boot, gap.from_mono_ms, gap.to_mono_ms),
-        (1, 5_000, 40)
+        (1, 0, 40),
+        "boot 1 sealed at 5,000 ms, and had no time before 0"
     );
 }
 
@@ -1623,7 +1624,7 @@ fn a_second_power_cut_before_the_first_block_does_not_hide_the_first_outage() {
             .map(|(_, g)| (g.from_boot, g.from_mono_ms))
             .collect();
         assert!(
-            from.contains(&(1, 5_000)),
+            from.contains(&(1, 0)),
             "cut after {bytes}, durable {durable}: {from:?}"
         );
     }
@@ -1666,7 +1667,7 @@ fn an_evicted_outage_is_declared_again_in_a_block_of_its_own_boot() {
     assert!(
         gaps_in(&log)
             .iter()
-            .any(|(boot, g)| (*boot, g.from_boot, g.from_mono_ms) == (2, 1, 5_000))
+            .any(|(boot, g)| (*boot, g.from_boot, g.from_mono_ms) == (2, 1, 0))
     );
 }
 
@@ -1701,7 +1702,7 @@ fn first_outage(reason: GapReason, to_mono_ms: u64) -> (u32, Gap) {
         reason,
         lost_class: 0,
         from_boot: 1,
-        from_mono_ms: 5_000,
+        from_mono_ms: 0,
         to_mono_ms,
         lost_first_seq: 0,
         lost_records: 0,
@@ -1792,10 +1793,11 @@ fn an_outage_no_record_dates_is_declared_from_the_start_of_time() {
             assert!(is_declared(&log, class, 0), "{classes:?}");
         }
 
-        // The next boot measures from that declaration, and says nothing of the first outage.
+        // The next boot measures from that declaration, 40 ms into boot 2, and says nothing of the
+        // first outage.
         let (mut log, mut rec) = restart(log, 3);
         start(&mut log, &mut rec, 7);
-        let both = [((0, 0), (2, 40)), ((2, 40), (3, 7))];
+        let both = [((0, 0), (2, 40)), ((2, 0), (3, 7))];
         assert_eq!(outages(&log), both, "{classes:?}");
     }
 }
@@ -1817,7 +1819,7 @@ fn a_second_power_cut_does_not_hide_an_outage_no_record_dates() {
             .start(&recovery, Restart::PowerCut, 7, &mut log, &mut vec![])
             .unwrap();
         let expected = match started {
-            Ok(()) => vec![((0, 0), (2, 40)), ((2, 40), (3, 7))],
+            Ok(()) => vec![((0, 0), (2, 40)), ((2, 0), (3, 7))],
             Err(_) => vec![((0, 0), (3, 7))],
         };
         assert_eq!(outages(&log), expected, "cut after {bytes}");
@@ -1837,17 +1839,19 @@ fn an_outage_after_only_dropped_blocks_is_declared_from_the_start_of_time() {
     assert_eq!(outages(&log), [((0, 0), (2, 40))]);
 }
 
-/// The metadata names the newest record before the last one goes, so nothing is overstated.
+/// The metadata names the newest record before the last one goes, so no more is overstated.
 #[test]
-fn an_outage_after_every_record_was_uploaded_starts_at_the_newest_one() {
-    let (mut log, _) = after_an_outage();
+fn an_outage_after_every_record_was_uploaded_is_measured_from_the_newest_one() {
+    let (mut log, mut rec) = rig(1 << 20);
+    rec.sample(Class::P1, &speed(), false, 60_000, Value::F64(1.0));
+    rec.flush(65_000, &mut log, &mut vec![]).unwrap();
     upload(&mut log);
     let end = log.next_seq(Class::P1);
     log.ack(Class::P1, end, end).unwrap();
     assert_eq!(log.used(), 0);
     let (mut log, mut rec) = restart(log, 2);
     start(&mut log, &mut rec, 40);
-    assert_eq!(outages(&log), [((1, 5_000), (2, 40))]);
+    assert_eq!(outages(&log), [((1, 55_000), (2, 40))]);
 }
 
 #[test]
@@ -1873,14 +1877,188 @@ fn a_recorder_that_was_never_started_still_declares_the_outage_first() {
 }
 
 /// A boot id used twice, by a device that could not store the next one: the clock seems to run
-/// back, and no block may hold a gap that ends before it starts.
+/// back, and no block may hold a gap that ends before it starts. It ends no earlier than the
+/// record it is measured from.
 #[test]
 fn an_outage_within_one_boot_id_never_ends_before_it_starts() {
-    let (log, _) = after_an_outage();
+    let (mut log, mut rec) = rig(1 << 20);
+    rec.sample(Class::P1, &speed(), false, 60_000, Value::F64(1.0));
+    rec.flush(65_000, &mut log, &mut vec![]).unwrap();
     let (mut log, mut rec) = restart(log, 1);
     start(&mut log, &mut rec, 40);
-    let (boot, gap) = gaps_in(&log)[0];
-    assert_eq!((boot, gap.from_mono_ms, gap.to_mono_ms), (1, 5_000, 5_000));
+    assert_eq!(outages(&log), [((1, 55_000), (1, 65_000))]);
+}
+
+/// Whether a declared outage holds `ms` of `boot`.
+fn told(log: &DurableLog<MemStorage>, boot: u32, ms: u64) -> bool {
+    let at = (boot, ms);
+    outages(log)
+        .iter()
+        .any(|(from, to)| *from <= at && at <= *to)
+}
+
+/// The times of a class's samples that `boot` made durable.
+fn stored(log: &DurableLog<MemStorage>, class: Class, boot: u32) -> Vec<u64> {
+    let blocks = blocks(log, class).into_iter().filter(|b| b.boot_id == boot);
+    let columns = blocks.flat_map(|b| b.columns);
+    let samples = columns.flat_map(|c| c.samples);
+    samples.map(|(ms, _)| ms).collect()
+}
+
+/// The power goes at each byte of what one tick writes, so also between two classes' blocks. What
+/// each class lost is declared, though the block of a class above it is durable and newer (#206).
+/// At the slowest tick the shell may keep, that is nearly 10 s: the gap may not start any later.
+#[test]
+fn a_cut_between_two_classes_writes_hides_nothing_of_either() {
+    // Each class has a sample every second, 1 ms after it: just after a tick. At a tick a second
+    // the blocks are sealed at 6, 12 and 18 s; at one every 5 s, at 10 and 20 s.
+    for (tick_ms, last, oldest) in [(1_000, 18_000, 5_999), (5_000, 20_000, 9_999)] {
+        let mut hidden_before = 0;
+        for bytes in 0.. {
+            let (mut log, mut rec) = rig(1 << 20);
+            start(&mut log, &mut rec, 0);
+            for second in 0..last / 1_000 {
+                let value = Value::F64(second as f64);
+                for class in Class::ALL {
+                    rec.sample(class, &speed(), false, second * 1_000 + 1, value.clone());
+                }
+                let now = (second + 1) * 1_000;
+                if now == last {
+                    log.storage_mut().cut_power_after(bytes);
+                }
+                if now % tick_ms == 0 {
+                    let ticked = rec.tick(now, &mut log, &mut vec![]);
+                    assert!(ticked.is_ok() || now == last);
+                }
+            }
+            let whole = !log.storage().is_dead();
+            let (mut log, mut rec) = restart(log, 2);
+            let newest = log.last_boot().unwrap().1;
+            start(&mut log, &mut rec, 40);
+            for class in Class::ALL {
+                let stored = stored(&log, class, 1);
+                for ms in (0..last).step_by(1_000).map(|s| s + 1) {
+                    if stored.contains(&ms) {
+                        continue;
+                    }
+                    assert!(told(&log, 1, ms), "cut after {bytes}: {class:?} lost {ms}");
+                    hidden_before = hidden_before.max(newest.saturating_sub(ms));
+                }
+            }
+            if whole {
+                break;
+            }
+        }
+        assert_eq!(hidden_before, oldest, "ticking every {tick_ms} ms");
+    }
+}
+
+/// A class that said nothing for hours does not lengthen the gap: it is measured from the newest
+/// record of any class.
+#[test]
+fn a_quiet_class_does_not_lengthen_the_gap() {
+    let hours = 3 * 3_600_000;
+    // P2 speaks once at the start, and in one case once more, too late to be sealed.
+    for speaks_again in [false, true] {
+        let (mut log, mut rec) = rig(1 << 20);
+        rec.sample(Class::P2, &speed(), false, 1_000, Value::F64(1.0));
+        for ms in (1_000..=hours).step_by(1_000) {
+            rec.sample(Class::P0, &speed(), true, ms, Value::F64(1.0));
+            if speaks_again && ms == hours {
+                rec.sample(Class::P2, &speed(), false, ms, Value::F64(2.0));
+            }
+            rec.tick(ms, &mut log, &mut vec![]).unwrap();
+        }
+        let (mut log, mut rec) = restart(log, 2);
+        let (boot, newest) = log.last_boot().unwrap();
+        assert!(boot == 1 && newest > hours - 6_000);
+        start(&mut log, &mut rec, 40);
+        assert_eq!(outages(&log), [((1, newest - 10_000), (2, 40))]);
+        assert!(told(&log, 1, hours));
+        assert_eq!(stored(&log, Class::P2, 1), [1_000]);
+    }
+}
+
+/// The declaration fails for half a minute, and is then written. It ends when it is written: the
+/// samples that waited in memory for it go with the next power cut, and the gap after that starts
+/// only 10 s before it.
+#[test]
+fn an_outage_declared_late_lasts_until_it_is_written() {
+    for bytes in 0.. {
+        let (mut log, mut rec) = after_an_outage();
+        log.storage_mut().cut_power_after(0);
+        rec.start(
+            &Recovery::default(),
+            Restart::PowerCut,
+            40,
+            &mut log,
+            &mut vec![],
+        )
+        .unwrap_err();
+        for ms in (1_000..30_000).step_by(1_000) {
+            rec.sample(Class::P1, &speed(), false, ms, Value::F64(ms as f64));
+            rec.tick(ms, &mut log, &mut vec![]).unwrap_err();
+        }
+        log.storage_mut().power_on();
+        log.storage_mut().cut_power_after(bytes);
+        let whole = rec.tick(30_000, &mut log, &mut vec![]).is_ok();
+        let (mut log, mut rec) = restart(log, 3);
+        start(&mut log, &mut rec, 7);
+        let stored = stored(&log, Class::P1, 2);
+        for ms in (1_000..30_000).step_by(1_000) {
+            let kept = stored.contains(&ms);
+            assert!(kept || told(&log, 2, ms), "cut after {bytes}: lost {ms}");
+        }
+        if whole {
+            let both = [((1, 0), (2, 30_000)), ((2, 20_000), (3, 7))];
+            assert_eq!(outages(&log), both);
+            return;
+        }
+    }
+}
+
+/// A declaration of several records fails after the first, which holds this boot's outage. That is
+/// durable, so the next try, later, does not declare a longer one beside it.
+#[test]
+fn an_outage_in_a_half_written_declaration_is_not_declared_again() {
+    let mut halves = 0;
+    for bytes in 0..1_500 {
+        // The record that declares boot 1's outage, in boot 2, is gone: boot 4 says it again.
+        let (log, _) = after_two_outages();
+        let (mut log, mut rec) = restart(log, 4);
+        let found = recovery(vec![range(Class::P0, 0, 1)]);
+        log.storage_mut().cut_power_after(bytes);
+        let started = rec.start(&found, Restart::PowerCut, 40, &mut log, &mut vec![]);
+        log.storage_mut().power_on();
+        let ours = |log: &_| outages(log).iter().filter(|(_, to)| to.0 == 4).count();
+        halves += usize::from(started.is_err() && ours(&log) == 1);
+        rec.tick(9_000, &mut log, &mut vec![]).unwrap();
+        assert_eq!(ours(&log), 1, "cut after {bytes}");
+        assert!(told(&log, 3, 5_000) && told(&log, 4, 40));
+    }
+    assert!(halves > 0, "no cut fell between the two records");
+}
+
+/// Boots that each die within 10 s of their start, with samples in memory. No gap reaches back
+/// past the 0 ms of the boot it starts in, and together they hold everything that was lost.
+#[test]
+fn several_short_boots_in_a_row_hide_nothing() {
+    let (mut log, mut rec) = after_an_outage();
+    for boot in 2..=6 {
+        if boot > 2 {
+            (log, rec) = restart(log, boot);
+        }
+        start(&mut log, &mut rec, 40);
+        for ms in (1_000..=4_000).step_by(1_000) {
+            rec.sample(Class::P1, &speed(), false, ms, Value::F64(ms as f64));
+            rec.tick(ms, &mut log, &mut vec![]).unwrap();
+        }
+    }
+    let each: Vec<_> = (2..=6).map(|boot| ((boot - 1, 0), (boot, 40))).collect();
+    assert_eq!(outages(&log), each);
+    for boot in 2..=5 {
+        assert!([1_000, 4_000].iter().all(|ms| told(&log, boot, *ms)));
+    }
 }
 
 #[test]
@@ -1895,7 +2073,6 @@ fn a_full_store_still_declares_the_outage_before_the_new_boots_first_block() {
         log.append_declaration(1, 60, 1, &[0; 100]).unwrap();
     }
     let (mut log, mut rec) = restart(log, 2);
-    let end = log.last_boot().unwrap();
     let mut sealed = vec![];
     rec.start(
         &Recovery::default(),
@@ -1906,7 +2083,7 @@ fn a_full_store_still_declares_the_outage_before_the_new_boots_first_block() {
     )
     .unwrap();
     assert!(!sealed.is_empty());
-    let outage = |(boot, g): &(u32, Gap)| *boot == 2 && (g.from_boot, g.from_mono_ms) == end;
+    let outage = |(boot, g): &(u32, Gap)| *boot == 2 && (g.from_boot, g.from_mono_ms) == (1, 0);
     assert!(gaps_in(&log).iter().any(outage));
 }
 
@@ -2160,7 +2337,7 @@ fn an_outage_in_rot_at_the_end_of_p0_is_declared_again_when_that_is_evicted() {
         .iter()
         .map(|(boot, g)| (*boot, g.from_boot, g.from_mono_ms))
         .collect();
-    assert!(from.contains(&(2, 1, 5_000)), "{from:?}");
+    assert!(from.contains(&(2, 1, 0)), "{from:?}");
 }
 
 /// What a failed append left is cut before the declaration is written, which then begins where

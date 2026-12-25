@@ -109,7 +109,8 @@ fn sealed_samples_survive_into_parts_and_reopen() {
     assert_eq!(gap.reason, GapReason::PowerOff);
     assert_eq!(
         (gap.from_boot, gap.from_mono_ms, gap.to_mono_ms),
-        (1, 20, 5)
+        (1, 0, 5),
+        "from 10 s before the seal, or from 0 ms"
     );
 }
 

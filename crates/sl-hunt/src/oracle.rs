@@ -34,6 +34,16 @@ impl Span {
     }
 }
 
+/// A restart a device made after it had sealed something.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Restart {
+    /// From its newest durable record to the moment it started again.
+    pub off: Span,
+    /// Per class, the oldest value it was given that was in its memory still when it stopped, as
+    /// `(boot, ms)`.
+    pub lost: [Option<(u32, u64)>; 3],
+}
+
 /// Time a gap on the server says is missing: an outage, or a loss of P0 records.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Missing {
@@ -72,9 +82,8 @@ pub struct Snapshot {
     pub frames: BTreeMap<DevKey, [Vec<OpenedFrame>; 3]>,
     /// The time the gaps on the server say is missing, per device id.
     pub missing: BTreeMap<DevKey, Vec<Missing>>,
-    /// Per device (as `devices`), each restart it made after it had sealed something: from its
-    /// newest durable record to the moment it started again.
-    pub restarts: Vec<Vec<Span>>,
+    /// Per device (as `devices`), each restart it made after it had sealed something.
+    pub restarts: Vec<Vec<Restart>>,
     pub alerts: usize,
     /// The server's alerts, in order: what the differential compares.
     pub alert_log: Vec<Alert>,
@@ -292,7 +301,8 @@ pub enum Invariant {
     /// E1: a frame the server holds as `Stored` does not open under its device's key, or holds a
     /// block that device never sealed.
     UnopenedFrame,
-    /// L5: after the heal no gap on the server spans the time a device was off in.
+    /// L5: after the heal no gap on the server spans the time a device was off in, or the gaps
+    /// leave out some of the time from the oldest value that a class of it lost.
     HiddenOutage,
     /// L1: after the heal a block is still on a device and not on the server.
     Undelivered,
@@ -1097,7 +1107,7 @@ impl Oracle {
                 .filter(|r| r.class == 0)
                 .map(SealRec::key)
                 .collect();
-            let missing: Vec<Span> = snap
+            let mut missing: Vec<Span> = snap
                 .missing
                 .get(&d.device_id)
                 .into_iter()
@@ -1105,8 +1115,27 @@ impl Oracle {
                 .filter(|m| own.contains(&m.block))
                 .map(|m| m.span)
                 .collect();
+            missing.sort_unstable_by_key(|m| m.from);
+            for Restart { off, lost } in restarts {
+                // The newest record says nothing of what the other classes held in memory (#206).
+                for (c, from) in lost.iter().enumerate() {
+                    let Some(from) = *from else { continue };
+                    let gone = Span { from, to: off.to };
+                    if !span_together(&missing, &gone) {
+                        return Err(heal(
+                            Invariant::HiddenOutage,
+                            format!(
+                                "device {i} lost what class {c} was given from {:?} on, was back \
+                                 at {:?} (boot, ms), and the gaps on the server do not say so",
+                                gone.from, gone.to
+                            ),
+                        ));
+                    }
+                }
+            }
             if let Some(off) = restarts
                 .iter()
+                .map(|restart| restart.off)
                 .find(|off| !missing.iter().any(|m| m.covers(off)))
             {
                 return Err(heal(
@@ -1201,6 +1230,21 @@ pub fn check_accounts(
         }
     }
     Ok(())
+}
+
+/// Whether `spans`, sorted by their start, cover `whole` without a hole. Two may share the work:
+/// where a declaration waited, one ends when it was written and the next starts before that.
+fn span_together(spans: &[Span], whole: &Span) -> bool {
+    let mut told = whole.from;
+    for span in spans.iter().take_while(|span| span.from <= whole.to) {
+        if span.from <= told {
+            told = told.max(span.to);
+        }
+    }
+    told >= whole.to
+        && spans
+            .iter()
+            .any(|s| s.from <= whole.from && whole.from <= s.to)
 }
 
 /// Sort and merge `[first, end)` ranges.

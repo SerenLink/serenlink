@@ -10,7 +10,7 @@ use sl_core::storage::Storage;
 use sl_hunt::device::SealRec;
 use sl_hunt::driver::{Driver, Sent, Target, run_on, server_for};
 use sl_hunt::op::{Dir, Edge, FrameDamage, GenOptions, Op, Profile, Scenario, generate};
-use sl_hunt::oracle::{DeviceView, Failure, Invariant, Missing, Oracle, Snapshot, Span};
+use sl_hunt::oracle::{DeviceView, Failure, Invariant, Missing, Oracle, Restart, Snapshot, Span};
 use sl_proto::artifact::ArtifactKind;
 use sl_proto::ids::Class;
 use sl_proto::wire::{Body, DeviceState, Envelope, Frame};
@@ -90,11 +90,17 @@ fn off(from: (u32, u64), to: (u32, u64)) -> Span {
     Span { from, to }
 }
 
+/// A restart that lost nothing with the memory.
+fn idle(off: Span) -> Restart {
+    let lost = [None; 3];
+    Restart { off, lost }
+}
+
 #[test]
 fn a_restart_without_a_gap_is_a_hidden_outage() {
     let made = [rec(0, 2, 1), rec(2, 1, 2)];
     let mut s = snap(&made);
-    s.restarts = vec![vec![off((1, 5_000), (2, 9_000))]];
+    s.restarts = vec![vec![idle(off((1, 5_000), (2, 9_000)))]];
     assert_eq!(finished(&s), Some(Invariant::HiddenOutage));
 
     let mut says = |span: Span| {
@@ -113,6 +119,37 @@ fn a_restart_without_a_gap_is_a_hidden_outage() {
     assert_eq!(says(off((2, 0), (3, 9_000))), hidden);
 }
 
+/// The newest record is of one class. What another class lost from before it has to be told too.
+#[test]
+fn a_gap_that_starts_after_a_classs_oldest_lost_value_hides_it() {
+    let made = [rec(0, 2, 1), rec(2, 1, 2)];
+    let hidden = Some(Invariant::HiddenOutage);
+    for class in 0..3 {
+        let mut lost = [None; 3];
+        lost[class] = Some((1, 1_000));
+        let mut s = snap(&made);
+        let off_from = |from| off((1, from), (2, 9_000));
+        s.restarts = vec![vec![Restart {
+            off: off_from(5_000),
+            lost,
+        }]];
+        let mut says = |spans: &[Span]| {
+            let block = made[1].key();
+            let missing = spans.iter().map(|&span| Missing { block, span });
+            s.missing.insert(DEV, missing.collect());
+            finished(&s)
+        };
+        assert_eq!(says(&[]), hidden);
+        assert_eq!(says(&[off_from(5_000)]), hidden);
+        assert_eq!(says(&[off_from(1_001)]), hidden);
+        assert_eq!(says(&[off_from(1_000)]), None);
+        // Two gaps, in any order, tell it if they meet, and not if there is a hole between them.
+        let first = off((1, 0), (1, 4_000));
+        assert_eq!(says(&[off_from(4_000), first]), None);
+        assert_eq!(says(&[off_from(4_001), first]), hidden);
+    }
+}
+
 #[test]
 fn a_clones_gap_does_not_declare_the_originals_outage() {
     let made = [rec(0, 2, 1)];
@@ -125,9 +162,9 @@ fn a_clones_gap_does_not_declare_the_originals_outage() {
     let span = off((1, 5_000), (101, 9_000));
     let block = own.key();
     s.missing.insert(DEV, vec![Missing { block, span }]);
-    s.restarts = vec![Vec::new(), vec![span]];
+    s.restarts = vec![Vec::new(), vec![idle(span)]];
     assert_eq!(finished(&s), None);
-    s.restarts[0].push(off((1, 5_000), (2, 9_000)));
+    s.restarts[0].push(idle(off((1, 5_000), (2, 9_000))));
     assert_eq!(finished(&s), Some(Invariant::HiddenOutage));
 }
 
@@ -323,6 +360,37 @@ fn a_cut_at_boot_hides_no_outage() {
         d.finish(ops.len(), &snap, true)
             .unwrap_or_else(|f| panic!("{bytes}: {f}"));
     }
+}
+
+/// The power goes at each byte of what one tick writes, so between two classes' blocks too. The
+/// oracle knows what each class lost, and the gaps tell it.
+#[test]
+fn a_cut_between_two_classes_writes_hides_no_loss() {
+    let mut older = [false; 3];
+    for after_bytes in 0..900 {
+        // The blocks opened at 7 s are sealed at 12 s, and P2's of 10 s at 15 s.
+        let ops = [
+            Op::Record {
+                dev: 0,
+                seconds: 11,
+            },
+            Op::PowerCut {
+                dev: 0,
+                after_bytes,
+            },
+            Op::Record { dev: 0, seconds: 9 },
+        ];
+        let mut d = after::<RefServer>(&ops);
+        let snap = d.heal_step(ops.len()).unwrap();
+        for restart in &snap.restarts[0] {
+            for (older, lost) in older.iter_mut().zip(restart.lost) {
+                *older |= lost.is_some_and(|from| from < restart.off.from);
+            }
+        }
+        d.finish(ops.len(), &snap, true)
+            .unwrap_or_else(|f| panic!("{after_bytes}: {f}"));
+    }
+    assert!(older[1] && older[2], "{older:?}: no cut fell between them");
 }
 
 /// The classes the last messages sent to the device give credit for.
