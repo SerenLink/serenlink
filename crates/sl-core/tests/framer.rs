@@ -2,9 +2,10 @@
 //! signed frame that opens.
 use proptest::prelude::*;
 use sl_core::framer::{Built, Limits, MAX_BOOTS, Signing, next, plan};
-use sl_core::log::DurableLog;
+use sl_core::log::{DurableLog, LostRange};
 use sl_core::mem_storage::MemStorage;
 use sl_core::record::{HEADER_LEN, Header, MAX_RECORD_BLOCK, build};
+use sl_core::recorder::{Recorder, RecorderConfig, Restart};
 use sl_core::storage::Storage as _;
 use sl_proto::auth::{KeySigner, Signer as _};
 use sl_proto::block::Block;
@@ -14,6 +15,7 @@ use sl_proto::frame::{
     seal,
 };
 use sl_proto::ids::Class;
+use sl_proto::record::GapReason;
 use sl_proto::value::Value;
 
 /// A log of `(boot, samples, hole before it)`, as headers and blocks.
@@ -355,6 +357,10 @@ enum Rot {
     Header,
     Block(usize),
     Trailer,
+    /// Another block, with a checksum that fits it: the hash is the old one.
+    Hash,
+    /// Another block, with a checksum and a hash that fit it: only `seal` sees that it is none.
+    Garbage,
 }
 
 #[derive(Clone, Debug)]
@@ -373,6 +379,8 @@ fn rot() -> impl Strategy<Value = Rot> {
         Just(Rot::Header),
         any::<usize>().prop_map(Rot::Block),
         Just(Rot::Trailer),
+        Just(Rot::Hash),
+        Just(Rot::Garbage),
     ]
 }
 
@@ -419,10 +427,42 @@ fn damage(log: &mut MemLog, class: Class, w: &Written, rot: Rot) {
         Rot::Header => 0..HEADER_LEN,
         Rot::Block(at) => HEADER_LEN + at % w.block.len()..HEADER_LEN + at % w.block.len() + 1,
         Rot::Trailer => trailer..trailer + 1,
+        Rot::Hash | Rot::Garbage => {
+            // No block starts so: its boot id would be a varint without an end.
+            let garbage = vec![0xFF; w.block.len()];
+            let hash = match rot {
+                Rot::Hash => w.header.hash,
+                _ => block_hash(&garbage),
+            };
+            return rewrite(log, class, w, &garbage, hash);
+        }
     };
     for at in bytes {
         log.storage_mut().corrupt(class, w.offset + at as u64);
     }
+}
+
+/// Put `block` in the place of a record's own, under a checksum that fits it.
+fn rewrite(log: &mut MemLog, class: Class, w: &Written, block: &[u8], hash: [u8; 32]) {
+    let h = &w.header;
+    assert_eq!(block.len(), w.block.len());
+    let (_, record) = build(
+        h.boot_id,
+        h.sealed_at_ms,
+        h.first_seq,
+        h.count,
+        h.chain_before,
+        hash,
+        block,
+    );
+    let storage = log.storage_mut();
+    let end = storage.end(class);
+    let from = w.offset + record.len() as u64;
+    let mut after = vec![0; (end - from) as usize];
+    storage.read(class, from, &mut after).unwrap();
+    storage.truncate(class, w.offset).unwrap();
+    storage.append(class, &record).unwrap();
+    storage.append(class, &after).unwrap();
 }
 
 proptest! {
@@ -507,5 +547,150 @@ proptest! {
                 );
             }
         }
+    }
+}
+
+fn write(log: &mut MemLog, class: Class, boot: u32) -> Written {
+    let (count, block) = block(boot, Shape::Blob(50), log.next_seq(class));
+    let offset = log.storage().end(class);
+    let header = log.append(class, boot, 0, count, &block).unwrap();
+    Written {
+        header,
+        block,
+        offset,
+    }
+}
+
+/// Every frame a class still has to send, each opened, as the first sequences of its blocks.
+fn send_all(log: &mut MemLog, class: Class) -> Vec<Vec<u64>> {
+    let mut frames = Vec::new();
+    while let Some(built) = next_as(log, class, &Limits::default(), Compression::None) {
+        let frame = opened(&built);
+        assert_eq!(built.chain_after, frame.header.chain_after);
+        frames.push(frame.blocks.iter().map(|b| b.first_seq).collect());
+        log.mark_sent(class, built.end_seq).unwrap();
+        assert!(frames.len() < 100, "the same records again and again");
+    }
+    frames
+}
+
+fn lost(class: Class, first_seq: u64) -> LostRange {
+    LostRange {
+        class,
+        first_seq,
+        count: 1,
+    }
+}
+
+type Spoil = fn(&mut MemLog, Class, &Written);
+
+/// What makes a record one that no frame can carry, though its checksum is right.
+const UNCARRIABLE: [(&str, Spoil); 4] = [
+    ("a block that is not the one hashed", |log, class, w| {
+        // It still decodes: only the hash tells.
+        let mut other = w.block.clone();
+        *other.last_mut().unwrap() ^= 1;
+        assert!(Block::decode_bounded(&other, w.header.count).is_ok());
+        rewrite(log, class, w, &other, w.header.hash);
+    }),
+    ("a block that does not decode", |log, class, w| {
+        damage(log, class, w, Rot::Garbage);
+    }),
+    (
+        "a block of more records than its header says",
+        |log, class, w| {
+            let two = (0..w.block.len())
+                .map(|len| {
+                    let mut b = Block::new(1, 0, 0);
+                    b.push_sample(1, None, 0, Value::Blob(vec![7; len]));
+                    b.push_sample(1, None, 1, Value::Blob(vec![]));
+                    encoded(&b).1
+                })
+                .find(|two| two.len() == w.block.len())
+                .unwrap();
+            rewrite(log, class, w, &two, block_hash(&two));
+        },
+    ),
+    ("a block of another boot", |log, class, w| {
+        let mut other = Block::decode_bounded(&w.block, w.header.count).unwrap();
+        other.boot_id += 1;
+        let other = encoded(&other).1;
+        rewrite(log, class, w, &other, block_hash(&other));
+    }),
+];
+
+#[test]
+fn a_record_no_frame_can_carry_is_noted_as_lost_and_the_rest_goes() {
+    let class = Class::P1;
+    let sent: [&[&[u64]]; 3] = [&[&[1, 2]], &[&[0], &[2]], &[&[0, 1]]];
+    for (what, spoil) in UNCARRIABLE {
+        for (bad, sent) in (0u64..).zip(sent) {
+            let mut log = mem_log();
+            let written: Vec<Written> = (0..3).map(|_| write(&mut log, class, 1)).collect();
+            spoil(&mut log, class, &written[bad as usize]);
+
+            assert_eq!(send_all(&mut log, class), sent, "{what}, record {bad}");
+            assert_eq!(log.undeclared(), [lost(class, bad)], "{what}, record {bad}");
+
+            // Nothing from the loss on is trimmed until a gap declares it.
+            log.ack(class, 3, 3).unwrap();
+            assert_eq!(log.first_retained_seq(class), Ok(bad), "{what}");
+            assert_eq!(log.backed_up_next(class), bad, "{what}");
+            log.release(lost(class, bad));
+            log.ack(class, 3, 3).unwrap();
+            assert_eq!(log.used(), 0, "{what}, record {bad}");
+
+            // And the class goes on.
+            write(&mut log, class, 1);
+            assert_eq!(send_all(&mut log, class), [[3]], "{what}, record {bad}");
+        }
+    }
+}
+
+#[test]
+fn records_no_frame_can_carry_are_noted_one_by_one() {
+    let class = Class::P2;
+    for (what, spoil) in UNCARRIABLE {
+        let mut log = mem_log();
+        let written: Vec<Written> = (0..6).map(|_| write(&mut log, class, 1)).collect();
+        for bad in [0, 1, 3, 4] {
+            spoil(&mut log, class, &written[bad]);
+        }
+        assert_eq!(send_all(&mut log, class), [[2], [5]], "{what}");
+        let noted = [0, 1, 3, 4].map(|bad| lost(class, bad));
+        assert_eq!(log.undeclared(), noted, "{what}");
+        // Uploaded again from the start, they are passed over as before.
+        log.rewind(class, 0).unwrap();
+        assert_eq!(send_all(&mut log, class), [[2], [5]], "{what}");
+        assert_eq!(log.undeclared(), noted, "{what}");
+    }
+}
+
+#[test]
+fn a_record_no_frame_can_carry_is_declared_as_a_gap() {
+    for (what, spoil) in UNCARRIABLE {
+        let mut log = mem_log();
+        let written = write(&mut log, Class::P1, 1);
+        write(&mut log, Class::P1, 1);
+        let (mut log, recovery) = DurableLog::open(log.into_storage()).unwrap();
+        let (mut rec, mut sealed) = (Recorder::new(RecorderConfig::default(), 2), Vec::new());
+        rec.start(&recovery, Restart::PowerCut, 0, &mut log, &mut sealed)
+            .unwrap();
+        spoil(&mut log, Class::P1, &written);
+        assert_eq!(send_all(&mut log, Class::P1), [[1]], "{what}");
+
+        rec.tick(1_000, &mut log, &mut sealed).unwrap();
+        assert!(log.undeclared().is_empty(), "{what}");
+        let declared = log.read_all(Class::P0).unwrap();
+        let gaps = declared.iter().flat_map(|record| {
+            Block::decode_bounded(&record.block, record.header.count)
+                .unwrap()
+                .gaps
+        });
+        let named: Vec<_> = gaps
+            .filter(|gap| gap.reason == GapReason::Corrupt)
+            .map(|gap| (gap.lost_class, gap.lost_first_seq, gap.lost_records))
+            .collect();
+        assert_eq!(named, [(Class::P1 as u8, 0, 1)], "{what}");
     }
 }

@@ -1305,6 +1305,8 @@ fn damaged_tail<S: Storage>(
 >
 > `v2_log_props.rs` has one property more: through any order of sealing, sending, acking, rot, declaring and reopening, each sealed record is held, with the server or noted as lost.
 
+> **Amended 2026-12-25 (#187).** Intact means more than the checksum: wherever the log reads a block it also holds it to `Header.hash`, in `open`, `read_blocks`, `read_block` and `read_all`, and takes a mismatch for rot. So a block that rot changed behind a right CRC-32 is noted, declared and stepped over, and the chain a frame signs is the one the headers state. `read_blocks` also stops at a record already noted as lost, which the framer needs (Task 7).
+
 - [ ] **Step 7: Run and commit**
 
 Run: `nix develop -c bash -c 'cargo nextest run -p sl-core && cargo check --no-default-features -p sl-core'`
@@ -2094,6 +2096,8 @@ git add crates/sl-core && git commit -m "sl-core: the framer, from log records t
 > 2. *The plain frame is sealed first*, and again compressed only when compression is asked for. The frame sent is the same.
 > 3. *A block that `seal` refuses though its checksum holds* gives `StorageError::Io`, as in Step 3's code. The recorder writes none, and rot passes a CRC-32 once in 2^32. Until something notes such a record as lost, it holds its class back (#187).
 > 4. *Tests.* Beyond the steps: each limit at its edge, a boot that comes back, compression used only when smaller. The property over a real log also rots headers and trailers, rots while the upload runs, reopens the log, and takes limits below and above the format's.
+
+> **Amended 2026-12-25 (#187).** Point 3 above no longer holds. When `seal` refuses a frame, `next` seals each of its records alone, notes the first one refused as an undeclared loss (`DurableLog::lose`) and goes on with what is left. A refusal that no single record explains is still `Io`. The note is in RAM, and `open` does not decode blocks: a restart before its gap is durable can lose it (#226).
 
 ---
 

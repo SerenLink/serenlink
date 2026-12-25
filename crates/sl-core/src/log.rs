@@ -412,7 +412,9 @@ pub struct DurableLog<S: Storage> {
     unsaved_trims: u32,
     /// Losses found by reading, and whether a durable gap declares them yet. Kept in RAM:
     /// after a restart the rot is still on disk and `open` finds it again, because the
-    /// stored backup mark never passes a loss that is not declared.
+    /// stored backup mark never passes a loss that is not declared. Not so a record noted by
+    /// `lose`: `open` does not decode blocks, so only an upload that meets it finds it again. If
+    /// the server's mark is past it by then, it goes undeclared (#226).
     rot: Vec<(LostRange, bool)>,
     /// One past the highest sequence trimmed from the front of each class, as far as this
     /// boot knows: the backup mark the metadata held at open, then each trim.
@@ -728,7 +730,8 @@ impl<S: Storage> DurableLog<S> {
     }
 
     /// The blocks of `records`, headers `unsent` returned, from the upload cursor on. It stops
-    /// at the first that is no longer intact, which is noted as an undeclared loss.
+    /// at the first that is no longer intact, which is noted as an undeclared loss, or that is
+    /// already noted as one.
     pub fn read_blocks(
         &mut self,
         class: Class,
@@ -747,8 +750,12 @@ impl<S: Storage> DurableLog<S> {
             let Some(found) = scan.next_header()?.filter(|f| f.header == *wanted) else {
                 break;
             };
+            let lost = found.lost(class);
+            if self.rot.iter().any(|(known, _)| known.contains(&lost)) {
+                break;
+            }
             let Some(encoded) = block_of(&self.storage, class, &found)? else {
-                scan.lost.push(found.lost(class));
+                scan.lost.push(lost);
                 break;
             };
             blocks.push(SealedBlock {
@@ -760,6 +767,15 @@ impl<S: Storage> DurableLog<S> {
         let lost = scan.lost;
         self.note(lost);
         Ok(blocks)
+    }
+
+    /// Note a record as an undeclared loss although it is intact: no frame can carry it.
+    pub(crate) fn lose(&mut self, class: Class, record: &Header) {
+        self.note(vec![LostRange {
+            class,
+            first_seq: record.first_seq,
+            count: u64::from(record.count),
+        }]);
     }
 
     /// Note losses found by reading. A range is new unless one already noted holds all of it:

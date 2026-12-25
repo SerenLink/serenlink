@@ -3,11 +3,15 @@
 //!
 //! Whatever rots in the log, and whatever the limits, a class with an unsent record gets a frame
 //! that opens: a framer that failed here would block the class for ever.
+use alloc::vec;
 use alloc::vec::Vec;
+use core::slice;
 
 use sl_proto::auth::Signer;
 use sl_proto::compress::Compression;
-use sl_proto::frame::{ChainHash, FrameHeader, MAX_FRAME_BLOCKS_BYTES, MAX_FRAME_RECORDS, seal};
+use sl_proto::frame::{
+    ChainHash, FrameHeader, MAX_FRAME_BLOCKS_BYTES, MAX_FRAME_RECORDS, SealedBlock, seal,
+};
 use sl_proto::ids::Class;
 
 use crate::log::DurableLog;
@@ -118,14 +122,37 @@ pub struct Built {
     pub signed: Vec<u8>,
 }
 
+/// The first record of `plan` that `seal` refuses in a frame of its own, with `frame` for the
+/// rest of the header. It seals each, as only `seal` knows all that it refuses.
+fn refused_alone<'a>(
+    plan: &'a Plan,
+    blocks: &[SealedBlock],
+    frame: &FrameHeader,
+    signer: &dyn Signer,
+) -> Option<&'a Header> {
+    let alone = |record: &Header| FrameHeader {
+        first_seq: record.first_seq,
+        end_seq: record.end_seq(),
+        chain_before: record.chain_before,
+        chain_after: record.chain_after(),
+        boot_ids: vec![record.boot_id],
+        ..frame.clone()
+    };
+    let mut records = plan.records.iter().zip(blocks);
+    records
+        .find(|(record, block)| seal(&alone(record), slice::from_ref(block), signer).is_err())
+        .map(|(record, _)| record)
+}
+
 /// The next frame of a class from the log's cursor, which it does not move. `None`: nothing
 /// unsent. After an error, asking again gives the frame it would have given: until the last read
 /// has succeeded nothing changes but the losses noted, and those are true whatever comes after.
 ///
 /// Rot found on the way is noted in the log as an undeclared loss, and the frame ends before it:
 /// a record missing between two others shows as a jump in sequence from one frame to the next.
-/// `Io` when the storage cannot be read, or holds a block that `seal` refuses though its checksum
-/// is right, which the recorder never writes.
+/// So it is with an intact record that `seal` refuses, which the recorder never writes.
+/// `Io` when the storage cannot be read, or when `seal` refuses the frame but none of its records
+/// alone: then nothing says which of them is lost.
 pub fn next<S: Storage>(
     log: &mut DurableLog<S>,
     class: Class,
@@ -153,7 +180,12 @@ pub fn next<S: Storage>(
             compression: Compression::None,
             boot_ids: plan.boot_ids(),
         };
-        let mut signed = seal(&header, &blocks, s.signer).map_err(|_| StorageError::Io)?;
+        let Ok(mut signed) = seal(&header, &blocks, s.signer) else {
+            let refused = refused_alone(&plan, &blocks, &header, s.signer);
+            // Noted now and not before, so this ends: `read_blocks` stops at what is noted.
+            log.lose(class, refused.ok_or(StorageError::Io)?);
+            continue;
+        };
         // Compressed only if that is smaller, and never at the cost of the frame: a build
         // without zstd, or a body it makes larger, goes as it is.
         if s.compression != Compression::None {
