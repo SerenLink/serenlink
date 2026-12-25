@@ -2246,6 +2246,8 @@ git add -A crates && git commit -m "protocol: trust stores, certificates and man
 > - What runs never goes down. Something newer offered meanwhile is fetched after the result. Whenever what runs goes up, an offer that is no newer is withdrawn; before, it was fetched and replaced the newer.
 >
 > Firmware that restarts the device to become active uses `report_applied` and `report_failed` after the restart, as before.
+>
+> **Amended 2026-12-25 (#234).** `Device` passes both on, since a shell gets its `Control` only as `&Control`: `report_applied(kind, version)` and `report_failed(kind, version, reason, now_ms)`. After `report_applied` the next Hello names what then runs, as after `finish_activation`.
 
 ---
 
