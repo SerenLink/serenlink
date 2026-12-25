@@ -23,6 +23,11 @@ pub struct Limits {
     /// Damaged frames remembered per device. The oldest is forgotten first: a damaged
     /// frame names a sequence that cannot be believed, so the set must stay bounded.
     pub damage_keys: usize,
+    /// Committed ends queued for a backup mark, per device and class. At the limit a commit
+    /// joins the newest entry, so memory stays bounded while no backup position arrives. That
+    /// entry's mark may then move later than it could have, never earlier. A mark still owed is
+    /// never dropped, so 0 acts as 1. `None`: one entry per commit.
+    pub unbacked_max: Option<usize>,
 }
 
 impl Limits {
@@ -35,6 +40,7 @@ impl Limits {
             damage_backoff_ms: 60_000,
             damage_backoff_max_ms: 3_600_000,
             damage_keys: 64,
+            unbacked_max: Some(1_024),
         }
     }
 
@@ -43,6 +49,7 @@ impl Limits {
         Self {
             epoch_fights: None,
             damage_alert_after: None,
+            unbacked_max: None,
             ..Self::production()
         }
     }
