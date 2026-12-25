@@ -954,17 +954,13 @@ impl HuntDevice {
         let mut failed = Vec::new();
         for m in std::mem::take(&mut self.sink_mut().deferred) {
             let kind = m.kind;
-            let held = self.sink().mem.partial(kind) == Some(&m);
-            let (outcome, reason) = if held {
-                (Outcome::Applied, Reason::None)
-            } else {
-                (Outcome::Failed, Reason::Apply)
-            };
-            // Only what the control lane deferred: nothing else is made active, or reported.
+            // Only what the control lane deferred and still allows: nothing else is made active,
+            // or reported.
             let now = self.mono_ms;
-            if !self.dev_mut().finish(kind, m.version, outcome, reason, now) {
+            if !self.dev_mut().begin_activation(kind, m.version, now) {
                 continue;
             }
+            let held = self.sink().mem.partial(kind) == Some(&m);
             if held {
                 let utc_ms = self.known_utc();
                 self.sink_mut().installs.push(Install {
@@ -973,10 +969,12 @@ impl HuntDevice {
                     utc_ms,
                 });
                 self.sink_mut().mem.apply_now(&m);
-                self.dev_mut().set_running(kind, m.version);
             } else {
                 failed.push((kind, m.version));
             }
+            let result = if held { Ok(()) } else { Err(Reason::Apply) };
+            let taken = self.dev_mut().finish_activation(kind, m.version, result);
+            assert!(taken, "{kind:?} {} was permitted", m.version);
         }
         failed
     }

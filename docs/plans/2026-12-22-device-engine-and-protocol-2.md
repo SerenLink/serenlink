@@ -2238,6 +2238,14 @@ git add -A crates && git commit -m "protocol: trust stores, certificates and man
 > **Amended 2026-12-24 (#198, owner's decision).** `Control` keeps no time of its own. Step 4's `self.now_utc_ms`, set by `on_offer` alone, missed an anchor that came, or a `fresh_until` that passed, after the Offer. `on_offer`, `poll`, `on_chunk`, `finish` and `report_failed` each take `now_utc_ms`, and `Device::finish` takes `now_ms`. What has gone stale is refused at the next `poll` or `Chunk`, or when a deferred apply finishes: `finish(Applied)` then returns `false`. The shell must call `finish` before it makes the artifact active, as the simulated boat and the hunt already did; two comments said after.
 >
 > **Amended 2026-12-24 (#199, owner's decision).** Step 3's anchor no longer takes a trust slot that cannot be read as empty. `Device::open` still succeeds, on the newest store that can be read, and `Device::take_storage_fault` returns the error (`TrustAnchor::fault`). That slot is not written until a later `open` reads it. A store whose only free slot it is changes nothing: `offer` gives `OfferError::Storage` and the server is told `Failed` with reason `Storage`, as when a write fails. A slot that is read but does not hold an intact store still counts as empty.
+>
+> **Amended 2026-12-25 (#222, owner's decision on #211).** `finish` is two steps, so that a deferred apply is reported once it is active and not before. This replaces what #198 says above about `finish`.
+> - `begin_activation(kind, version, now_utc_ms) -> bool` (`now_ms` on `Device`) comes before the shell makes the artifact active, which it may do only on `true`. It refuses one gone stale (`Stale`) and one older than what now runs (`NotNewer`), drops without a report what already runs, and ignores what is not a deferred apply. It reports nothing as applied and what runs does not change.
+> - `finish_activation(kind, version, Result<(), Reason>) -> bool` comes after. `Ok` raises what runs and queues `Applied`; `Err` queues `Failed`, notes the failure for the retry rules (#200) and leaves what runs. `Device` also gives the session what then runs, so its shell no longer calls `set_running` here.
+> - A result without a permission is not taken: `false`, and nothing changes. From the permission to the result the artifact is not judged again, by time or by a new trust store; a shell that put the activation off asks again and is judged afresh.
+> - What runs never goes down. Something newer offered meanwhile is fetched after the result. Whenever what runs goes up, an offer that is no newer is withdrawn; before, it was fetched and replaced the newer.
+>
+> Firmware that restarts the device to become active uses `report_applied` and `report_failed` after the restart, as before.
 
 ---
 
