@@ -8,12 +8,15 @@ use std::collections::BTreeMap;
 use common::rig::*;
 use proptest::prelude::*;
 use proptest::sample::Index;
+use sl_core::framer::{self, Limits, Signing};
 use sl_core::gaps::Dated;
 use sl_core::log::{DECLARATION_RESERVE, DurableLog};
 use sl_core::mem_storage::MemStorage;
 use sl_core::record::OVERHEAD;
 use sl_core::recorder::{Recorder, RecorderConfig, Restart, Sealed};
-use sl_proto::frame::block_hash;
+use sl_proto::auth::KeySigner;
+use sl_proto::compress::Compression;
+use sl_proto::frame::{self, block_hash};
 use sl_proto::ids::Class;
 use sl_proto::record::{Gap, GapReason};
 use sl_proto::value::{Value, ValueType};
@@ -38,6 +41,9 @@ enum Op {
     /// Flip one bit of one record of a class. A record is hit once: the log repairs
     /// one bit of the newest record's header, or finds its end by its trailer, not both.
     Rot(Class, Index, Index),
+    /// Put bytes that are no block in the place of one, under a checksum and a hash that fit
+    /// them: only `seal` can tell.
+    Garble(Class, Index),
 }
 
 fn class() -> impl Strategy<Value = Class> {
@@ -53,6 +59,7 @@ fn op(rot: u32) -> impl Strategy<Value = Op> {
         1 => Just(Op::Restart),
         1 => (0u64..1_500).prop_map(Op::RestartTwice),
         rot => (class(), any::<Index>(), any::<Index>()).prop_map(|(c, r, b)| Op::Rot(c, r, b)),
+        rot => (class(), any::<Index>()).prop_map(|(c, r)| Op::Garble(c, r)),
     ]
 }
 
@@ -61,6 +68,8 @@ fn op(rot: u32) -> impl Strategy<Value = Op> {
 struct Server {
     records: [BTreeMap<u64, (u32, [u8; 32])>; 3],
     gaps: Vec<Dated>,
+    /// The end of the last frame of each class, which it commits at once.
+    committed: [u64; 3],
 }
 
 impl Server {
@@ -156,6 +165,11 @@ impl Device {
             .rec
             .start(&recovery, Restart::PowerCut, now, log, sealed);
         assert!(started.is_ok() || cut_after.is_some());
+        // The Welcome of the next session.
+        for class in Class::ALL {
+            let committed = next.server.committed[class.index()];
+            next.log.rewind(class, committed).unwrap();
+        }
         next
     }
 
@@ -169,12 +183,18 @@ impl Device {
     }
 
     fn upload(&mut self, class: Class, backed_up: bool) {
-        loop {
-            let headers = self.log.unsent(class).unwrap();
-            if headers.is_empty() {
-                break;
-            }
-            for sent in self.log.read_blocks(class, &headers).unwrap() {
+        let signing = Signing {
+            device_id: [7; 16],
+            epoch: [8; 16],
+            compression: Compression::None,
+            signer: &KeySigner::from_seed([5; 32]),
+        };
+        let committed = &mut self.server.committed[class.index()];
+        while let Some(built) =
+            framer::next(&mut self.log, class, &Limits::default(), &signing).unwrap()
+        {
+            let frame = frame::open(&built.signed, &signing.signer.public_key()).unwrap();
+            for sent in frame.blocks {
                 let what = (sent.count, block_hash(&sent.encoded));
                 let known = self.server.records[class.index()].insert(sent.first_seq, what);
                 // A number never means two things.
@@ -187,18 +207,16 @@ impl Device {
                         .gaps
                         .extend(gaps.map(|gap| Dated { end_boot, gap }));
                 }
-                self.log
-                    .mark_sent(class, sent.first_seq + u64::from(sent.count))
-                    .unwrap();
             }
+            *committed = built.end_seq;
+            self.log.mark_sent(class, built.end_seq).unwrap();
         }
-        let next = self.log.next_seq(class);
         let mark = if backed_up {
-            next
+            *committed
         } else {
             self.log.backed_up_next(class)
         };
-        self.log.ack(class, next, mark).unwrap();
+        self.log.ack(class, *committed, mark).unwrap();
     }
 
     fn rot(&mut self, class: Class, record: Index, byte: Index) {
@@ -211,6 +229,21 @@ impl Device {
         let offset = record.offset + byte.index(OVERHEAD + record.block.len()) as u64;
         self.log.storage_mut().corrupt(class, offset);
         self.rotted.push((class, record.offset));
+    }
+
+    fn garble(&mut self, class: Class, record: Index) {
+        let mut sound = self.log.read_all(class).unwrap();
+        sound.retain(|r| !self.rotted.contains(&(class, r.offset)));
+        if sound.is_empty() {
+            return;
+        }
+        let record = record.get(&sound);
+        self.rotted.push((class, record.offset));
+        // No block starts so: its boot id would be a varint without an end.
+        let garbage = vec![0xFF; record.block.len()];
+        let (offset, header) = (record.offset, record.header);
+        let hash = block_hash(&garbage);
+        rewrite(&mut self.log, class, offset, &header, &garbage, hash);
     }
 
     fn run(mut self, op: Op) -> Self {
@@ -230,6 +263,7 @@ impl Device {
             Op::Restart => return self.restart(),
             Op::RestartTwice(bytes) => return self.restart_with(Some(bytes)).restart(),
             Op::Rot(class, record, byte) => self.rot(class, record, byte),
+            Op::Garble(class, record) => self.garble(class, record),
         }
         self
     }
@@ -238,7 +272,8 @@ impl Device {
     /// numbered.
     fn check(self) {
         let mut device = self.restart();
-        for _ in 0..4 {
+        // A class may wait for a tick at each run of refused records.
+        for _ in 0..20 {
             for class in Class::ALL {
                 device.upload(class, true);
             }

@@ -544,6 +544,36 @@ fn send_now_lasts_until_a_class_short_of_credit_has_sent() {
     assert_eq!(sent_by(&mut s, &mut log, 0), [(0, 1)]);
 }
 
+/// A class held at a record that `seal` refused (engine spec 4.3) has nothing to send for now. That
+/// is no error, it costs the other classes nothing, and `send_now` still counts once it ends.
+#[test]
+fn a_held_class_goes_on_when_its_loss_is_declared() {
+    let mut s = grouping();
+    let mut log = log_with(1, 1);
+    fresh(&mut s, &mut log);
+    for class in Class::ALL {
+        s.on_message(credit(class, 1 << 30), &mut log).unwrap();
+    }
+    assert_eq!(sent_by(&mut s, &mut log, 0), [(0, 0), (1, 0)]);
+    // Bytes that are no block, under a right checksum and hash.
+    log.append(Class::P0, BOOT, 0, 1, &[0xFF; 60]).unwrap();
+    put(&mut log, Class::P0, BOOT, 0);
+    put(&mut log, Class::P1, BOOT, 0);
+    s.send_now();
+    assert_eq!(sent_by(&mut s, &mut log, 0), [(1, 1)]);
+    let noted = log.undeclared();
+    assert_eq!(noted.len(), 1);
+    assert_eq!((noted[0].class, noted[0].first_seq), (Class::P0, 1));
+    assert!(sent_by(&mut s, &mut log, LATER).is_empty());
+    s.on_message(ack(1, 1), &mut log).unwrap();
+    assert_eq!(log.first_retained_seq(Class::P0), Ok(1));
+
+    log.release(noted[0]);
+    assert_eq!(sent_by(&mut s, &mut log, 0), [(0, 2)]);
+    put(&mut log, Class::P0, BOOT, 0);
+    assert!(sent_by(&mut s, &mut log, 0).is_empty(), "send_now is over");
+}
+
 #[test]
 fn a_poll_sends_a_bounded_number_of_frames() {
     let mut s = session();

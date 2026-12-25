@@ -4,7 +4,7 @@
 
 use sl_core::log::{DurableLog, Recovery};
 use sl_core::mem_storage::MemStorage;
-use sl_core::record::{HEADER_LEN, Header, OVERHEAD};
+use sl_core::record::{HEADER_LEN, Header, OVERHEAD, build};
 use sl_core::recorder::{Recorder, RecorderConfig, Restart, Sealed};
 use sl_core::storage::Storage;
 use sl_proto::block::{Block, Define, Entry, EntryKind};
@@ -140,6 +140,36 @@ pub fn upload<S: Storage>(log: &mut DurableLog<S>) {
             log.mark_sent(class, record.end_seq()).unwrap();
         }
     }
+}
+
+/// Put `block`, as long as the record's own, in the place of the one at `offset`, under a checksum
+/// that fits it and a header that gives its hash as `hash`.
+pub fn rewrite(
+    log: &mut MemLog,
+    class: Class,
+    offset: u64,
+    header: &Header,
+    block: &[u8],
+    hash: [u8; 32],
+) {
+    assert_eq!(block.len(), header.len as usize);
+    let (_, record) = build(
+        header.boot_id,
+        header.sealed_at_ms,
+        header.first_seq,
+        header.count,
+        header.chain_before,
+        hash,
+        block,
+    );
+    let storage = log.storage_mut();
+    let end = storage.end(class);
+    let from = offset + record.len() as u64;
+    let mut after = vec![0; (end - from) as usize];
+    storage.read(class, from, &mut after).unwrap();
+    storage.truncate(class, offset).unwrap();
+    storage.append(class, &record).unwrap();
+    storage.append(class, &after).unwrap();
 }
 
 pub fn after_an_outage_with(capacity: u64) -> (MemLog, Recorder) {

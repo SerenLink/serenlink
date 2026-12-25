@@ -2099,6 +2099,8 @@ git add crates/sl-core && git commit -m "sl-core: the framer, from log records t
 
 > **Amended 2026-12-25 (#187).** Point 3 above no longer holds. When `seal` refuses a frame, `next` seals each of its records alone, notes the first one refused as an undeclared loss (`DurableLog::lose`) and goes on with what is left. A refusal that no single record explains is still `Io`. The note is in RAM, and `open` does not decode blocks: a restart before its gap is durable can lose it (#226).
 
+> **Amended 2026-12-25 (#226).** The last sentence above no longer holds. The upload does not go past a record that `lose` noted before a durable gap declares it: `unsent` stops there, so `next` gives the records before it and then `None`. The server's mark is then never past such a loss, and after a restart the upload starts at or before it and notes it again. The class waits for the recorder's next `tick` or `flush`; the other classes go on. `next` notes every record of the frame that `seal` refuses alone, not only the first, so that one gap can release them all. Rot does not hold the upload, as `open` finds it again. While a class is held (`DurableLog::is_held`), `Session` keeps a `send_now` in force, as it does for a class short of credit.
+
 ---
 
 ### Task 8: The switch, 1 of 3: signed objects
