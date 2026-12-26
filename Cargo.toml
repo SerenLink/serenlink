@@ -6,6 +6,7 @@ members = [
     "crates/sl-server-core",
     "crates/sl-sim",
     "crates/sl-hunt",
+    "crates/sl-plugin",
 ]
 exclude = ["crates/sl-proto/fuzz"]
 
