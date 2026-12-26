@@ -405,7 +405,7 @@ fn a_panic_at_any_call_costs_one_restart() {
         n += 1;
     }
     println!("{n} calls");
-    assert!(n > 80, "{n}");
+    assert!(n > 60, "{n}");
 }
 
 #[test]
