@@ -29,6 +29,8 @@ pub const HOSTNAME: &str = "ingest.example.com";
 pub const DEVICE: [u8; 16] = [0xd1; 16];
 /// The computer's clock when `now_ms` is 0.
 pub const UTC_MS: u64 = 1_800_000_000_000;
+/// How long the server waits for a session to open, as the gateway does.
+const LOGIN_MS: u64 = 10_000;
 /// Most bytes that Node reads from a socket at once.
 const NODE_CHUNK: usize = 64 * 1024;
 const GRANT: [u64; 3] = [4 << 20; 3];
@@ -168,6 +170,8 @@ struct Conn {
     down: VecDeque<(u64, Vec<u8>)>,
     /// The host's side has seen it end.
     gone: bool,
+    /// The server has sent its Welcome.
+    let_in: bool,
 }
 
 pub struct World {
@@ -246,7 +250,8 @@ impl World {
     }
 
     pub fn open_connections(&self) -> usize {
-        self.conns.values().filter(|c| !c.gone).count()
+        let open = |c: &&Conn| !c.gone && !matches!(c.stage, Stage::Closed);
+        self.conns.values().filter(open).count()
     }
 
     /// Cut every connection: what is on its way is lost.
@@ -324,6 +329,10 @@ impl World {
         let now = self.now_ms;
         let mut out = Vec::new();
         for (&socket, conn) in &mut self.conns {
+            let late = !conn.let_in && now >= conn.since_ms + self.delay_ms + LOGIN_MS;
+            if late && !self.silent && !self.mute {
+                Self::end(&mut self.server, conn);
+            }
             let mut open = !matches!(conn.stage, Stage::Closed);
             while conn.up.front().is_some_and(|(at, _)| *at <= now) {
                 let (_, bytes) = conn.up.pop_front().unwrap();
@@ -352,6 +361,7 @@ impl World {
                     );
                     let mut new = self.events[before..].iter();
                     if new.any(|e| matches!(e, Event::Welcome { .. })) {
+                        conn.let_in = true;
                         self.openings
                             .push(now.saturating_sub(conn.since_ms + self.delay_ms));
                     }
@@ -516,6 +526,7 @@ impl Host for World {
             up: VecDeque::new(),
             down: VecDeque::new(),
             gone: self.down,
+            let_in: false,
         };
         self.conns.insert(self.next, conn);
         Some(self.next)

@@ -33,6 +33,57 @@ fn run(world: &mut World, shell: &mut Shell, seconds: u64, per_second: u64) {
     }
 }
 
+/// One value of `path`, from the source `source`.
+fn value(world: &mut World, shell: &mut Shell, source: &str, path: &str, value: &str) {
+    let now = world.now_ms;
+    shell.delta(world, &delta(source, path, value), now, UTC_MS + now);
+}
+
+/// Whether a call of the slot ended. `None`: there was none to make.
+fn enter(
+    slot: &Slot,
+    world: &mut World,
+    call: impl FnOnce(&mut Shell, &mut World),
+) -> Option<bool> {
+    let now = world.now_ms;
+    let mut made = false;
+    let entered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        slot.enter(world, now, |shell, world| {
+            made = true;
+            call(shell, world);
+        })
+    }));
+    match entered {
+        Ok(true) => Some(true),
+        Ok(false) => None,
+        Err(_) => made.then_some(false),
+    }
+}
+
+/// `seconds` of polls through the slot, with the server's pings.
+fn poll(slot: &Slot, world: &mut World, seconds: u64) {
+    for i in 0..seconds {
+        if i % 30 == 0 {
+            world.ping();
+        }
+        world.advance(1_000);
+        let now = world.now_ms;
+        enter(slot, world, |shell, world| shell.poll(world, now));
+    }
+}
+
+fn started(world: &mut World, dir: &std::path::Path) -> Slot {
+    let slot = Slot::new();
+    let now = world.now_ms;
+    let started = slot.start(world, build(), Home::new(dir), settings(true), now);
+    started.unwrap();
+    enter(&slot, world, |shell, world| {
+        let key = shell.engine().public_key();
+        world.server.register(DEVICE, registration(key));
+    });
+    slot
+}
+
 fn opened(world: &mut World, dir: &std::path::Path, device: bool) -> Shell {
     let now = world.now_ms;
     Shell::open(world, build(), Home::new(dir), &settings(device), now).unwrap()
@@ -230,4 +281,246 @@ fn a_disk_that_refuses_is_shown_and_what_it_cost_is_declared() {
     // Five values a second, each on a path of its own at most every 2 s.
     println!("{held} arrived, {lost} declared lost");
     assert!(held > 0 && held + lost >= 60, "{held} {lost}");
+}
+
+#[test]
+fn a_start_that_fails_again_is_tried_a_minute_later_and_then_given_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut world = World::new(9);
+    let slot = started(&mut world, dir.path());
+    let seed = dir.path().join("seed");
+    let kept = std::fs::read(&seed).unwrap();
+    std::fs::write(&seed, b"short").unwrap();
+    assert_eq!(
+        enter(&slot, &mut world, |_, _| panic!("planted")),
+        Some(false)
+    );
+    // Deltas come in all the time, and use up no restart.
+    for _ in 0..100 {
+        assert_eq!(enter(&slot, &mut world, |_, _| ()), None);
+    }
+    assert_eq!(world.errors.len(), 1);
+    assert!(world.errors[0].contains("seed"), "{:?}", world.errors);
+    world.advance(59_000);
+    assert_eq!(enter(&slot, &mut world, |_, _| ()), None);
+    assert_eq!(world.errors.len(), 1);
+    std::fs::write(&seed, &kept).unwrap();
+    world.advance(1_000);
+    assert_eq!(enter(&slot, &mut world, |_, _| ()), Some(true));
+
+    // One restart is left.
+    std::fs::write(&seed, b"short").unwrap();
+    assert_eq!(
+        enter(&slot, &mut world, |_, _| panic!("planted")),
+        Some(false)
+    );
+    for _ in 0..120 {
+        world.advance(1_000);
+        assert_eq!(enter(&slot, &mut world, |_, _| ()), None);
+    }
+    assert_eq!(world.errors.len(), 3, "{:?}", world.errors);
+    let last = &world.errors[2];
+    assert!(last.contains("stopped") && last.contains("seed"), "{last}");
+}
+
+#[test]
+fn a_panic_while_it_starts_again_is_not_its_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut world = World::new(10);
+    let slot = started(&mut world, dir.path());
+    assert_eq!(
+        enter(&slot, &mut world, |_, _| panic!("planted")),
+        Some(false)
+    );
+    world.panic_in = Some(1);
+    assert_eq!(enter(&slot, &mut world, |_, _| ()), None);
+    assert_eq!(world.panic_in, None, "the restart called the host");
+    poll(&slot, &mut world, 90);
+    assert_eq!(world.status(), "Up to date · development build");
+}
+
+#[test]
+fn it_never_has_two_connections() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut world = World::new(11);
+    let slot = started(&mut world, dir.path());
+    poll(&slot, &mut world, 20);
+    assert_eq!(world.open_connections(), 1);
+    enter(&slot, &mut world, |_, _| panic!("planted"));
+    enter(&slot, &mut world, |_, _| ());
+    assert_eq!(world.open_connections(), 0);
+    poll(&slot, &mut world, 20);
+    assert_eq!(world.open_connections(), 1);
+    // A second start, and a stop of a shell that is gone.
+    let home = Home::new(dir.path());
+    let now = world.now_ms;
+    slot.start(&mut world, build(), home, settings(true), now)
+        .unwrap();
+    assert_eq!(world.open_connections(), 0);
+    poll(&slot, &mut world, 20);
+    assert_eq!(world.open_connections(), 1);
+    enter(&slot, &mut world, |_, _| panic!("planted"));
+    slot.stop(&mut world, now);
+    assert_eq!(world.open_connections(), 0);
+    assert_eq!(enter(&slot, &mut world, |_, _| ()), None);
+}
+
+/// Each call that the plugin makes of the host in its first 30 s panics once, in a run of its
+/// own. All that is recorded after the next start arrives, and what the fault took is declared.
+#[test]
+fn a_panic_at_any_call_costs_one_restart() {
+    let mut n = 0;
+    loop {
+        let dir = tempfile::tempdir().unwrap();
+        let mut world = World::new(12);
+        let slot = started(&mut world, dir.path());
+        world.panic_in = Some(n);
+        for i in 0..30 {
+            world.advance(1_000);
+            let now = world.now_ms;
+            let text = delta("s", "environment.n", &i.to_string());
+            enter(&slot, &mut world, |shell, world| {
+                shell.delta(world, &text, now, UTC_MS + now);
+            });
+            enter(&slot, &mut world, |shell, world| shell.poll(world, now));
+        }
+        let hit = world.panic_in.take().is_none();
+        // The engine lets what is small wait for company.
+        poll(&slot, &mut world, 150);
+        assert_eq!(world.status(), "Up to date · development build", "call {n}");
+        assert!(world.errors.is_empty(), "call {n}: {:?}", world.errors);
+        assert!(world.ends.is_empty(), "call {n}: {:?}", world.ends);
+        assert_eq!(world.open_connections(), 1, "call {n}");
+        let stored = Class::ALL.map(|c| world.server.stored(&DEVICE, c));
+        let blocks = || stored.iter().flat_map(|s| s.iter()).map(|b| &b.block);
+        let last = blocks().flat_map(|b| &b.columns).flat_map(|c| &c.samples);
+        assert!(last.map(|(at, _)| *at).max() >= Some(29_000), "call {n}");
+        let boots = blocks().map(|b| b.boot_id).max().unwrap();
+        assert_eq!(boots, if hit { 2 } else { 1 }, "call {n}");
+        let outage = blocks().flat_map(|b| &b.gaps).any(|g| g.from_boot == 1);
+        assert_eq!(outage, hit, "call {n}");
+        if !hit {
+            break;
+        }
+        n += 1;
+    }
+    println!("{n} calls");
+    assert!(n > 80, "{n}");
+}
+
+#[test]
+fn a_server_that_is_no_name_is_refused_before_anything_is_recorded() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut world = World::new(13);
+    let mut settings = settings(true);
+    settings.server = Some(("not a name".into(), 443));
+    let home = Home::new(dir.path());
+    let refused = Shell::open(&mut world, build(), home, &settings, 0);
+    assert_eq!(refused.err().unwrap(), "Server: not a name");
+    assert!(!dir.path().join("log").exists());
+}
+
+#[test]
+fn the_own_vessel_is_known_by_its_mmsi_or_its_uuid() {
+    let mmsi = "vessels.urn:mrn:imo:mmsi:244000000";
+    let uuid = "vessels.urn:mrn:signalk:uuid:own";
+    for (path, json, context) in [
+        ("mmsi", "\"244000000\"", mmsi),
+        ("mmsi", "244000000", mmsi),
+        ("mmsi", "\"\"", uuid),
+        ("mmsi", "null", uuid),
+        ("mmsi", "not JSON", uuid),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut world = World::new(14);
+        world.paths.insert(path.into(), json.into());
+        let mut shell = opened(&mut world, dir.path(), true);
+        let samples = |shell: &Shell| shell.engine().log().next_seq(Class::P1);
+        for (of, recorded) in [("vessels.other", false), (context, true)] {
+            let text = delta("s", "environment.n", "1.5").replace(uuid, of);
+            let now = world.now_ms;
+            shell.delta(&mut world, &text, now, UTC_MS + now);
+            run(&mut world, &mut shell, 10, 0);
+            assert_eq!(samples(&shell) > 0, recorded, "{json} {of}");
+        }
+    }
+}
+
+#[test]
+fn the_status_names_the_paths_with_more_than_one_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut world = World::new(15);
+    let mut shell = opened(&mut world, dir.path(), true);
+    let mut contest = |path: &str| {
+        for source in ["a", "b"] {
+            value(&mut world, &mut shell, source, path, "1.5");
+        }
+        let now = world.now_ms;
+        shell.status_text(now)
+    };
+    let status = contest("environment.b");
+    assert!(
+        status.contains(" · more than one source: environment.b · "),
+        "{status}"
+    );
+    contest("environment.d");
+    contest(&format!("environment.a\\n{}", "x".repeat(200)));
+    contest("environment.c");
+    let status = contest("environment.e");
+    let named = format!(
+        "more than one source: environment.a {}…, environment.b, environment.c and 2 more · ",
+        "x".repeat(66)
+    );
+    assert!(status.contains(&named), "{status}");
+}
+
+#[test]
+fn nothing_is_uploaded_before_the_disk_says_whose_the_log_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut world = World::new(16);
+    let mut shell = opened(&mut world, dir.path(), true);
+    let key = shell.engine().public_key();
+    world.server.register(DEVICE, registration(key));
+    // No file can be renamed to a folder.
+    let in_the_way = dir.path().join("device");
+    std::fs::create_dir(&in_the_way).unwrap();
+    run(&mut world, &mut shell, 60, 5);
+    assert_eq!(shell.engine().phase(), Phase::Active);
+    for class in Class::ALL {
+        assert!(world.server.stored(&DEVICE, class).is_empty());
+    }
+    assert!(world.status().contains("disk full or failing"));
+    std::fs::remove_dir(&in_the_way).unwrap();
+    run(&mut world, &mut shell, 90, 5);
+    assert_eq!(world.status(), "Up to date · development build");
+    assert_eq!(std::fs::read(&in_the_way).unwrap(), DEVICE);
+}
+
+#[test]
+fn what_the_log_has_evicted_is_not_waiting() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut world = World::new(17);
+    let mut small = settings(true);
+    small.log_bytes = 1 << 20;
+    let home = Home::new(dir.path());
+    let mut shell = Shell::open(&mut world, build(), home, &small, 0).unwrap();
+    let key = shell.engine().public_key();
+    world.server.register(DEVICE, registration(key));
+    run(&mut world, &mut shell, 90, 0);
+    assert_eq!(world.status(), "Up to date · development build");
+    world.down = true;
+    world.cut();
+    // About 2 KiB a second.
+    for i in 0..600 {
+        let text = format!("\"{i}{}\"", "x".repeat(4_000));
+        value(&mut world, &mut shell, "s", "environment.n", &text);
+        run(&mut world, &mut shell, 2, 0);
+    }
+    let first = shell.engine().log().first_retained_seq(Class::P1).unwrap();
+    assert!(first > 100, "{first}");
+    // The oldest is the declaration of the first eviction, after half the time.
+    let status = world.status();
+    let minutes = status.split("oldest not uploaded: ").nth(1).unwrap();
+    let minutes: u64 = minutes.split(' ').next().unwrap().parse().unwrap();
+    assert!((5..15).contains(&minutes), "{status}");
 }

@@ -103,6 +103,11 @@ impl Intake {
         }
     }
 
+    /// The paths that `Counts::contested` counts, in the order of the alphabet.
+    pub fn contested_paths(&self) -> Vec<&str> {
+        self.signals.contested_paths()
+    }
+
     pub fn take_newly_dropped(&mut self) -> Vec<String> {
         std::mem::take(&mut self.newly_dropped)
     }
