@@ -525,6 +525,16 @@ fn a_retired_epoch_keeps_its_marks_until_the_next<S: TestStore>(store: &mut S) {
             ),
         ],
     );
+    let retire_other = CommitRequest {
+        id: 7,
+        device: DEVICE,
+        kind: CommitKind::RetireEpoch { epoch: E2 },
+    };
+    assert_eq!(
+        commit(store, std::slice::from_ref(&retire_other)),
+        [Outcome::Stale],
+        "an epoch that is not current does not retire"
+    );
     let retire = CommitRequest {
         id: 3,
         device: DEVICE,
@@ -557,15 +567,10 @@ fn a_retired_epoch_keeps_its_marks_until_the_next<S: TestStore>(store: &mut S) {
         [Outcome::Stale],
         "a retired epoch takes no frame"
     );
-    let retire_other = CommitRequest {
-        id: 7,
-        device: DEVICE,
-        kind: CommitKind::RetireEpoch { epoch: E2 },
-    };
     assert_eq!(
         commit(store, &[retire_other]),
         [Outcome::Stale],
-        "only the current epoch retires"
+        "nothing retires while no epoch is current"
     );
     store
         .record_backup(&DEVICE, &E1, [3, 0, 0])
@@ -730,6 +735,17 @@ fn the_backup_mark_follows_the_current_epoch<S: TestStore>(store: &mut S) {
         ],
     );
     store
+        .record_backup(&DEVICE, &E1, [1, 0, 0])
+        .expect("record");
+    store
+        .record_backup(&DEVICE, &E2, [2, 0, 0])
+        .expect("record");
+    assert_eq!(
+        load(store, &DEVICE).classes[0].backed_up_next,
+        1,
+        "never another epoch"
+    );
+    store
         .record_backup(&DEVICE, &E1, [5, 0, 0])
         .expect("record");
     assert_eq!(
@@ -738,15 +754,18 @@ fn the_backup_mark_follows_the_current_epoch<S: TestStore>(store: &mut S) {
         "a backup mark is written, and never above the commit mark"
     );
     store
-        .record_backup(&DEVICE, &E2, [1, 0, 0])
-        .expect("record");
-    store
         .record_backup(&DEVICE, &E1, [1, 0, 0])
         .expect("record");
     assert_eq!(
         load(store, &DEVICE).classes[0].backed_up_next,
         2,
-        "never down, never another epoch"
+        "a backup mark never goes down"
+    );
+    commit(store, &[new_epoch(3, DEVICE, Some(E1), E2, 0)]);
+    assert_eq!(
+        load(store, &DEVICE).classes[0].backed_up_next,
+        0,
+        "a new epoch starts without a backup mark"
     );
 }
 
