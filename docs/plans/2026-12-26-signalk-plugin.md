@@ -157,6 +157,19 @@ The time goes to disk syncs, one per class and seal, and to signing and compress
 - [ ] **Step 5: Plant three bugs, one at a time, and see a test fail for each:** `truncate` leaves the segments after the cut; `open` does not read `start`; `open` accepts a hole between two segments. A missing `sync_all` is seen by no test on a running system: check each one by reading, against the list above, and say so in the pull request.
 - [ ] **Step 6: Commit** (`sl-plugin: the engine's storage on files, and the device's identity`), pull request.
 
+> **Amended 2026-12-26 (#245).** Read against the contract of `sl_core::storage`, the prototype's code changed in these places. The tests in `files.rs` are now 14, and `sink.rs` has one of its own.
+>
+> - **`open` syncs what it finds** before anything relies on it. A killed process can leave a record, a slot or a seed in a file that is not on the disk yet. The next one would use it, and a power cut could then take it back.
+> - **`start` holds the offset twice**, the second time with each bit turned over. `open` deletes what is below it, so one bit that rotted could cost the whole log.
+> - **More is damage, and refused:** a log whose first segment is not at 0 and that has no `start`, and a segment's name written another way. Damage is known before anything is deleted.
+> - **A step that fails** (a full or dying disk) leaves the lane saying what it holds. In the prototype a truncate that failed halfway kept its old end, and the next append could leave a hole. A lane is no longer given up for good: before the next append, the last segment is cut to what was written.
+> - **A trim deletes later** what it could not delete at once.
+> - **No new seed** if there is a log, a `boot` or a `device`, or if one of them cannot be looked for. The prototype asked only for the log, and took an error for a no. A seed of zeros is damage.
+> - **A `device` that is not 16 bytes is an error** (`IdentityError::DeviceDamaged`), not a device without an id: the log could go up under a second one (spec 8).
+> - **`next_boot` fails after the last id** (`IdentityError::NoBootLeft`). The prototype gave the last one out again and again.
+> - A disk that is full is `StorageError::Io`. `Full` is only the log's own limit: the engine makes room after it, and would delete all it holds while another program fills the disk.
+> - `parse_device_id` is not in `identity.rs` (see Task 1). `getrandom` is 0.4, which `Cargo.lock` has already.
+
 ---
 
 ### Task 3: sl-plugin: the connection and the shell
