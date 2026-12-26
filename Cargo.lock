@@ -881,9 +881,12 @@ dependencies = [
 name = "sl-plugin"
 version = "0.1.0"
 dependencies = [
+ "getrandom 0.4.3",
  "proptest",
  "serde_json",
+ "sl-core",
  "sl-proto",
+ "tempfile",
 ]
 
 [[package]]

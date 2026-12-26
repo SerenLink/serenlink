@@ -4,10 +4,16 @@
 //! `intake` (`delta`, `policy`, `signals`) turns SignalK's deltas into samples and time anchors,
 //! and hands them to whoever implements `intake::Out`. `settings` is what the owner sets.
 //!
+//! `files` is the engine's storage in the plugin's folder, and `identity` keeps the device's key, its
+//! id and the count of its boots beside it. `sink` holds a trust store while it is downloaded.
+//!
 //! SignalK calls the plugin on its main thread, so nothing here waits: a call does what can be
 //! done now.
 pub mod delta;
+pub mod files;
+pub mod identity;
 pub mod intake;
 pub mod policy;
 pub mod settings;
 pub mod signals;
+pub mod sink;
