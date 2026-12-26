@@ -2,8 +2,8 @@
 //! What goes and when is decided from record headers alone, so asking costs no block reads.
 //!
 //! Whatever rots in the log, and whatever the limits, a class with an unsent record gets a frame
-//! that opens: a framer that failed here would block the class for ever. Only an intact record
-//! that `seal` refuses makes it wait, until the recorder has declared that record in a gap.
+//! that opens: a framer that failed here would block the class for ever. Only a loss makes it wait,
+//! until the recorder has declared it in a durable gap (engine spec 5.3).
 use alloc::vec;
 use alloc::vec::Vec;
 use core::slice;
@@ -151,13 +151,12 @@ fn refused_alone<'a>(
 /// asking again gives the frame it would have given: until the last read has succeeded nothing
 /// changes but the losses noted, and those are true whatever comes after.
 ///
-/// Rot found on the way is noted in the log as an undeclared loss, and the frame ends before it:
-/// a record missing between two others shows as a jump in sequence from one frame to the next.
-///
-/// An intact record that `seal` refuses, which the recorder never writes, is noted too, but the
-/// frames stop before it until a durable gap declares it (`DurableLog::lose` says why). The
-/// recorder's next `tick` or `flush` writes that gap, and asking again then gives what follows. All
-/// such records of one frame are noted together, so that one gap can release them.
+/// A record that rotted, or an intact one that `seal` refuses, which the recorder never writes, is
+/// noted in the log as an undeclared loss. The frames stop before it until a durable gap declares it:
+/// what follows could otherwise be with the server, and a restart forget the loss
+/// (`DurableLog::undeclared`). The recorder's next `tick` or `flush` writes that gap, and asking again
+/// then gives what follows, which shows as a jump in sequence from one frame to the next. All the
+/// losses met in one frame's records are noted together, so that one gap can declare them.
 ///
 /// `Io` when the storage cannot be read, or when `seal` refuses the frame but none of its records
 /// alone: then nothing says which of them is lost.
@@ -173,7 +172,7 @@ pub fn next<S: Storage>(
         };
         let blocks = log.read_blocks(class, &plan.records)?;
         plan.records.truncate(blocks.len());
-        // The first record rotted: the log has noted it, and its next answer starts after it.
+        // The first record rotted: the log has noted it, and gives nothing until it is declared.
         let (Some(first), Some(last)) = (plan.records.first(), plan.records.last()) else {
             continue;
         };
@@ -193,8 +192,7 @@ pub fn next<S: Storage>(
             if refused.is_empty() {
                 return Err(StorageError::Io);
             }
-            // Noted now and not before, so this ends: `read_blocks` stops at what is noted, and
-            // `unsent` gives nothing when that comes first.
+            // Noted now and not before, so this ends: `unsent` stops at what is noted.
             for record in refused {
                 log.lose(class, record);
             }

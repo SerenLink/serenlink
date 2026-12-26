@@ -389,24 +389,27 @@ fn rot_that_grows_past_a_declared_range_is_declared_before_it_is_trimmed() {
     for k in 0..4u8 {
         log.append(Class::P1, 1, 0, 1, &[k; 100]).unwrap();
     }
-    // B's header rots. The scan steps past it to C, which waits for credit.
+    // B's header rots. The upload steps past it to C once a gap declares it; C waits for credit.
     log.storage_mut().corrupt(Class::P1, frame + 20);
     let a = peek(&mut log, Class::P1).unwrap();
     log.mark_sent(Class::P1, a.end_seq()).unwrap();
-    let c = peek(&mut log, Class::P1).unwrap();
-    assert_eq!(c.first_seq, 2);
+    assert_eq!(peek(&mut log, Class::P1), None);
     let mut rec = eager(1);
     let mut sealed = Vec::new();
     rec.tick(1, &mut log, &mut sealed).unwrap();
     assert!(is_declared(&log, Class::P1, 1));
+    let c = peek(&mut log, Class::P1).unwrap();
+    assert_eq!(c.first_seq, 2);
 
-    // C's header rots too. The scan now steps past B and C as one stretch, [1, 3).
+    // C's header rots too. The scan now steps past B and C as one stretch, [1, 3), of which a
+    // gap declares only a part.
     log.storage_mut().corrupt(Class::P1, 2 * frame + 20);
+    assert_eq!(peek(&mut log, Class::P1), None);
+    assert!(!log.undeclared().is_empty(), "C's loss is noted");
+    rec.tick(2, &mut log, &mut sealed).unwrap();
     let d = peek(&mut log, Class::P1).unwrap();
     assert_eq!(d.first_seq, 3);
-    assert!(!log.undeclared().is_empty(), "C's loss is noted");
     log.mark_sent(Class::P1, d.end_seq()).unwrap();
-    rec.tick(2, &mut log, &mut sealed).unwrap();
     log.ack(Class::P1, 4, 4).unwrap();
     assert!(
         is_declared(&log, Class::P1, 2),
@@ -780,18 +783,18 @@ fn rot_found_in_a_full_store_is_declared_by_evicting_rather_than_left_blocking_t
     assert_eq!(log.used(), 1_000);
     log.storage_mut()
         .corrupt(Class::P0, (HEADER_LEN + 10) as u64);
-    let frame = peek(&mut log, Class::P0).unwrap();
-    assert_eq!(frame.first_seq, 1);
+    assert_eq!(peek(&mut log, Class::P0), None);
     assert_eq!(log.undeclared().len(), 1);
 
     // There is no room for the declaration above the part of the reserve kept for evictions,
-    // so it goes out with one, and the trim is no longer held at the rot.
+    // so it goes out with one, and neither upload nor trim is held at the rot any longer.
     let mut rec = eager(1);
     let mut sealed = Vec::new();
     rec.tick(1, &mut log, &mut sealed).unwrap();
     assert_eq!(sealed.len(), 1);
     assert!(log.undeclared().is_empty());
     assert!(is_declared(&log, Class::P0, 0));
+    assert!(peek(&mut log, Class::P0).is_some(), "the upload goes on");
     let first = log.first_retained_seq(Class::P0).unwrap();
     for seq in 0..first {
         assert!(
@@ -1080,9 +1083,12 @@ fn a_rot_met_twice_is_noted_once() {
         .corrupt(Class::P1, at(1, 100) + HEADER_LEN as u64 + 10);
     let first = peek(&mut log, Class::P1).unwrap();
     log.mark_sent(Class::P1, first.end_seq()).unwrap();
-    // The cursor stays where it is, so the next read meets the same rotted frame again.
-    assert_eq!(peek(&mut log, Class::P1).unwrap().first_seq, 2);
-    assert_eq!(peek(&mut log, Class::P1).unwrap().first_seq, 2);
+    assert_eq!(peek(&mut log, Class::P1), None);
+    // What is asked for again leads to the same rotted frame again.
+    log.rewind(Class::P1, 0).unwrap();
+    assert_eq!(peek(&mut log, Class::P1).unwrap().first_seq, 0);
+    log.mark_sent(Class::P1, first.end_seq()).unwrap();
+    assert_eq!(peek(&mut log, Class::P1), None);
     assert_eq!(log.undeclared(), [range(Class::P1, 1, 1)]);
 }
 

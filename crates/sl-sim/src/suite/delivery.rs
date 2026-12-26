@@ -548,6 +548,74 @@ pub fn the_upload_goes_on_once_a_loss_is_declared<S: NewServer>() {
     }
 }
 
+pub fn a_loss_holds_no_class_past_the_end_of_a_session_or_a_restart<S: NewServer>() {
+    #[derive(Clone, Copy, Debug)]
+    enum Then {
+        Cut,
+        Stop,
+        PowerCut,
+    }
+    // The damage stays. The upload finds it as the session ends, or it is there before the boot.
+    for class in Class::ALL {
+        for (header, found) in [(false, false), (false, true), (true, false), (true, true)] {
+            for then in [Then::Cut, Then::Stop, Then::PowerCut] {
+                let what = format!("{class:?}, header {header}, found {found}, {then:?}");
+                let mut w = World::<S>::new(1, ROOMY);
+                let id = w.boats[0].device_id;
+                w.boats[0].run(60);
+                w.boats[0].flush();
+                let records = w.boats[0].log().read_all(class).unwrap();
+                let damaged = &records[2];
+                let at = if header {
+                    damaged.offset + 20
+                } else {
+                    (damaged.offset + damaged.next_offset) / 2
+                };
+                let storage = w.boats[0].log_mut().storage_mut();
+                storage.corrupt(class, at);
+                // A header that one bit of rot hit is repaired at the next start, two are not.
+                storage.corrupt(class, at + 1);
+                if found {
+                    w.connect(0);
+                    w.send_now(0);
+                    assert_eq!(w.boats[0].log().undeclared().len(), 1, "{what}");
+                    w.disconnect(0);
+                }
+                match then {
+                    Then::Cut => {}
+                    Then::Stop => {
+                        w.boats[0].flush();
+                        w.boats[0].reboot();
+                    }
+                    Then::PowerCut => w.boats[0].reboot(),
+                }
+                w.connect(0);
+                w.send_now(0);
+                w.boats[0].run(1);
+                w.settle();
+
+                assert!(w.boats[0].log().undeclared().is_empty(), "{what}");
+                assert_eq!(
+                    w.boats[0].log().storage().used(),
+                    0,
+                    "{what}: all of it went"
+                );
+                let mut made = w.boats[0].truth[class.index()].clone();
+                made.retain(|hash| *hash != damaged.header.hash);
+                assert_eq!(w.server.stored_hashes(&id, class), made, "{what}");
+                let stored = w.server.stored(&id, Class::P0);
+                let mut gaps = stored.iter().flat_map(|b| &b.block.gaps);
+                let named = gaps.any(|gap| {
+                    gap.lost_class == class as u8
+                        && gap.lost_first_seq <= damaged.header.first_seq
+                        && damaged.header.end_seq() <= gap.lost_first_seq + gap.lost_records
+                });
+                assert!(named, "{what}");
+            }
+        }
+    }
+}
+
 pub fn a_rotted_newest_record_after_upload_costs_nothing<S: NewServer>() {
     let mut w = World::<S>::new(1, ROOMY);
     let id = w.boats[0].device_id;

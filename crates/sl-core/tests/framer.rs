@@ -447,8 +447,8 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(48))]
 
     /// Every intact record comes out once, in order, in a frame that opens; every other is noted
-    /// as lost. A frame never hides that something is missing, and none goes past a record that
-    /// only `seal` can tell is lost before a gap declares it.
+    /// as lost. A frame never hides that something is missing, and none goes past a loss before a
+    /// gap declares it.
     #[test]
     fn whatever_the_log_holds_every_unsent_record_goes_or_is_noted(
         classes in [puts(), puts(), puts()],
@@ -504,16 +504,8 @@ proptest! {
                     }
                     continue;
                 };
-                let undeclared = log.undeclared();
-                for (w, p) in written.iter().zip(&classes[class.index()]) {
-                    let range = LostRange {
-                        class,
-                        first_seq: w.header.first_seq,
-                        count: w.header.count.into(),
-                    };
-                    if matches!(p.rot, Some((Rot::Garbage, _))) && undeclared.contains(&range) {
-                        prop_assert!(built.end_seq <= range.first_seq, "past {range:?}");
-                    }
+                for loss in log.undeclared().iter().filter(|loss| loss.class == class) {
+                    prop_assert!(built.end_seq <= loss.first_seq, "past {loss:?}");
                 }
                 frames += 1;
                 prop_assert!(frames <= written.len(), "more frames than records");
@@ -631,16 +623,20 @@ const REFUSED: [(&str, Spoil); 3] = [
 ];
 
 #[test]
-fn a_block_that_is_not_the_one_hashed_does_not_hold_the_upload() {
-    // `open` finds it again, as it does any rot, so nothing waits for its gap.
+fn a_block_that_is_not_the_one_hashed_holds_the_upload_until_a_gap_declares_it() {
+    // As any rot does: a read that goes right after a restart would hide it.
     let class = Class::P1;
-    let sent: [&[&[u64]]; 3] = [&[&[1, 2]], &[&[0], &[2]], &[&[0, 1]]];
-    for (bad, sent) in (0u64..).zip(sent) {
+    let before: [&[&[u64]]; 3] = [&[], &[&[0]], &[&[0, 1]]];
+    let after: [&[&[u64]]; 3] = [&[&[1, 2]], &[&[2]], &[]];
+    for bad in 0..3 {
         let mut log = mem_log();
         let written: Vec<Written> = (0..3).map(|_| write(&mut log, class, 1)).collect();
-        swap_block(&mut log, class, &written[bad as usize]);
-        assert_eq!(send_all(&mut log, class), sent, "record {bad}");
-        assert_eq!(log.undeclared(), [lost(class, bad)], "record {bad}");
+        swap_block(&mut log, class, &written[bad]);
+        assert_eq!(send_all(&mut log, class), before[bad], "record {bad}");
+        let loss = lost(class, bad as u64);
+        assert_eq!(log.undeclared(), [loss], "record {bad}");
+        log.release(loss);
+        assert_eq!(send_all(&mut log, class), after[bad], "record {bad}");
     }
 }
 
@@ -732,7 +728,7 @@ fn refused_records_are_noted_a_frame_at_a_time() {
 }
 
 #[test]
-fn rot_before_a_refused_record_is_passed_and_the_record_holds() {
+fn rot_before_a_refused_record_holds_too() {
     let class = Class::P1;
     for rot in [Rot::Block(3), Rot::Header] {
         let mut log = mem_log();
@@ -740,13 +736,11 @@ fn rot_before_a_refused_record_is_passed_and_the_record_holds() {
         damage(&mut log, class, &written[0], rot);
         damage(&mut log, class, &written[1], Rot::Garbage);
         assert!(send_all(&mut log, class).is_empty(), "{rot:?}");
-        assert_eq!(
-            log.undeclared(),
-            [lost(class, 0), lost(class, 1)],
-            "{rot:?}"
-        );
+        // No frame is planned behind it yet, so the refused record is met after its gap.
+        assert_eq!(log.undeclared(), [lost(class, 0)], "{rot:?}");
         log.release(lost(class, 0));
         assert!(send_all(&mut log, class).is_empty(), "{rot:?}");
+        assert_eq!(log.undeclared(), [lost(class, 1)], "{rot:?}");
         log.release(lost(class, 1));
         assert_eq!(send_all(&mut log, class), [[2]], "{rot:?}");
     }
@@ -842,33 +836,39 @@ fn a_gap_that_cannot_be_written_keeps_the_hold_until_it_can() {
 /// The classes above go on, and their trims make the room.
 #[test]
 fn a_full_store_does_not_keep_a_class_held_for_ever() {
-    let mut log = DurableLog::open(MemStorage::new(20_000)).unwrap().0;
-    let written: Vec<Written> = (0..2).map(|_| write(&mut log, Class::P2, 1)).collect();
-    let (mut rec, mut sealed) = (eager(1), Vec::new());
-    rec.tick(0, &mut log, &mut sealed).unwrap();
-    // A declaration may fill the store to the last byte, an ordinary record may not.
-    for shape in [Shape::Blob(1_000), Shape::Blob(1)] {
-        loop {
-            let (count, block) = block(1, shape, log.next_seq(Class::P0));
-            if log.append_declaration(1, 0, count, &block).is_err() {
-                break;
+    for rot in [Rot::Garbage, Rot::Block(3), Rot::Header] {
+        let mut log = DurableLog::open(MemStorage::new(20_000)).unwrap().0;
+        let written: Vec<Written> = (0..2).map(|_| write(&mut log, Class::P2, 1)).collect();
+        let (mut rec, mut sealed) = (eager(1), Vec::new());
+        rec.tick(0, &mut log, &mut sealed).unwrap();
+        // A declaration may fill the store to the last byte, an ordinary record may not.
+        for shape in [Shape::Blob(1_000), Shape::Blob(1)] {
+            loop {
+                let (count, block) = block(1, shape, log.next_seq(Class::P0));
+                if log.append_declaration(1, 0, count, &block).is_err() {
+                    break;
+                }
             }
         }
+        damage(&mut log, Class::P2, &written[0], rot);
+        assert!(send_all(&mut log, Class::P2).is_empty());
+        let loss = lost(Class::P2, 0);
+        for t in 1..4 {
+            rec.tick(t, &mut log, &mut sealed).unwrap();
+            assert_eq!(
+                log.undeclared(),
+                [loss],
+                "{rot:?}, tick {t}: there was room"
+            );
+            assert!(send_all(&mut log, Class::P2).is_empty(), "tick {t}");
+        }
+        let (sent, mark) = send_as_far(&mut log, Class::P0);
+        assert_eq!(mark, log.next_seq(Class::P0), "{sent:?}");
+        log.ack(Class::P0, mark, mark).unwrap();
+        rec.tick(4, &mut log, &mut sealed).unwrap();
+        assert!(is_declared(&log, Class::P2, 0));
+        assert_eq!(send_all(&mut log, Class::P2), [[1]]);
     }
-    damage(&mut log, Class::P2, &written[0], Rot::Garbage);
-    assert!(send_all(&mut log, Class::P2).is_empty());
-    let loss = lost(Class::P2, 0);
-    for t in 1..4 {
-        rec.tick(t, &mut log, &mut sealed).unwrap();
-        assert_eq!(log.undeclared(), [loss], "tick {t}: there was room");
-        assert!(send_all(&mut log, Class::P2).is_empty(), "tick {t}");
-    }
-    let (sent, mark) = send_as_far(&mut log, Class::P0);
-    assert_eq!(mark, log.next_seq(Class::P0), "{sent:?}");
-    log.ack(Class::P0, mark, mark).unwrap();
-    rec.tick(4, &mut log, &mut sealed).unwrap();
-    assert!(is_declared(&log, Class::P2, 0));
-    assert_eq!(send_all(&mut log, Class::P2), [[1]]);
 }
 
 #[test]
