@@ -87,6 +87,8 @@ macro_rules! suite_list {
                 a_full_buffer_gives_up_raw_capture_first_and_says_so,
                 clones_whose_counters_match_but_whose_content_differs_both_arrive,
                 a_hold_applied_while_connected_loses_nothing,
+                a_loss_is_declared_before_the_upload_passes_it,
+                the_upload_goes_on_once_a_loss_is_declared,
                 a_rotted_newest_record_after_upload_costs_nothing,
                 a_boat_within_its_credit_is_never_closed_while_credit_is_on_the_wire,
             }

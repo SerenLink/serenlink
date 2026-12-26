@@ -462,6 +462,92 @@ pub fn a_hold_applied_while_connected_loses_nothing<S: NewServer>() {
     assert_server_matches_boats(&w);
 }
 
+pub fn a_loss_is_declared_before_the_upload_passes_it<S: NewServer>() {
+    // A record reads badly while the upload runs, the power goes before the recorder's next
+    // tick, and the record reads well again. Whatever the device made durable is then with the
+    // server or named in a gap there.
+    for class in Class::ALL {
+        for (header, newest) in [(false, false), (true, false), (false, true), (true, true)] {
+            let what = format!("{class:?}, header {header}, newest {newest}");
+            let mut w = World::<S>::new(1, ROOMY);
+            let id = w.boats[0].device_id;
+            w.boats[0].run(60);
+            w.boats[0].flush();
+            let records = w.boats[0].log().read_all(class).unwrap();
+            let damaged = &records[if newest { records.len() - 1 } else { 3 }];
+            let at = if header {
+                damaged.offset + 20
+            } else {
+                (damaged.offset + damaged.next_offset) / 2
+            };
+            w.boats[0].log_mut().storage_mut().corrupt(class, at);
+
+            w.connect(0);
+            w.send_now(0);
+            w.backup();
+            let undeclared = w.boats[0].log().undeclared();
+            assert_eq!(undeclared.len(), 1, "{what}");
+            assert!(
+                w.server.committed_next(&id, class) <= damaged.header.first_seq,
+                "{what}: the server has what follows a loss that no gap declares"
+            );
+
+            w.boats[0].log_mut().storage_mut().corrupt(class, at);
+            w.boats[0].reboot();
+            w.settle();
+            assert_server_matches_boats(&w);
+            assert!(w.server.alerts().is_empty(), "{what}");
+        }
+    }
+}
+
+pub fn the_upload_goes_on_once_a_loss_is_declared<S: NewServer>() {
+    // The damage stays. Each loss waits for one tick and no longer, and everything else arrives.
+    for class in Class::ALL {
+        let mut w = World::<S>::new(1, ROOMY);
+        let id = w.boats[0].device_id;
+        w.boats[0].run(600);
+        w.boats[0].flush();
+        let records = w.boats[0].log().read_all(class).unwrap();
+        let mut lost = Vec::new();
+        for (n, record) in records.iter().enumerate().skip(1).step_by(3) {
+            // In the header, or in the block behind it.
+            let at = if n % 2 == 0 { 20 } else { 110 };
+            let storage = w.boats[0].log_mut().storage_mut();
+            storage.corrupt(class, record.offset + at);
+            lost.push(record.header);
+        }
+        assert!(lost.len() > 10);
+
+        w.connect(0);
+        for _ in 0..lost.len() {
+            w.boats[0].run(1);
+            w.send_now(0);
+        }
+        w.backup();
+        assert!(w.boats[0].log().undeclared().is_empty(), "{class:?}");
+        assert!(
+            w.server.committed_next(&id, class) >= records.last().unwrap().end_seq(),
+            "{class:?}"
+        );
+        let stored = w.server.stored(&id, Class::P0);
+        let gaps = stored.iter().flat_map(|b| &b.block.gaps);
+        let gaps: Vec<_> = gaps.filter(|g| g.lost_class == class as u8).collect();
+        for header in &lost {
+            let named = gaps.iter().any(|gap| {
+                gap.lost_first_seq <= header.first_seq
+                    && header.end_seq() <= gap.lost_first_seq + gap.lost_records
+            });
+            assert!(named, "{class:?} {}", header.first_seq);
+        }
+        let stored = w.server.stored_hashes(&id, class);
+        for record in &records {
+            let sent = stored.contains(&record.header.hash);
+            assert!(sent != lost.contains(&record.header), "{class:?}");
+        }
+    }
+}
+
 pub fn a_rotted_newest_record_after_upload_costs_nothing<S: NewServer>() {
     let mut w = World::<S>::new(1, ROOMY);
     let id = w.boats[0].device_id;
