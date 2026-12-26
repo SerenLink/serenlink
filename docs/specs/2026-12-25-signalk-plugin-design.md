@@ -1,6 +1,6 @@
 # SignalK plugin: design (M2, slice C)
 
-Status: **draft**, for the owner. Owner-gated. Follows
+Status: **accepted** by the owner on 2026-12-26. Owner-gated. Follows
 `docs/specs/2026-12-22-device-engine-and-protocol-2-design.md`, which left the recording policy and
 the plugin's shell to this slice.
 
@@ -30,8 +30,7 @@ disk fills, every record the plugin made durable has arrived once, and every los
 
 ## 2. Choices for the owner
 
-The owner accepted C1 and C2 as recommended on 2026-12-25. C3 to C5 are open; the rest of this
-document assumes their recommendations.
+The owner accepted all five as recommended: C1 and C2 on 2026-12-25, C3 to C5 on 2026-12-26.
 
 | # | Choice | Recommendation |
 | --- | --- | --- |
@@ -69,8 +68,11 @@ Checked in SignalK's source on 2026-12-25 (main at `57e9dc50`; latest release 2.
 | `delta` | JSON to updates of the own vessel: path, source, value, time | |
 | `policy` | class and rate for a path; what is dropped | |
 | `signals` | local ids and definitions; the source in force on a path | `sl-proto` |
+| `intake` | which value is recorded when: rates, last values, time anchors | `delta`, `policy`, `signals` |
+| `settings` | the three fields of section 9 | |
 | `files` | the engine's `Storage` on WASI files | `sl-core` |
 | `identity` | device seed, device id, boot id | |
+| `sink` | the trust store the server sends | `sl-core` |
 | `net` | TCP, TLS and WebSocket as one state machine without waiting | `host`, rustls |
 | `shell` | the plugin's exports; joins the others and the engine | all |
 
@@ -107,7 +109,7 @@ The first row that matches decides.
 | `navigation.position` | P0 | 1 s |
 | `navigation.datetime` | not recorded; a time anchor (section 6) | |
 | totals and counters another path repeats, satellite lists, raw diagnostics | dropped | |
-| modes, names, states, gear, charge, yields, route and next point, steering | P0 | 5 s |
+| modes, names, states, gear, charge, yields, which route and point is next, steering | P0 | 5 s |
 | current, power, voltage, temperature; the rest of `environment`, `navigation`, `propulsion`, `tanks` | P1 | 2 s |
 | any other path | P1 | 10 s; numbers and booleans only (C1) |
 
@@ -128,6 +130,11 @@ structures are counted and dropped. The status names how many paths were dropped
 says which.
 
 At most 2,000 signals are recorded in one boot. Further ones are dropped and counted.
+
+The plugin adds one signal of its own: each start records the plugin's version, as
+`serenlink.plugin.version` in P0, and makes it durable at once. The engine declares an outage from
+the newest record it finds. Without this one, what the very first start lost before its first
+seal would be declared nowhere.
 
 ### 5.4 Values
 
@@ -205,11 +212,12 @@ seals what was open as of the earlier time.
 
 ## 9. Setup and status
 
-The configuration has three fields: the server's hostname, the device id, and the log's size
-limit. On its first start the plugin makes its seed and shows the public key in the status line.
-The operator registers it and gives back the device id. Recording starts at once, before that:
-nothing is lost while the device waits to be registered. The log is kept when the device id
-arrives, since its blocks do not name a device: only `Hello` and the frames made for sending do.
+The configuration has three fields: the server's hostname (with `:port` if it is not 443), the
+device id, and the log's size limit. SignalK leaves a new plugin switched off until the user
+switches it on. On its first start the plugin makes its seed and shows the public key in the status
+line. The operator registers it and gives back the device id. Recording starts at once, before that:
+nothing is lost while the device waits to be registered. The log is kept when the device id arrives,
+since its blocks do not name a device: only `Hello` and the frames made for sending do.
 
 The hardware id is `signalk-wasm`. The control lane is on, for the trust store. A plugin is offered
 no firmware. If the server speaks only newer protocols, the status asks the owner to update the
