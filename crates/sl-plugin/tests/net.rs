@@ -65,6 +65,7 @@ impl Boat {
 #[test]
 fn a_session_opens_within_the_servers_ten_seconds() {
     // The gateway gives 10 s from accepting the connection to its Welcome.
+    // Between two polls, each delta moves it on.
     for (delay_ms, split, deltas) in [
         (0, 0, 0),
         (50, 0, 0),
@@ -78,7 +79,12 @@ fn a_session_opens_within_the_servers_ten_seconds() {
         assert!(b.until_active(60, deltas).is_some());
         let took = b.world.openings[0];
         println!("{delay_ms} ms one way, {deltas} deltas a second: {took} ms");
-        assert!(took < 9_000, "{delay_ms} {deltas} {took}");
+        let limit = if (delay_ms, deltas) == (50, 10) {
+            2_000
+        } else {
+            9_000
+        };
+        assert!(took < limit, "{delay_ms} {deltas} {took}");
         assert_eq!(b.world.attempts.len(), 1);
     }
 }

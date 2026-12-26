@@ -7,6 +7,12 @@
 //! `files` is the engine's storage in the plugin's folder, and `identity` keeps the device's key, its
 //! id and the count of its boots beside it. `sink` holds a trust store while it is downloaded.
 //!
+//! `net` is the connection, TCP to WebSocket in one state machine, over the sockets that `host` asks
+//! SignalK for. `hybrid` is its post-quantum key exchange.
+//!
+//! `shell` puts the engine, `intake` and `net` together. Its `Slot` holds the shell between
+//! SignalK's calls: a call that panics leaves none, and the next one opens a new boot from disk.
+//!
 //! SignalK calls the plugin on its main thread, so nothing here waits: a call does what can be
 //! done now.
 pub mod delta;
