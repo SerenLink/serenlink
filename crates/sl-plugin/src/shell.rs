@@ -323,7 +323,7 @@ impl Shell {
             }
         }
         if self.engine.phase().is_open() {
-            net.settled();
+            net.let_in(now_ms);
             self.last_closed = None;
             if let Some(id) = self.device_id.filter(|_| !self.device_id_kept) {
                 match self.home.set_device_id(id) {

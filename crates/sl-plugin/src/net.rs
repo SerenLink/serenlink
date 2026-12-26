@@ -3,6 +3,7 @@
 use std::io::{self, Read, Write};
 use std::sync::Arc;
 
+use rustls::client::Resumption;
 use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{ClientConfig, ClientConnection, RootCertStore};
 use sl_proto::frame::MAX_FRAME_BYTES;
@@ -23,8 +24,15 @@ const CHUNK: usize = 256 * 1024;
 const STEP_BYTES: usize = 1024 * 1024;
 /// How long a connection is silent before it counts as dead. The server pings every 30 s.
 const SILENT_MS: u64 = 90_000;
-/// How long the way to an open WebSocket may take.
+/// How long the way from the first try to an open session may take. A server that answers pings
+/// but not the Hello would otherwise hold the device for good.
 const OPEN_MS: u64 = 60_000;
+/// How long a session lasts before the next wait is short again. A server that lets the device in
+/// and then fails on what it is sent would otherwise be asked again every second.
+const SETTLED_MS: u64 = 60_000;
+/// Longest text that says why a connection ended. Part of it can be the other side's words, such
+/// as the names in its certificate.
+const WHY_CHARS: usize = 200;
 /// RFC 9266: `tls-exporter`.
 const BINDING_LABEL: &[u8] = b"EXPORTER-Channel-Binding";
 const FIRST_RETRY_MS: u64 = 1_000;
@@ -45,10 +53,12 @@ pub fn tls_config(extra: Option<&[u8]>) -> Result<Arc<ClientConfig>, rustls::Err
         kx_groups: vec![&X25519MLKEM768, rustls::crypto::ring::kx_group::X25519],
         ..ring
     };
-    let config = ClientConfig::builder_with_provider(Arc::new(provider))
+    let mut config = ClientConfig::builder_with_provider(Arc::new(provider))
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_root_certificates(roots)
         .with_no_client_auth();
+    // A resumed session shows no certificate, so one that has expired since would pass.
+    config.resumption = Resumption::disabled();
     Ok(Arc::new(config))
 }
 
@@ -57,7 +67,7 @@ pub enum Event {
     /// The WebSocket is open. The value binds what the device signs to this connection.
     Opened([u8; 32]),
     Message(Vec<u8>),
-    /// The connection is gone; the next attempt comes by itself.
+    /// The connection is gone; the next attempt comes by itself. The text is short, on one line.
     Closed(String),
 }
 
@@ -99,6 +109,8 @@ enum State {
     Waiting {
         until_ms: u64,
     },
+    /// The host gave no socket.
+    Refused,
     Connecting {
         socket: Socket,
         since_ms: u64,
@@ -118,6 +130,8 @@ pub struct Net {
     name: ServerName<'static>,
     state: State,
     heard_ms: u64,
+    /// When the server let the device in on this connection.
+    let_in_ms: Option<u64>,
     retry_ms: u64,
     chunk: Vec<u8>,
 }
@@ -132,6 +146,7 @@ impl Net {
             name: ServerName::try_from(hostname.to_string()).ok()?,
             state: State::Waiting { until_ms: 0 },
             heard_ms: 0,
+            let_in_ms: None,
             retry_ms: FIRST_RETRY_MS,
             chunk: vec![0; CHUNK],
         })
@@ -152,9 +167,21 @@ impl Net {
         !matches!(self.state, State::Waiting { .. }) && !self.is_open()
     }
 
-    /// The server has let this device in: the next failure starts again with a short wait.
-    pub fn settled(&mut self) {
-        self.retry_ms = FIRST_RETRY_MS;
+    /// The session on this connection is open. To be called again as long as it is: after
+    /// `SETTLED_MS`, the next failure starts again with a short wait.
+    pub fn let_in(&mut self, now_ms: u64) {
+        let since_ms = *self.let_in_ms.get_or_insert(now_ms);
+        if now_ms.saturating_sub(since_ms) >= SETTLED_MS {
+            self.retry_ms = FIRST_RETRY_MS;
+        }
+    }
+
+    /// The host's socket, if there is one.
+    pub fn socket(&self) -> Option<Socket> {
+        match &self.state {
+            State::Waiting { .. } | State::Refused => None,
+            State::Connecting { socket, .. } | State::Up { socket, .. } => Some(*socket),
+        }
     }
 
     /// Do what can be done now. `random` is any number: the share of the wait that differs
@@ -163,7 +190,7 @@ impl Net {
         let mut events = Vec::new();
         if let Err(why) = self.advance(host, now_ms, &mut events) {
             self.close(host, now_ms, random);
-            events.push(Event::Closed(why));
+            events.push(Event::Closed(clip(&why, WHY_CHARS)));
         }
         events
     }
@@ -184,10 +211,13 @@ impl Net {
 
     /// Let the connection go and wait before the next, half the wait of it at random.
     pub fn close(&mut self, host: &mut impl Host, now_ms: u64, random: u32) {
-        match &self.state {
-            State::Waiting { .. } => return,
-            State::Connecting { socket, .. } | State::Up { socket, .. } => host.close(*socket),
+        if matches!(self.state, State::Waiting { .. }) {
+            return;
         }
+        if let Some(socket) = self.socket() {
+            host.close(socket);
+        }
+        self.let_in_ms = None;
         let half = self.retry_ms / 2;
         let wait_ms = half + u64::from(random) * half / u64::from(u32::MAX);
         self.state = State::Waiting {
@@ -206,11 +236,8 @@ impl Net {
             State::Waiting { until_ms } => {
                 if now_ms >= *until_ms {
                     let Some(socket) = host.connect(&self.hostname, self.port) else {
-                        // As a connection that failed, so that the wait grows.
-                        self.state = State::Connecting {
-                            socket: -1,
-                            since_ms: now_ms,
-                        };
+                        // Not still waiting, so that `close` makes the wait grow.
+                        self.state = State::Refused;
                         return Err("SignalK gives no socket".into());
                     };
                     self.state = State::Connecting {
@@ -243,6 +270,7 @@ impl Net {
                     Ok(())
                 }
             },
+            State::Refused => Ok(()),
             State::Up { .. } => self.up(host, now_ms, events),
         }
     }
@@ -294,7 +322,6 @@ impl Net {
         }
         stage = read_plain(stage, self, events)?;
         flush(stage.tls(), host, socket);
-        let open = matches!(stage, Stage::Open(_));
         self.state = State::Up {
             socket,
             since_ms,
@@ -303,7 +330,7 @@ impl Net {
         if ended || connected != Connected::Yes && taken == 0 {
             return Err("the server closed the connection".into());
         }
-        if !open && now_ms.saturating_sub(since_ms) >= OPEN_MS {
+        if self.let_in_ms.is_none() && now_ms.saturating_sub(since_ms) >= OPEN_MS {
             return Err("the server does not answer".into());
         }
         if now_ms.saturating_sub(self.heard_ms) >= SILENT_MS {
@@ -321,6 +348,16 @@ impl Net {
             .into_client_request()
             .map_err(|e| format!("the server's name: {e}"))
     }
+}
+
+/// The start of `text` on one line, for the status and the debug log.
+pub fn clip(text: &str, chars: usize) -> String {
+    let line = |c: char| if c.is_control() { ' ' } else { c };
+    let mut clipped: String = text.chars().take(chars).map(line).collect();
+    if text.chars().nth(chars).is_some() {
+        clipped.push('…');
+    }
+    clipped
 }
 
 /// Take the decrypted bytes as far as they go.

@@ -19,7 +19,7 @@ getrandom = "0.4"
 # aws-lc-rs traps in WASM, so `ring`, and ML-KEM from RustCrypto beside it (`hybrid`).
 rustls = { version = "0.23.48", default-features = false, features = ["ring", "std"] }
 ring = "0.17"
-ml-kem = { version = "0.3.4", features = ["getrandom"] }
+ml-kem = "0.3.4"
 webpki-roots = "1"
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 

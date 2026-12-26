@@ -7,6 +7,7 @@ use sl_plugin::identity::Home;
 use sl_plugin::settings::Settings;
 use sl_plugin::shell::Shell;
 use sl_proto::ids::Class;
+use tungstenite::Message;
 use world::*;
 
 struct Boat {
@@ -105,6 +106,7 @@ fn it_answers_pings_and_leaves_a_silent_server() {
         b.second(0);
     }
     assert_eq!(b.world.attempts.len(), 1, "a quiet connection stays");
+    assert_eq!(b.world.pongs, 10);
     b.world.silent = true;
     let from = b.world.now_ms;
     while b.world.attempts.len() == 1 {
@@ -134,8 +136,113 @@ fn the_wait_between_attempts_grows_to_five_minutes_and_starts_again() {
     assert!(waits.iter().rev().take(3).all(|w| *w >= 150_000));
     b.world.down = false;
     b.until_active(310, 0).unwrap();
+    for _ in 0..61 {
+        b.second(0);
+    }
     b.world.cut();
     assert!(b.until_active(12, 0).is_some());
+}
+
+#[test]
+fn a_server_that_lets_in_and_closes_is_not_asked_every_second() {
+    let mut b = boat(8);
+    for _ in 0..3_600 {
+        b.second(0);
+        if b.shell.engine().phase() == Phase::Active {
+            b.world.cut();
+        }
+    }
+    let waits: Vec<u64> = b.world.attempts.windows(2).map(|w| w[1] - w[0]).collect();
+    println!("waits {waits:?}");
+    assert!(waits.len() <= 30, "{}", waits.len());
+    assert!(waits.iter().rev().take(3).all(|w| *w >= 150_000));
+}
+
+#[test]
+fn a_server_that_answers_pings_and_nothing_else_is_left() {
+    let mut b = boat(9);
+    b.world.mute = true;
+    for i in 0..70 {
+        if i % 10 == 0 {
+            b.world.ping();
+        }
+        b.second(0);
+    }
+    assert!(b.world.pongs >= 5, "{}", b.world.pongs);
+    assert!(b.world.attempts.len() >= 2);
+    let status = b.world.status();
+    assert!(
+        status.contains("last: the server does not answer"),
+        "{status}"
+    );
+}
+
+#[test]
+fn a_certificate_must_fit_the_name_and_the_time() {
+    for (shown, why) in [
+        (Shown::OtherNames, "not valid for name"),
+        (Shown::Expired, "expired"),
+        (Shown::NotYetValid, "not valid yet"),
+    ] {
+        let mut b = boat(10);
+        b.world.shown = shown;
+        assert!(b.until_active(60, 0).is_none());
+        let status = b.world.status().to_string();
+        assert!(
+            status.contains("last: TLS: ") && status.contains(why),
+            "{status}"
+        );
+        // The names in a certificate are the other side's words.
+        assert!(status.len() < 400, "{} bytes: {status}", status.len());
+        assert!(b.world.debugs.iter().all(|d| d.len() < 400));
+        assert!(b.world.groups().is_empty());
+        // The next connection may find it put right.
+        b.world.shown = Shown::Good;
+        assert!(b.until_active(310, 0).is_some());
+    }
+}
+
+#[test]
+fn every_connection_checks_the_certificate() {
+    let mut b = boat(11);
+    for _ in 0..3 {
+        b.until_active(60, 0).unwrap();
+        b.second(0);
+        b.world.cut();
+        b.second(0);
+    }
+    assert_eq!(b.world.handshakes.len(), 3);
+    // A resumed session shows none.
+    let resumed = |k: &rustls::HandshakeKind| *k == rustls::HandshakeKind::Resumed;
+    assert!(!b.world.handshakes.iter().any(resumed));
+}
+
+#[test]
+fn what_the_protocol_has_not_ends_the_connection() {
+    let long = vec![0; sl_plugin::net::MESSAGE_MAX + 1];
+    for (message, why) in [
+        (Message::text("hello"), "the server sent text"),
+        (Message::binary(long), "Message too long"),
+        (Message::binary(vec![0xff; 9]), "cannot be read"),
+        (Message::Close(None), "the server closed the connection"),
+    ] {
+        for split in [0, 1_400] {
+            let mut b = boat(12);
+            b.until_active(60, 0).unwrap();
+            b.world.split = split;
+            b.world.say(&message);
+            for _ in 0..5 {
+                b.second(0);
+            }
+            let left = |d: &String| d.starts_with("disconnected: ") && d.contains(why);
+            assert!(
+                b.world.debugs.iter().any(left),
+                "{why}: {:?}",
+                b.world.debugs
+            );
+            assert!(b.until_active(60, 0).is_some());
+        }
+    }
 }
 
 #[test]
