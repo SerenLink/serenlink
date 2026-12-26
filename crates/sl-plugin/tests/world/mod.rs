@@ -29,13 +29,28 @@ pub const HOSTNAME: &str = "ingest.example.com";
 pub const DEVICE: [u8; 16] = [0xd1; 16];
 /// The computer's clock when `now_ms` is 0.
 pub const UTC_MS: u64 = 1_800_000_000_000;
+/// Most bytes that Node reads from a socket at once.
+const NODE_CHUNK: usize = 64 * 1024;
 const GRANT: [u64; 3] = [4 << 20; 3];
+
+/// Which certificate the server shows. All are signed by the development root.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Shown {
+    Good,
+    /// For many other names, all of them long.
+    OtherNames,
+    Expired,
+    NotYetValid,
+}
 
 struct Certs {
     root: &'static [u8],
     server: Arc<ServerConfig>,
     /// The same without the hybrid key exchange.
     classic: Arc<ServerConfig>,
+    other_names: Arc<ServerConfig>,
+    expired: Arc<ServerConfig>,
+    not_yet_valid: Arc<ServerConfig>,
 }
 
 fn certs() -> &'static Certs {
@@ -47,29 +62,39 @@ fn certs() -> &'static Certs {
         ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         let root = ca.self_signed(&ca_key).unwrap();
         let issuer = Issuer::new(ca, ca_key);
-        let key = KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
-        let leaf = CertificateParams::new(vec![HOSTNAME.into()]).unwrap();
-        let leaf = leaf.signed_by(&key, &issuer).unwrap();
-        let chain = vec![CertificateDer::from(leaf.der().to_vec())];
-        let key = PrivateKeyDer::try_from(key.serialize_der()).unwrap();
-        let config = |provider: CryptoProvider| {
+        let config = |provider: CryptoProvider, leaf: CertificateParams| {
+            let key = KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
+            let leaf = leaf.signed_by(&key, &issuer).unwrap();
+            let chain = vec![CertificateDer::from(leaf.der().to_vec())];
+            let key = PrivateKeyDer::try_from(key.serialize_der()).unwrap();
             let config = ServerConfig::builder_with_provider(Arc::new(provider))
                 .with_protocol_versions(&[&rustls::version::TLS13])
                 .unwrap()
                 .with_no_client_auth()
-                .with_single_cert(chain.clone(), key.clone_key())
+                .with_single_cert(chain, key)
                 .unwrap();
             Arc::new(config)
         };
-        let provider = rustls::crypto::aws_lc_rs::default_provider();
+        let leaf = |names: Vec<String>, from: i32, to: i32| {
+            let mut leaf = CertificateParams::new(names).unwrap();
+            leaf.not_before = rcgen::date_time_ymd(from, 1, 1);
+            leaf.not_after = rcgen::date_time_ymd(to, 1, 1);
+            leaf
+        };
+        let good = || leaf(vec![HOSTNAME.into()], 2000, 4000);
+        let others = (0..50).map(|i| format!("{}.{i}.example.com", "a".repeat(60)));
+        let provider = rustls::crypto::aws_lc_rs::default_provider;
         let classic = CryptoProvider {
             kx_groups: vec![rustls::crypto::aws_lc_rs::kx_group::X25519],
-            ..provider.clone()
+            ..provider()
         };
         Certs {
             root: Box::leak(root.der().to_vec().into_boxed_slice()),
-            server: config(provider),
-            classic: config(classic),
+            server: config(provider(), good()),
+            classic: config(classic, good()),
+            other_names: config(provider(), leaf(others.collect(), 2000, 4000)),
+            expired: config(provider(), leaf(vec![HOSTNAME.into()], 2000, 2001)),
+            not_yet_valid: config(provider(), leaf(vec![HOSTNAME.into()], 3999, 4000)),
         }
     })
 }
@@ -151,14 +176,21 @@ pub struct World {
     pub rng: SmallRng,
     /// One way.
     pub delay_ms: u64,
-    /// Largest piece the server's bytes come in; 0: whole.
+    /// Largest piece the server's bytes come in; 0: as large as Node's.
     pub split: usize,
     /// New connections fail.
     pub down: bool,
     /// The server accepts, and says nothing more.
     pub silent: bool,
+    /// The server opens the WebSocket and answers pings, and never a message.
+    pub mute: bool,
     /// New connections get only X25519.
     pub classic: bool,
+    /// The certificate that new connections get.
+    pub shown: Shown,
+    /// How each TLS handshake went that came to its end.
+    pub handshakes: Vec<rustls::HandshakeKind>,
+    pub pongs: usize,
     pub paths: BTreeMap<String, String>,
     pub statuses: Vec<String>,
     pub errors: Vec<String>,
@@ -189,7 +221,11 @@ impl World {
             split: 0,
             down: false,
             silent: false,
+            mute: false,
             classic: false,
+            shown: Shown::Good,
+            handshakes: Vec::new(),
+            pongs: 0,
             paths: [("uuid".into(), "\"urn:mrn:signalk:uuid:own\"".into())].into(),
             statuses: Vec::new(),
             errors: Vec::new(),
@@ -270,9 +306,15 @@ impl World {
     }
 
     pub fn ping(&mut self) {
+        self.say(&Message::Ping(vec![7; 4].into()));
+    }
+
+    /// Send a WebSocket message on every open connection.
+    pub fn say(&mut self, message: &Message) {
         for conn in self.conns.values_mut() {
             if let Stage::Open(ws, _) = &mut conn.stage {
-                ws.send(Message::Ping(vec![7; 4].into())).unwrap();
+                // Sending a Close gives an error: the connection is then closed.
+                let _ = ws.send(message.clone());
             }
         }
         self.serve();
@@ -291,16 +333,22 @@ impl World {
                 let mut rest = &bytes[..];
                 while open && !rest.is_empty() {
                     let Some(tls) = conn.stage.tls() else { break };
+                    let shaking = tls.is_handshaking();
                     tls.read_tls(&mut rest).unwrap();
                     if let Err(e) = tls.process_new_packets() {
                         self.ends.push(format!("TLS: {e}"));
                         open = false;
+                    }
+                    if shaking && !tls.is_handshaking() {
+                        self.handshakes.extend(tls.handshake_kind());
                     }
                     let before = self.events.len();
                     let (stage, still) = answer(
                         std::mem::replace(&mut conn.stage, Stage::Closed),
                         &mut self.server,
                         &mut self.events,
+                        self.mute,
+                        &mut self.pongs,
                     );
                     let mut new = self.events[before..].iter();
                     if new.any(|e| matches!(e, Event::Welcome { .. })) {
@@ -330,13 +378,11 @@ impl World {
         for (socket, bytes) in out {
             let mut rest = &bytes[..];
             while !rest.is_empty() {
-                let most = if self.split == 0 {
-                    rest.len()
-                } else {
-                    self.split
+                let n = match self.split {
+                    0 => NODE_CHUNK,
+                    most => self.rng.gen_range(1..=most),
                 };
-                let n = self.rng.gen_range(1..=most).min(rest.len());
-                let n = if self.split == 0 { rest.len() } else { n };
+                let n = n.min(rest.len());
                 let conn = self.conns.get_mut(&socket).unwrap();
                 conn.down
                     .push_back((now + self.delay_ms, rest[..n].to_vec()));
@@ -347,7 +393,13 @@ impl World {
 }
 
 /// What the server does with the bytes it has decrypted. False: it closes.
-fn answer(mut stage: Stage, server: &mut RefServer, events: &mut Vec<Event>) -> (Stage, bool) {
+fn answer(
+    mut stage: Stage,
+    server: &mut RefServer,
+    events: &mut Vec<Event>,
+    mute: bool,
+    pongs: &mut usize,
+) -> (Stage, bool) {
     loop {
         stage = match stage {
             Stage::Tls(plain) if plain.0.is_handshaking() => return (Stage::Tls(plain), true),
@@ -362,6 +414,11 @@ fn answer(mut stage: Stage, server: &mut RefServer, events: &mut Vec<Event>) -> 
                 Err(e) => panic!("the plugin's upgrade: {e}"),
             },
             Stage::Open(mut ws, sid) => match ws.read() {
+                Ok(Message::Binary(_)) if mute => Stage::Open(ws, sid),
+                Ok(Message::Pong(_)) => {
+                    *pongs += 1;
+                    Stage::Open(ws, sid)
+                }
                 Ok(Message::Binary(bytes)) => {
                     let message = Envelope::decode(&bytes[..]).unwrap();
                     let was_frame = matches!(message.body, Some(Body::Frame(_)));
@@ -377,10 +434,12 @@ fn answer(mut stage: Stage, server: &mut RefServer, events: &mut Vec<Event>) -> 
                             });
                         }
                     }
+                    let mut closed = reply.close;
                     for m in reply.out {
-                        ws.send(Message::binary(m.encode_to_vec())).unwrap();
+                        // An error: this side has said Close.
+                        closed |= ws.send(Message::binary(m.encode_to_vec())).is_err();
                     }
-                    if reply.close {
+                    if closed {
                         return (Stage::Open(ws, sid), false);
                     }
                     Stage::Open(ws, sid)
@@ -441,12 +500,16 @@ impl Host for World {
         assert_eq!((address, port), (HOSTNAME, 443));
         self.attempts.push(self.now_ms);
         self.next += 1;
-        let config = if self.classic {
-            &certs().classic
-        } else {
-            &certs().server
+        let config = match self.shown {
+            Shown::Good if self.classic => &certs().classic,
+            Shown::Good => &certs().server,
+            Shown::OtherNames => &certs().other_names,
+            Shown::Expired => &certs().expired,
+            Shown::NotYetValid => &certs().not_yet_valid,
         };
-        let tls = ServerConnection::new(config.clone()).unwrap();
+        let mut tls = ServerConnection::new(config.clone()).unwrap();
+        // Or a message of more than 64 KiB would be sent in part.
+        tls.set_buffer_limit(None);
         let conn = Conn {
             stage: Stage::Tls(Plain(tls)),
             since_ms: self.now_ms,
