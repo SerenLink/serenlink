@@ -12,6 +12,41 @@ pub const SILENT_MS: u64 = 60_000;
 /// Longest path and unit, in bytes, that is recorded; SignalK's own are far shorter.
 const MAX_TEXT: usize = 256;
 
+/// How the values of `path` are to be averaged: 359 and 1 degrees make 0, not 180 (spec 5.4). By
+/// the names that SignalK's schema gives in radians. Its widths (`deadZone`) and rates
+/// (`rateOfTurn`) are linear, and so is all that is not a number.
+fn kind(path: &str, value_type: ValueType) -> Kind {
+    if value_type != ValueType::F64 {
+        return Kind::Linear;
+    }
+    match path.rsplit('.').next().unwrap_or(path) {
+        // A propeller's is a length.
+        "pitch" if path.starts_with("propulsion.") => Kind::Linear,
+        // Directions.
+        "headingTrue"
+        | "headingMagnetic"
+        | "headingCompass"
+        | "courseOverGroundTrue"
+        | "courseOverGroundMagnetic"
+        | "bearingTrackTrue"
+        | "bearingTrackMagnetic"
+        | "bearingTrue"
+        | "bearingMagnetic"
+        | "directionTrue"
+        | "directionMagnetic"
+        | "setTrue"
+        | "setMagnetic"
+        | "tackTrue"
+        | "tackMagnetic" => Kind::WrappingAngle,
+        // To either side of a zero.
+        "angleApparent" | "angleTrueGround" | "angleTrueWater" | "windAngleApparent"
+        | "windAngleTrue" | "rudderAngle" | "rudderAngleTarget" | "leewayAngle" | "leeway"
+        | "thrustAngle" | "magneticVariation" | "magneticDeviation" | "targetAngle"
+        | "beatAngle" | "gybeAngle" | "roll" | "pitch" => Kind::SignedAngle,
+        _ => Kind::Linear,
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct Key {
     path: String,
@@ -101,7 +136,7 @@ impl Signals {
             source,
             value_type,
             unit: unit.cloned().unwrap_or_default(),
-            kind: Kind::Linear,
+            kind: kind(path, value_type),
             scale: None,
             heartbeat_ms: DEFAULT_HEARTBEAT_MS,
         });

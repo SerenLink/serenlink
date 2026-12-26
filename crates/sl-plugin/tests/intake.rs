@@ -10,6 +10,7 @@ use sl_plugin::{
 };
 use sl_proto::block::{Define, TimeAnchor};
 use sl_proto::ids::Class;
+use sl_proto::record::Kind;
 use sl_proto::value::Value;
 
 const OWN: &str = "vessels.urn:mrn:signalk:uuid:own";
@@ -21,6 +22,8 @@ struct Seen {
     anchors: Vec<(u64, u64, bool)>,
     /// The unit that each sample's definition gives.
     units: Vec<String>,
+    /// The path and the kind that it gives.
+    kinds: Vec<(String, Kind)>,
 }
 
 impl Out for Seen {
@@ -28,6 +31,7 @@ impl Out for Seen {
         self.samples
             .push((class, d.path.clone(), d.source, force, now_ms, value));
         self.units.push(d.unit.clone());
+        self.kinds.push((d.path.clone(), d.kind));
     }
     fn anchor(&mut self, a: TimeAnchor) {
         self.anchors.push((a.mono_ms, a.utc_ms, a.valid));
@@ -227,6 +231,97 @@ fn a_name_is_recorded_of_equipment_only() {
     assert_eq!(b.of("tanks.fuel.0.name"), [(0, blob("\"Main\""))]);
     assert_eq!(b.of("communication.crew.0.name"), []);
     assert_eq!(b.intake.counts().paths_dropped, 1);
+}
+
+#[test]
+fn each_number_has_the_kind_of_its_path() {
+    let cases: &[(Kind, &[&str])] = &[
+        (
+            Kind::WrappingAngle,
+            &[
+                "navigation.headingTrue",
+                "navigation.headingMagnetic",
+                "navigation.headingCompass",
+                "steering.autopilot.target.headingTrue",
+                "navigation.courseOverGroundTrue",
+                "navigation.courseOverGroundMagnetic",
+                "navigation.courseRhumbline.bearingTrackTrue",
+                "navigation.courseGreatCircle.bearingTrackMagnetic",
+                "navigation.courseRhumbline.nextPoint.bearingTrue",
+                "navigation.courseGreatCircle.nextPoint.bearingMagnetic",
+                "environment.wind.directionTrue",
+                "environment.wind.directionMagnetic",
+                "environment.current.setTrue",
+                "environment.current.setMagnetic",
+                "performance.tackTrue",
+                "performance.tackMagnetic",
+            ],
+        ),
+        (
+            Kind::SignedAngle,
+            &[
+                "environment.wind.angleApparent",
+                "environment.wind.angleTrueGround",
+                "environment.wind.angleTrueWater",
+                "steering.autopilot.target.windAngleApparent",
+                "steering.autopilot.target.windAngleTrue",
+                "steering.rudderAngle",
+                "steering.rudderAngleTarget",
+                "navigation.leewayAngle",
+                "performance.leeway",
+                "propulsion.port.drive.thrustAngle",
+                "navigation.magneticVariation",
+                "navigation.magneticDeviation",
+                "performance.targetAngle",
+                "performance.beatAngle",
+                "performance.gybeAngle",
+                "navigation.attitude.roll",
+                "navigation.attitude.pitch",
+            ],
+        ),
+        (
+            Kind::Linear,
+            &[
+                "navigation.speedOverGround",
+                // Widths and rates, though in radians.
+                "environment.wind.directionChangeAlarm",
+                "steering.autopilot.deadZone",
+                "steering.autopilot.backlash",
+                "navigation.rateOfTurn",
+                // Not the names they look like.
+                "navigation.magneticVariationAgeOfService",
+                "performance.beatAngleVelocityMadeGood",
+                "performance.gybeAngleTargetSpeed",
+                "navigation.headingTrue.max",
+                // The propeller's pitch is a length.
+                "propulsion.port.drive.propeller.pitch",
+            ],
+        ),
+    ];
+    let mut b = Boat::new();
+    for (want, paths) in cases {
+        for path in *paths {
+            b.say(0, "s", path, json!(1));
+            let given = b.seen.kinds.last().unwrap();
+            assert_eq!(given, &((*path).to_string(), *want));
+        }
+    }
+}
+
+#[test]
+fn only_a_number_is_an_angle() {
+    let mut b = Boat::new();
+    let path = "navigation.headingTrue";
+    let at = json!({"latitude": 50.0, "longitude": -4.0});
+    b.say(0, "s", "navigation.position", at);
+    for (now, value) in [(0, json!(1)), (3_000, json!(true)), (6_000, json!("north"))] {
+        b.say(now, "s", path, value);
+    }
+    b.say(9_000, "s", path, Json::Null);
+    b.say(12_000, "s", path, json!(2));
+    let kinds: Vec<Kind> = b.seen.kinds.iter().map(|(_, kind)| *kind).collect();
+    let (line, angle) = (Kind::Linear, Kind::WrappingAngle);
+    assert_eq!(kinds, [line, angle, line, line, line, angle]);
 }
 
 #[test]
