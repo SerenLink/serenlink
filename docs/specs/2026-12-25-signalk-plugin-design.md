@@ -161,6 +161,9 @@ A number's path also decides its signal kind, because the average of 359 and 1 d
 | signed angle: to either side of a zero | wind angles, rudder angles, roll, pitch, leeway, thrust angle, magnetic variation and deviation |
 | linear | every other number |
 
+One path differs from its last part: a propeller's `pitch`, under `propulsion`, is a length in metres,
+so it is linear.
+
 The table in the code lists the exact names, each with a test. A structure has no kind of its own,
 so an attitude that SignalK sends as one value is recorded as its JSON text, marked linear.
 
