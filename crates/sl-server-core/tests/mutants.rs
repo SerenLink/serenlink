@@ -6,7 +6,7 @@
 mod common;
 
 use std::borrow::Cow;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use common::*;
 use sl_proto::artifact::ArtifactKind;
@@ -53,6 +53,12 @@ enum Fault {
     ReleaseTakesEveryClass,
     NoP2Stored,
     NoBackupMarks,
+    /// A backup mark taken for the current epoch, whichever it was sent for.
+    BackupEpochIgnored,
+    /// A new epoch that starts with the backup marks of the one before.
+    BackupMarksOutliveTheirEpoch,
+    /// A retirement of the current epoch, whichever it names.
+    RetiredEpochIgnored,
     NoRestore,
     /// A restore that also takes back a registry change made after the snapshot.
     RegistryRolledBack,
@@ -70,6 +76,8 @@ struct Broken {
     inner: MemStore,
     fault: Fault,
     held: BTreeSet<(DeviceKey, Epoch)>,
+    /// The highest backup marks each device has had, under any epoch.
+    backed_up: BTreeMap<DeviceKey, [u64; 3]>,
     /// DEVICE's state when the snapshot was taken.
     snapshot_state: Option<DeviceState>,
     /// The archive as it stood when a restore left it alone.
@@ -82,6 +90,7 @@ impl Broken {
             inner: MemStore::new(),
             fault,
             held: BTreeSet::new(),
+            backed_up: BTreeMap::new(),
             snapshot_state: None,
             unrestored_archive: None,
         }
@@ -125,6 +134,11 @@ impl Broken {
                 }
                 (CommitKind::SetState { from, .. }, Fault::StateChangeUnchecked, Some(rec)) => {
                     *from = rec.state
+                }
+                (CommitKind::RetireEpoch { epoch }, Fault::RetiredEpochIgnored, Some(rec)) => {
+                    if let Some(now) = rec.epoch {
+                        *epoch = now;
+                    }
                 }
                 _ => {}
             }
@@ -174,6 +188,13 @@ impl Store for Broken {
                 .for_each(|c| c.commit_lsn.0 += 1000),
             Fault::NeverRetired => rec.retired = false,
             Fault::QuarantinedBytesLost => rec.quarantined_bytes = [0; 3],
+            Fault::BackupMarksOutliveTheirEpoch => {
+                let kept = self.backed_up.entry(*device).or_default();
+                for (class, kept) in rec.classes.iter_mut().zip(kept) {
+                    *kept = class.backed_up_next.max(*kept);
+                    class.backed_up_next = *kept;
+                }
+            }
             _ => {}
         }
         Ok(Some(rec))
@@ -241,7 +262,13 @@ impl Store for Broken {
         if self.fault == Fault::NoBackupMarks {
             return Ok(());
         }
-        self.inner.record_backup(device, epoch, backed_up_next)
+        let mut epoch = *epoch;
+        if self.fault == Fault::BackupEpochIgnored
+            && let Some(now) = self.inner.epoch(device)
+        {
+            epoch = now;
+        }
+        self.inner.record_backup(device, &epoch, backed_up_next)
     }
 
     fn read_chunk(
@@ -468,9 +495,27 @@ fn the_contract_catches_a_block_not_stored() {
 }
 
 #[test]
-#[should_panic(expected = "a backup mark is written, and never above the commit mark")]
+#[should_panic(expected = "never another epoch")]
 fn the_contract_catches_backup_marks_not_written() {
     contract_on(Fault::NoBackupMarks);
+}
+
+#[test]
+#[should_panic(expected = "never another epoch")]
+fn the_contract_catches_a_backup_mark_taken_for_another_epoch() {
+    contract_on(Fault::BackupEpochIgnored);
+}
+
+#[test]
+#[should_panic(expected = "a new epoch starts without a backup mark")]
+fn the_contract_catches_backup_marks_that_outlive_their_epoch() {
+    contract_on(Fault::BackupMarksOutliveTheirEpoch);
+}
+
+#[test]
+#[should_panic(expected = "an epoch that is not current does not retire")]
+fn the_contract_catches_a_retirement_that_ignores_its_epoch() {
+    contract_on(Fault::RetiredEpochIgnored);
 }
 
 #[test]
