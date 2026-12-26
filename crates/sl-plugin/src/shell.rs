@@ -1,12 +1,13 @@
 //! The engine inside SignalK: opens it on the plugin's files, feeds it deltas, and once a second
 //! gives it its time and its connection.
+use std::cell::Cell;
 use std::collections::VecDeque;
 
 use prost::Message;
 use sl_core::device::{Device, DeviceConfig, OpenDeviceError};
 use sl_core::framer::Limits;
 use sl_core::recorder::{RecorderConfig, Restart, Sealed};
-use sl_core::session::Phase;
+use sl_core::session::{Phase, SessionError};
 use sl_core::storage::StorageError;
 use sl_proto::block::{Define, TimeAnchor};
 use sl_proto::compress::Compression;
@@ -16,10 +17,10 @@ use sl_proto::value::{Value, ValueType};
 use sl_proto::wire::{DeviceState, Envelope};
 
 use crate::files::FileStore;
-use crate::host::Host;
+use crate::host::{Host, Socket};
 use crate::identity::{Home, hex};
 use crate::intake::{Intake, Out};
-use crate::net::{self, Event, Net};
+use crate::net::{self, Event, Net, clip};
 use crate::settings::Settings;
 use crate::signals::MAX_SIGNALS;
 use crate::sink::TrustSink;
@@ -35,6 +36,11 @@ const FRAMES_PER_POLL: usize = 4;
 const PUMP_MS: u64 = 50;
 /// How long a storage fault stays in the status.
 const FAULT_SHOWN_MS: u64 = 60_000;
+/// Of the paths with more than one source, how many the status names, and how much of each.
+const PATHS_NAMED: usize = 3;
+const PATH_CHARS: usize = 80;
+
+const LOG_UNREADABLE: &str = "the recorded data cannot be read";
 
 /// What is compiled in.
 #[derive(Clone, Copy, Debug)]
@@ -136,6 +142,16 @@ impl Shell {
             ));
         }
         let device_id = kept.or(settings.device_id);
+        // Before anything is written: a name that is none is for the owner to put right.
+        let net = match (&settings.server, device_id) {
+            (Some((name, port)), Some(_)) => {
+                let extra = (!build.dev_root.is_empty()).then_some(build.dev_root);
+                let tls = net::tls_config(extra).map_err(|e| format!("TLS: {e}"))?;
+                let net = Net::new(tls, name, *port);
+                Some(net.ok_or("Server: not a name")?)
+            }
+            _ => None,
+        };
         let hostname = settings.server.as_ref().map_or("", |(name, _)| name);
         let mut newest = 0;
         let (engine, sealed) = loop {
@@ -166,15 +182,6 @@ impl Shell {
                 Err(OpenDeviceError::BootId { newest: held }) if held > newest => newest = held,
                 Err(e) => return Err(format!("the recorded data cannot be opened: {e:?}")),
             }
-        };
-        let net = match (&settings.server, device_id) {
-            (Some((name, port)), Some(_)) => {
-                let extra = (!build.dev_root.is_empty()).then_some(build.dev_root);
-                let tls = net::tls_config(extra).map_err(|e| format!("TLS: {e}"))?;
-                let net = Net::new(tls, name, *port);
-                Some(net.ok_or("Server: not a name")?)
-            }
-            _ => None,
         };
         let mut backlog = Backlog::default();
         for class in Class::ALL {
@@ -229,6 +236,11 @@ impl Shell {
         &self.engine
     }
 
+    /// The host's socket, if there is one.
+    fn socket(&self) -> Option<Socket> {
+        self.net.as_ref().and_then(Net::socket)
+    }
+
     /// A delta has come. `utc_ms` is the computer's clock.
     pub fn delta(&mut self, host: &mut impl Host, text: &str, now_ms: u64, utc_ms: u64) {
         let mut out = Record(&mut self.engine);
@@ -251,7 +263,9 @@ impl Shell {
         let mut sealed = Vec::new();
         let result = self.engine.tick(now_ms, &mut sealed);
         self.after_seal(result, sealed, now_ms);
-        if let Some(net) = self.net.as_mut().filter(|n| n.is_open()) {
+        // The disk must say whose the log is before any of it is uploaded.
+        let ready = |n: &&mut Net| n.is_open() && self.device_id_kept;
+        if let Some(net) = self.net.as_mut().filter(ready) {
             for message in self.engine.poll(now_ms) {
                 net.send(host, message.encode_to_vec());
             }
@@ -296,13 +310,19 @@ impl Shell {
             let answer = match event {
                 Event::Opened(binding) => match self.engine.connect(binding, now_ms) {
                     Some(hello) => Ok(vec![hello]),
-                    None => Err("the recorded data cannot be read".into()),
+                    None => {
+                        self.fault = Some((StorageError::Io, now_ms));
+                        Err(LOG_UNREADABLE.into())
+                    }
                 },
                 Event::Message(bytes) => match Envelope::decode(&bytes[..]) {
-                    Ok(message) => self
-                        .engine
-                        .receive(message, now_ms)
-                        .map_err(|e| format!("the server's answer was refused: {e:?}")),
+                    Ok(message) => self.engine.receive(message, now_ms).map_err(|e| match e {
+                        SessionError::Storage(e) => {
+                            self.fault = Some((e, now_ms));
+                            LOG_UNREADABLE.into()
+                        }
+                        e => format!("the server's answer was refused: {e:?}"),
+                    }),
                     Err(_) => Err("the server's message cannot be read".into()),
                 },
                 Event::Closed(why) => Err(why),
@@ -328,7 +348,8 @@ impl Shell {
             if let Some(id) = self.device_id.filter(|_| !self.device_id_kept) {
                 match self.home.set_device_id(id) {
                     Ok(()) => self.device_id_kept = true,
-                    Err(e) => host.debug(&format!("the device id is not kept: {e}")),
+                    // Tried again at the next poll.
+                    Err(_) => self.fault = Some((StorageError::Io, now_ms)),
                 }
             }
         }
@@ -344,8 +365,13 @@ impl Shell {
 
     pub fn status_text(&mut self, now_ms: u64) -> String {
         let log = self.engine.log();
-        let committed = Class::ALL.map(|c| log.committed_next(c));
-        let oldest = self.backlog.oldest(committed);
+        // What the log has evicted is not waiting any more: a gap in it says so.
+        let waiting_from = Class::ALL.map(|c| {
+            let committed = log.committed_next(c);
+            log.first_retained_seq(c)
+                .map_or(committed, |first| first.max(committed))
+        });
+        let oldest = self.backlog.oldest(waiting_from);
         let phase = self.engine.phase();
         let state = match (phase, self.engine.state()) {
             _ if self.device_id.is_none() => format!(
@@ -353,7 +379,7 @@ impl Shell {
                 hex(&self.engine.public_key())
             ),
             _ if self.net.is_none() => "Recording. No server set".into(),
-            (Phase::UpdateOnly, _) => "Recording. Update needed: the server is newer".into(),
+            (Phase::UpdateOnly, _) => "Recording. Update needed: please update this plugin".into(),
             (Phase::Active, DeviceState::Active | DeviceState::Stolen) => match oldest {
                 None => "Up to date".into(),
                 Some(Some(at)) if now_ms.saturating_sub(at) < 120_000 => "Up to date".into(),
@@ -380,21 +406,35 @@ impl Shell {
         if let Some((e, at)) = self.fault
             && now_ms.saturating_sub(at) < FAULT_SHOWN_MS
         {
-            parts.push(match e {
-                StorageError::Full => "disk full: data may be lost".into(),
-                e => format!("disk fault ({e:?}): data may be lost"),
-            });
+            parts.push(
+                match e {
+                    StorageError::Io => "disk full or failing: data may be lost",
+                    // The log's own limit, not the disk's.
+                    StorageError::Full => "no room left in the log: data may be lost",
+                    StorageError::TooLarge => "a record too large for the log is lost",
+                }
+                .into(),
+            );
         }
         let counts = self.intake.counts();
         for (n, what) in [
             (counts.paths_dropped as u64, "paths not recorded (text)"),
-            (counts.contested as u64, "paths with more than one source"),
             (counts.values_refused, "values refused"),
             (counts.over_limit, "values over the limit of signals"),
         ] {
             if n > 0 {
                 parts.push(format!("{n} {what}"));
             }
+        }
+        let contested = self.intake.contested_paths();
+        if !contested.is_empty() {
+            let named = contested.iter().take(PATHS_NAMED);
+            let named: Vec<String> = named.map(|path| clip(path, PATH_CHARS)).collect();
+            let more = match contested.len().saturating_sub(PATHS_NAMED) {
+                0 => String::new(),
+                n => format!(" and {n} more"),
+            };
+            parts.push(format!("more than one source: {}{more}", named.join(", ")));
         }
         if self.dev_build {
             parts.push("development build".into());
@@ -405,9 +445,11 @@ impl Shell {
 
 /// The own vessel's context: SignalK names it by its MMSI, or else by a UUID of its own.
 fn own_context(host: &mut impl Host) -> String {
-    let mut text = |path: &str| {
-        let json = host.self_path(path)?;
-        serde_json::from_str::<String>(&json).ok()
+    let mut text = |path: &str| match serde_json::from_str(&host.self_path(path)?).ok()? {
+        serde_json::Value::String(text) if !text.is_empty() => Some(text),
+        // As a file of defaults written by hand has it. SignalK makes text of it in the context.
+        serde_json::Value::Number(number) => Some(number.to_string()),
+        _ => None,
     };
     if let Some(mmsi) = text("mmsi") {
         return format!("vessels.urn:mrn:imo:mmsi:{mmsi}");
@@ -418,17 +460,24 @@ fn own_context(host: &mut impl Host) -> String {
     }
 }
 
-/// Restarts after a panic within `RESTART_MS` before the plugin gives up.
+/// Restarts after a call that did not end, within `RESTART_MS`, before the plugin gives up.
 const MAX_RESTARTS: usize = 3;
 const RESTART_MS: u64 = 3_600_000;
+/// The wait for the next restart after one that failed: deltas come many times a second.
+const RESTART_AGAIN_MS: u64 = 60_000;
 
 /// Runs the shell for calls of which any may panic. In WASM a panic ends the call at once: nothing
 /// is unwound, memory is as it was in the middle, and SignalK goes on calling. So a call takes
 /// the shell out and puts it back at its end. A call that finds none knows that the last one did
 /// not end, and opens a new boot from disk.
+#[derive(Default)]
 pub struct Slot {
-    shell: std::cell::Cell<Option<Box<Shell>>>,
-    start: std::cell::Cell<Option<Box<Start>>>,
+    shell: Cell<Option<Box<Shell>>>,
+    /// What a restart needs. `None`: stopped, or given up.
+    start: Cell<Option<Box<Start>>>,
+    /// The shell's socket after the last call that ended, for closing it without the shell. One
+    /// that a call opened and did not live to put here is left to the server's time limit.
+    socket: Cell<Option<Socket>>,
 }
 
 struct Start {
@@ -436,16 +485,22 @@ struct Start {
     home: Home,
     settings: Settings,
     restarts: VecDeque<u64>,
+    /// No restart before this.
+    not_before_ms: u64,
+    /// Why the last restart failed.
+    failed: Option<String>,
 }
 
 impl Slot {
     pub const fn new() -> Self {
         Self {
-            shell: std::cell::Cell::new(None),
-            start: std::cell::Cell::new(None),
+            shell: Cell::new(None),
+            start: Cell::new(None),
+            socket: Cell::new(None),
         }
     }
 
+    /// Stop what runs, and open a new boot. An error is for the owner: nothing tries again.
     pub fn start(
         &self,
         host: &mut impl Host,
@@ -454,6 +509,7 @@ impl Slot {
         settings: Settings,
         now_ms: u64,
     ) -> Result<(), String> {
+        self.stop(host, now_ms);
         let shell = Shell::open(host, build, home.clone(), &settings, now_ms)?;
         self.shell.set(Some(Box::new(shell)));
         self.start.set(Some(Box::new(Start {
@@ -461,71 +517,82 @@ impl Slot {
             home,
             settings,
             restarts: VecDeque::new(),
+            not_before_ms: 0,
+            failed: None,
         })));
         Ok(())
     }
 
     /// Give the running shell to `call`. After a call that did not end, a new one is opened first.
-    /// False: the plugin is stopped, or has given up.
+    /// False: `call` was not made. The plugin is stopped, has given up, or waits to restart.
     pub fn enter<H: Host>(
         &self,
         host: &mut H,
         now_ms: u64,
         call: impl FnOnce(&mut Shell, &mut H),
     ) -> bool {
-        let mut shell = match self.shell.take() {
-            Some(shell) => shell,
-            None => match self.restart(host, now_ms) {
-                Some(shell) => shell,
-                None => return false,
-            },
+        let shell = self.shell.take().or_else(|| self.restart(host, now_ms));
+        let Some(mut shell) = shell else {
+            return false;
         };
         call(&mut shell, host);
+        self.socket.set(shell.socket());
         self.shell.set(Some(shell));
         true
     }
 
     fn restart(&self, host: &mut impl Host, now_ms: u64) -> Option<Box<Shell>> {
-        // Taken out as well: a panic while opening leaves nothing to try again with.
         let mut start = self.start.take()?;
-        start
-            .restarts
-            .retain(|t| now_ms.saturating_sub(*t) < RESTART_MS);
-        if start.restarts.len() >= MAX_RESTARTS {
-            host.error("stopped after three faults within an hour; what is recorded is safe");
+        if now_ms < start.not_before_ms {
+            self.start.set(Some(start));
             return None;
         }
-        start.restarts.push_back(now_ms);
+        let restarts = &mut start.restarts;
+        restarts.retain(|t| now_ms.saturating_sub(*t) < RESTART_MS);
+        if restarts.len() >= MAX_RESTARTS {
+            let why = start.failed.map(|why| format!(": {why}"));
+            let why = why.unwrap_or_default();
+            // `start` is not put back.
+            host.error(&format!(
+                "stopped after {MAX_RESTARTS} restarts within an hour, start the plugin again{why}"
+            ));
+            return None;
+        }
+        restarts.push_back(now_ms);
+        start.not_before_ms = now_ms.saturating_add(RESTART_AGAIN_MS);
+        let (build, home, settings) = (start.build, start.home.clone(), start.settings.clone());
+        // Put back before anything that may panic, with this restart counted.
+        self.start.set(Some(start));
+        // Two connections of one device would be two sessions.
+        if let Some(socket) = self.socket.take() {
+            host.close(socket);
+        }
         host.debug("the last call did not end: starting again from disk");
-        let opened = Shell::open(
-            host,
-            start.build,
-            start.home.clone(),
-            &start.settings,
-            now_ms,
-        );
-        match opened {
+        let opened = Shell::open(host, build, home, &settings, now_ms);
+        let mut start = self.start.take()?;
+        let shell = match opened {
             Ok(shell) => {
-                self.start.set(Some(start));
+                start.not_before_ms = 0;
+                start.failed = None;
                 Some(Box::new(shell))
             }
-            Err(e) => {
-                host.error(&e);
+            Err(why) => {
+                host.error(&why);
+                start.failed = Some(why);
                 None
             }
-        }
+        };
+        self.start.set(Some(start));
+        shell
     }
 
     pub fn stop(&self, host: &mut impl Host, now_ms: u64) {
         self.start.set(None);
-        if let Some(mut shell) = self.shell.take() {
-            shell.stop(host, now_ms);
+        let socket = self.socket.take();
+        match (self.shell.take(), socket) {
+            (Some(mut shell), _) => shell.stop(host, now_ms),
+            (None, Some(socket)) => host.close(socket),
+            (None, None) => {}
         }
-    }
-}
-
-impl Default for Slot {
-    fn default() -> Self {
-        Self::new()
     }
 }

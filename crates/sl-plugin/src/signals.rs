@@ -108,6 +108,14 @@ impl Signals {
         self.unnamed.values().filter(|f| f.contested).count()
     }
 
+    /// Those paths, in the order of the alphabet.
+    pub fn contested_paths(&self) -> Vec<&str> {
+        let contested = self.unnamed.iter().filter(|(_, f)| f.contested);
+        let mut paths: Vec<&str> = contested.map(|(path, _)| path.as_str()).collect();
+        paths.sort_unstable();
+        paths
+    }
+
     /// The signal's place in `define`; `None` when this boot has no room for another. A local id
     /// never passes to another signal, and metadata that comes later gives the signal its unit.
     pub fn signal(&mut self, path: &str, source: u64, value_type: ValueType) -> Option<usize> {
