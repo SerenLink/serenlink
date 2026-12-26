@@ -83,12 +83,16 @@ pub fn rule(path: &str) -> Rule {
         && !["distance", "bearing", "velocity", "time", "estimatedTime"]
             .iter()
             .any(|w| last.starts_with(w));
-    // Modes, names, states, gear, charge, yields, route and next point, steering. Only `name`
-    // itself: `skipperName` is private.
+    // The name of a piece of equipment. Elsewhere it can be a person's, as `skipperName` is.
+    let name = last == "name"
+        && matches!(
+            root,
+            "electrical" | "propulsion" | "sails" | "sensors" | "tanks"
+        );
+    // Modes, names, states, gear, charge, yields, route and next point, steering.
     let state = matches!(
         last,
-        "name"
-            | "gear"
+        "gear"
             | "dischargedEnergy"
             | "stateOfCharge"
             | "lifetimeDischarge"
@@ -97,6 +101,7 @@ pub fn rule(path: &str) -> Rule {
             | "yieldYesterday"
     ) || ends("mode")
         || ends("state")
+        || name
         || route
         || root == "steering";
     if state {
