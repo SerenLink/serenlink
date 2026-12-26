@@ -66,8 +66,9 @@ pub struct Intake {
     pending: BTreeSet<usize>,
     /// When each source last gave a position, by label.
     fixes: HashMap<String, u64>,
-    /// When the last anchor was given.
+    /// When the last valid anchor was given, and the last that was not.
     anchored: Option<u64>,
+    anchored_invalid: Option<u64>,
     dropped: HashSet<String>,
     /// Paths dropped since they were last asked for, for the debug log.
     newly_dropped: Vec<String>,
@@ -87,6 +88,7 @@ impl Intake {
             pending: BTreeSet::new(),
             fixes: HashMap::new(),
             anchored: None,
+            anchored_invalid: None,
             dropped: HashSet::new(),
             newly_dropped: Vec::new(),
             counts: Counts::default(),
@@ -240,18 +242,26 @@ impl Intake {
 
     /// The boat's own time. It can be the computer's clock, sent back by another plugin, so only a
     /// source that also gives positions counts.
+    ///
+    /// An anchor that is not valid tells the device no time, so it does not hold back a valid one.
+    /// It is only given while there is none: ten minutes hold one of each sort at most.
     fn time(&mut self, u: &Update, now_ms: u64, out: &mut impl Out) {
         let Some(fix_ms) = self.fixes.get(&u.source) else {
             return;
         };
         let valid = now_ms.saturating_sub(*fix_ms) <= FIX_MS;
-        let due = self
-            .anchored
-            .is_none_or(|at| now_ms.saturating_sub(at) >= ANCHOR_EVERY_MS);
+        let long_ago = |given: Option<u64>| {
+            given.is_none_or(|at| now_ms.saturating_sub(at) >= ANCHOR_EVERY_MS)
+        };
+        let due = long_ago(self.anchored) && (valid || long_ago(self.anchored_invalid));
         let Some(utc_ms) = u.value.as_str().and_then(delta::utc_ms).filter(|_| due) else {
             return;
         };
-        self.anchored = Some(now_ms);
+        if valid {
+            self.anchored = Some(now_ms);
+        } else {
+            self.anchored_invalid = Some(now_ms);
+        }
         out.anchor(TimeAnchor {
             mono_ms: now_ms,
             utc_ms,
