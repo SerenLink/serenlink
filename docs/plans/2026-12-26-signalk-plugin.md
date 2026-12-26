@@ -201,6 +201,30 @@ The time goes to disk syncs, one per class and seal, and to signing and compress
 - [ ] **Step 6: Plant two bugs, and see a test fail for each:** `MAX_RESTARTS` is 99; `retry_ms` does not grow in `net.rs`.
 - [ ] **Step 7: Commit** (`sl-plugin: the connection, and the engine in it`), pull request.
 
+> **Amended 2026-12-26 (#246).** Read against the spec and against what a server or a network can do to it, the prototype's code changed in these places. The tests are now 11 in `net.rs`, 17 in `shell.rs`, and `hybrid.rs` has one of its own.
+>
+> The connection:
+>
+> - **The wait starts short again only after a session of 60 s** (`Net::let_in`, which replaces `settled`). In the prototype a server that let the device in and then closed was asked about every 7 s for good.
+> - **An attempt has 60 s until the session is open**, not only until TCP is. A server that answers pings and never the Hello held the prototype for good.
+> - **No TLS resumption.** A resumed session shows no certificate, so one that has expired since would pass.
+> - **Why a connection ended is cut to 200 characters on one line** (`net::clip`). The names in a wrong certificate made a status of 4,554 bytes.
+> - **A missing random number is an error of the handshake**, not a panic: `hybrid.rs` makes its ML-KEM key from a seed. `ml-kem` needs no `getrandom` feature.
+> - Step 5 was done against draft-ietf-tls-ecdhe-mlkem-05, sections 4.1 to 4.3: sizes, order and the refusals agree.
+>
+> The shell:
+>
+> - **A restart that fails, or panics, is tried again after 60 s**, and counts as one of the three an hour. In the prototype it was the end of the plugin, without a word. The last error now says why it gave up.
+> - **A restart closes the socket of the call that did not end**, and `Slot::start` stops what runs. Only a socket that was opened in that very call is left to the server's time limit.
+> - **A server that is no name is refused before anything is written.**
+> - **Nothing is uploaded before the device id is on disk** (spec 8). Writing it is tried at each poll.
+> - **A log that cannot be read is a storage fault in the status**, not "the server's answer was refused".
+> - **An MMSI that is a number** is the own vessel's too.
+>
+> The status names up to three paths with more than one source (`Intake::contested_paths`, new), tells a full log from a disk that refuses, and does not count as waiting what the log has evicted.
+>
+> `World` has more: `mute` (answers pings only), `shown` (which certificate), `handshakes`, `pongs` and `say`. Its server ends a connection without a session after 10 s, as the gateway does.
+
 ---
 
 ### Task 4: sl-plugin: seeded faults
