@@ -6,6 +6,7 @@ members = [
     "crates/sl-server-core",
     "crates/sl-sim",
     "crates/sl-hunt",
+    "crates/sl-plugin",
 ]
 exclude = ["crates/sl-proto/fuzz"]
 
@@ -55,3 +56,11 @@ opt-level = 1
 
 [profile.dev.package.crc32fast]
 opt-level = 3
+
+# The SignalK plugin is downloaded to a boat: small before fast.
+[profile.plugin]
+inherits = "release"
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true

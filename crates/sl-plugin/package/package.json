@@ -1,0 +1,14 @@
+{
+  "name": "signalk-serenlink",
+  "version": "0.1.0",
+  "description": "Records the boat's data on board and uploads it to SerenLink",
+  "keywords": ["signalk-node-server-plugin", "signalk-wasm-plugin"],
+  "wasmManifest": "plugin.wasm",
+  "wasmCapabilities": {
+    "storage": "vfs-only",
+    "dataRead": true,
+    "dataWrite": false,
+    "rawSockets": true,
+    "network": false
+  }
+}
