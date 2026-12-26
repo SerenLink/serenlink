@@ -954,28 +954,63 @@ fn unsent_shows_that_more_follows_a_full_frame() {
 }
 
 #[test]
-fn asking_again_after_rot_always_gives_something_later() {
-    let mut log = log_of(3);
+fn asking_again_after_rot_ends_and_gives_what_follows_the_declared_part() {
+    let mut log = log_of(4);
     for i in 0..3 {
         log.storage_mut()
             .corrupt(Class::P1, i * LEN + HEADER_LEN as u64 + 2);
     }
-    for left in [3, 2, 1] {
-        let headers = log.unsent(Class::P1).unwrap();
-        assert_eq!(headers.len(), left);
-        assert!(log.read_blocks(Class::P1, &headers).unwrap().is_empty());
+    // One look at the four finds all three, so that one gap can declare them.
+    let headers = log.unsent(Class::P1).unwrap();
+    assert_eq!(headers.len(), 4);
+    assert!(log.read_blocks(Class::P1, &headers).unwrap().is_empty());
+    let noted = [lost(0, 3), lost(3, 3), lost(6, 3)];
+    assert_eq!(log.undeclared(), noted);
+    // Nothing passes the first that no gap declares.
+    for loss in noted {
+        assert!(log.is_held(Class::P1));
+        assert!(log.unsent(Class::P1).unwrap().is_empty());
+        log.release(loss);
     }
-    assert!(log.unsent(Class::P1).unwrap().is_empty());
-    assert_eq!(log.undeclared(), [lost(0, 3), lost(3, 3), lost(6, 3)]);
+    assert!(!log.is_held(Class::P1));
+    assert_eq!(unsent(&mut log, Class::P1), [9]);
+}
+
+#[test]
+fn headers_that_rot_within_a_frame_are_noted_together_and_hold_the_upload() {
+    // Two in the middle, apart from each other, and the newest.
+    let mut log = log_of(6);
+    for n in [1, 3, 5] {
+        rot_header(log.storage_mut(), n * LEN);
+    }
+    assert_eq!(unsent(&mut log, Class::P1), [0]);
+    let noted = [lost(3, 3), lost(9, 3), lost(15, 3)];
+    assert_eq!(log.undeclared(), noted);
+    log.mark_sent(Class::P1, 3).unwrap();
+    assert!(unsent(&mut log, Class::P1).is_empty());
+    assert!(log.is_held(Class::P1));
+
+    // Declared out of order, the first undeclared one still holds.
+    log.release(noted[1]);
+    assert!(unsent(&mut log, Class::P1).is_empty());
+    log.release(noted[0]);
+    assert_eq!(unsent(&mut log, Class::P1), [6, 12]);
+    // The newest holds what is sealed after it, and only that.
+    log.append(Class::P1, 4, 20_000, 1, BLOCK).unwrap();
+    assert_eq!(unsent(&mut log, Class::P1), [6, 12]);
+    log.release(noted[2]);
+    assert_eq!(unsent(&mut log, Class::P1), [6, 12, 18]);
+    log.mark_sent(Class::P1, 19).unwrap();
+    assert!(!log.is_held(Class::P1));
 }
 
 #[test]
 fn a_header_that_rots_at_run_time_is_noted_and_holds_the_trim() {
     // In the middle, and at the very end, where only the trailer still says what was there.
-    for (n, left) in [(1, vec![0, 6]), (2, vec![0, 3])] {
+    for (n, before) in [(1, vec![0]), (2, vec![0, 3])] {
         let mut log = log_of(3);
         rot_header(log.storage_mut(), n * LEN);
-        assert_eq!(unsent(&mut log, Class::P1), left);
+        assert_eq!(unsent(&mut log, Class::P1), before);
         assert_eq!(log.undeclared(), [lost(3 * n, 3)]);
 
         log.mark_sent(Class::P1, 9).unwrap();
@@ -997,16 +1032,41 @@ fn a_header_that_rots_at_run_time_is_noted_and_holds_the_trim() {
     }
 }
 
+/// What lay before a rotted header and was removed is not part of the loss, in a new epoch either:
+/// the loss would grow past what the gap declares, and hold the class once more.
 #[test]
-fn a_rotted_tail_is_passed_once_and_what_comes_after_it_is_sent() {
+fn a_declared_loss_at_the_front_does_not_grow_when_the_epoch_changes() {
+    let trim: fn(&mut DurableLog<MemStorage>) = |log| log.ack(Class::P1, 3, 3).unwrap();
+    let evict: fn(&mut DurableLog<MemStorage>) = |log| {
+        evict_oldest(log, Class::P1).unwrap();
+    };
+    for remove in [trim, evict] {
+        let mut log = log_of(3);
+        rot_header(log.storage_mut(), LEN);
+        assert_eq!(unsent(&mut log, Class::P1), [0]);
+        assert_eq!(log.undeclared(), [lost(3, 3)]);
+        log.release(lost(3, 3));
+        remove(&mut log);
+
+        log.set_epoch([4; 16]).unwrap();
+        assert_eq!(unsent(&mut log, Class::P1), [6]);
+        assert!(log.undeclared().is_empty());
+    }
+}
+
+#[test]
+fn a_rotted_tail_is_passed_once_declared_and_what_comes_after_it_is_sent() {
     let mut log = log_of(1);
     rot_header(log.storage_mut(), 0);
     assert!(unsent(&mut log, Class::P1).is_empty());
     log.append(Class::P1, 4, 9_000, 1, BLOCK).unwrap();
+    assert!(unsent(&mut log, Class::P1).is_empty());
+    assert_eq!(log.undeclared(), [lost(0, 3)]);
+    log.release(lost(0, 3));
     let headers = log.unsent(Class::P1).unwrap();
     assert_eq!(headers.iter().map(|h| h.first_seq).collect::<Vec<_>>(), [3]);
     assert_eq!(log.read_blocks(Class::P1, &headers).unwrap().len(), 1);
-    assert_eq!(log.undeclared(), [lost(0, 3)]);
+    assert!(log.undeclared().is_empty());
 }
 
 #[test]

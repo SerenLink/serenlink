@@ -89,6 +89,7 @@ macro_rules! suite_list {
                 a_hold_applied_while_connected_loses_nothing,
                 a_loss_is_declared_before_the_upload_passes_it,
                 the_upload_goes_on_once_a_loss_is_declared,
+                a_loss_holds_no_class_past_the_end_of_a_session_or_a_restart,
                 a_rotted_newest_record_after_upload_costs_nothing,
                 a_boat_within_its_credit_is_never_closed_while_credit_is_on_the_wire,
             }

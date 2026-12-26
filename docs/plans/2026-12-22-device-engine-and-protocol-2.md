@@ -1307,6 +1307,8 @@ fn damaged_tail<S: Storage>(
 
 > **Amended 2026-12-25 (#187).** Intact means more than the checksum: wherever the log reads a block it also holds it to `Header.hash`, in `open`, `read_blocks`, `read_block` and `read_all`, and takes a mismatch for rot. So a block that rot changed behind a right CRC-32 is noted, declared and stepped over, and the chain a frame signs is the one the headers state. `read_blocks` also stops at a record already noted as lost, which the framer needs (Task 7).
 
+> **Amended 2026-12-26 (#250).** `unsent` moves the cursor only past a loss that a durable gap declares, and returns no header from behind one that none declares. A caller that asks again after a failed read gets something later once the recorder has written the gap (Task 7, #250). A loss before the first record is reported from the backup mark or from where the log begins, whichever is later: a new epoch takes the mark back to 0, and the loss would otherwise grow past what its gap declares.
+
 - [ ] **Step 7: Run and commit**
 
 Run: `nix develop -c bash -c 'cargo nextest run -p sl-core && cargo check --no-default-features -p sl-core'`
@@ -2110,6 +2112,8 @@ git add crates/sl-core && git commit -m "sl-core: the framer, from log records t
 > **Amended 2026-12-25 (#187).** Point 3 above no longer holds. When `seal` refuses a frame, `next` seals each of its records alone, notes the first one refused as an undeclared loss (`DurableLog::lose`) and goes on with what is left. A refusal that no single record explains is still `Io`. The note is in RAM, and `open` does not decode blocks: a restart before its gap is durable can lose it (#226).
 
 > **Amended 2026-12-25 (#226).** The last sentence above no longer holds. The upload does not go past a record that `lose` noted before a durable gap declares it: `unsent` stops there, so `next` gives the records before it and then `None`. The server's mark is then never past such a loss, and after a restart the upload starts at or before it and notes it again. The class waits for the recorder's next `tick` or `flush`; the other classes go on. `next` notes every record of the frame that `seal` refuses alone, not only the first, so that one gap can release them all. Rot does not hold the upload, as `open` finds it again. While a class is held (`DurableLog::is_held`), `Session` keeps a `send_now` in force, as it does for a class short of credit.
+
+> **Amended 2026-12-26 (#250).** "Rot does not hold the upload, as `open` finds it again" no longer holds. A read can go wrong once and then go right, and `open` does not decode blocks, so a restart could forget a loss that the server's mark had passed. Spec 5.3 asks for the declared gap first. So every loss holds its class until a durable gap declares it: a damaged block, a rotted header, and damage at the end of the log. `unsent` notes every header that rotted within a frame's length and `read_blocks` every block, so that one gap can release them.
 
 ---
 

@@ -121,8 +121,10 @@ fn liveness(ops: &[Op], capacity: u64, grant: Option<u64>) -> Option<String> {
     }
     d.apply(&Op::SetState { dev: 0, state: 1 });
     d.devices[0].power_steady();
-    d.apply(&Op::Flush { dev: 0 });
+    // The recorder runs between the sessions: what one finds rotted holds its class until the
+    // recorder declares it.
     for _ in 0..3 {
+        d.apply(&Op::Flush { dev: 0 });
         d.apply(&Op::Connect { dev: 0 });
         d.apply(&Op::Pump { dev: 0 });
     }

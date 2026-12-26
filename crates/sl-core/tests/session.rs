@@ -873,7 +873,11 @@ fn a_frame_after_a_rotted_record_states_the_cursor_below_its_first_sequence() {
         .corrupt(Class::P0, second.offset + HEADER_LEN as u64);
     s.on_message(credit(Class::P0, 10 * CHARGE), &mut log)
         .unwrap();
-    assert_eq!(cursors(&mut s, &mut log), [(0, Some(0)), (2, Some(1))]);
+    assert_eq!(cursors(&mut s, &mut log), [(0, Some(0))]);
+    let lost = log.undeclared();
+    assert_eq!(lost.len(), 1);
+    log.release(lost[0]);
+    assert_eq!(cursors(&mut s, &mut log), [(2, Some(1))]);
 }
 
 #[test]
@@ -1800,7 +1804,13 @@ fn deliver_with_one_bad_read(fail_at: u32, rotted: bool) -> bool {
     let mut faults = 0;
     let mut arrived = [const { Vec::new() }; 3];
     let mut mark = [0; 3];
+    let mut declared = 0;
     for _ in 0..40 {
+        // The recorder's tick between two polls declares what the last one found.
+        for lost in log.undeclared() {
+            log.release(lost);
+            declared += 1;
+        }
         armed.set(true);
         let polled = s.poll(&mut log, LATER);
         armed.set(false);
@@ -1835,8 +1845,7 @@ fn deliver_with_one_bad_read(fail_at: u32, rotted: bool) -> bool {
             .collect();
         assert_eq!(arrived[class.index()], whole, "read {fail_at}, {class:?}");
     }
-    let undeclared = log.undeclared().len();
-    assert_eq!(undeclared, usize::from(rotted), "read {fail_at}");
+    assert_eq!(declared, usize::from(rotted), "read {fail_at}");
     let met = log.storage().left.get() == 0;
     assert_eq!(faults, u32::from(met), "read {fail_at}: reported once");
     met
