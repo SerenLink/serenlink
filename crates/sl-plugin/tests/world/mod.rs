@@ -8,6 +8,7 @@ use std::sync::{Arc, OnceLock};
 use prost::Message as _;
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
+use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::{ServerConfig, ServerConnection};
 use sl_hunt::oracle::Event;
@@ -33,6 +34,8 @@ const GRANT: [u64; 3] = [4 << 20; 3];
 struct Certs {
     root: &'static [u8],
     server: Arc<ServerConfig>,
+    /// The same without the hybrid key exchange.
+    classic: Arc<ServerConfig>,
 }
 
 fn certs() -> &'static Certs {
@@ -49,17 +52,24 @@ fn certs() -> &'static Certs {
         let leaf = leaf.signed_by(&key, &issuer).unwrap();
         let chain = vec![CertificateDer::from(leaf.der().to_vec())];
         let key = PrivateKeyDer::try_from(key.serialize_der()).unwrap();
-        let server = ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::aws_lc_rs::default_provider(),
-        ))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(chain, key)
-        .unwrap();
+        let config = |provider: CryptoProvider| {
+            let config = ServerConfig::builder_with_provider(Arc::new(provider))
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(chain.clone(), key.clone_key())
+                .unwrap();
+            Arc::new(config)
+        };
+        let provider = rustls::crypto::aws_lc_rs::default_provider();
+        let classic = CryptoProvider {
+            kx_groups: vec![rustls::crypto::aws_lc_rs::kx_group::X25519],
+            ..provider.clone()
+        };
         Certs {
             root: Box::leak(root.der().to_vec().into_boxed_slice()),
-            server: Arc::new(server),
+            server: config(provider),
+            classic: config(classic),
         }
     })
 }
@@ -147,6 +157,8 @@ pub struct World {
     pub down: bool,
     /// The server accepts, and says nothing more.
     pub silent: bool,
+    /// New connections get only X25519.
+    pub classic: bool,
     pub paths: BTreeMap<String, String>,
     pub statuses: Vec<String>,
     pub errors: Vec<String>,
@@ -177,6 +189,7 @@ impl World {
             split: 0,
             down: false,
             silent: false,
+            classic: false,
             paths: [("uuid".into(), "\"urn:mrn:signalk:uuid:own\"".into())].into(),
             statuses: Vec::new(),
             errors: Vec::new(),
@@ -247,6 +260,13 @@ impl World {
                 ws.send(Message::binary(message.encode_to_vec())).unwrap();
             }
         }
+    }
+
+    /// The key exchange of each connection that is up.
+    pub fn groups(&mut self) -> Vec<rustls::NamedGroup> {
+        let tls = self.conns.values_mut().filter_map(|c| c.stage.tls());
+        tls.filter_map(|t| Some(t.negotiated_key_exchange_group()?.name()))
+            .collect()
     }
 
     pub fn ping(&mut self) {
@@ -421,7 +441,12 @@ impl Host for World {
         assert_eq!((address, port), (HOSTNAME, 443));
         self.attempts.push(self.now_ms);
         self.next += 1;
-        let tls = ServerConnection::new(certs().server.clone()).unwrap();
+        let config = if self.classic {
+            &certs().classic
+        } else {
+            &certs().server
+        };
+        let tls = ServerConnection::new(config.clone()).unwrap();
         let conn = Conn {
             stage: Stage::Tls(Plain(tls)),
             since_ms: self.now_ms,

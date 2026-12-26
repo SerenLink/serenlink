@@ -100,3 +100,24 @@ fn copy(from: &std::path::Path, to: &std::path::Path) {
         }
     }
 }
+
+#[test]
+fn a_log_with_a_hole_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = FileStore::open_with_segment(dir.path(), 1 << 20, 8).unwrap();
+    for _ in 0..3 {
+        store.append(Class::P1, &[7; 8]).unwrap();
+    }
+    drop(store);
+    let lane = dir.path().join("p1");
+    let mut segments: Vec<_> = std::fs::read_dir(&lane)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|x| x == "seg"))
+        .collect();
+    segments.sort();
+    assert!(segments.len() >= 3);
+    std::fs::remove_file(&segments[1]).unwrap();
+    let refused = FileStore::open_with_segment(dir.path(), 1 << 20, 8);
+    assert!(refused.is_err_and(|e| e.to_string().contains("not contiguous")));
+}

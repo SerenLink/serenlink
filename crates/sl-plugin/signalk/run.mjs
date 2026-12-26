@@ -2,10 +2,12 @@
 // Everything it was given must be on the reference server, or lie in the last seconds before a
 // kill and be declared as lost.
 //
-//   node run.mjs SIGNALK_DIR PLUGIN_WASM DEV_SERVER KEYS_DIR WORK_DIR
+//   node run.mjs SIGNALK_DIR PACKAGE_DIR DEV_SERVER KEYS_DIR WORK_DIR
+//
+// PACKAGE_DIR is what package.sh leaves in OUT_DIR/package, built with the keys in KEYS_DIR.
 //
 // SIGNALS (40), WAIT and RUN (8 and 20 seconds: before the registration, and before each kill)
-// may be set in the environment.
+// may be set in the environment. WORK_DIR is made, and must not exist.
 import { spawn } from 'node:child_process'
 import dgram from 'node:dgram'
 import fs from 'node:fs'
@@ -13,27 +15,22 @@ import path from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 
 const here = import.meta.dirname
-const [signalk, wasm, devServer, keys, work] = process.argv.slice(2)
+const [signalk, packed, devServer, keys, work] = process.argv.slice(2)
 const PORT = 3999
 const DELTAS = 4999
 const SERVER = 8999
 const DEVICE = 'd1'.repeat(16)
 // SignalK knows a WASM plugin by its package's name.
-const PLUGIN = 'signalk-serenlink-dev'
+const PLUGIN = JSON.parse(fs.readFileSync(path.join(packed, 'package.json'))).name
 const { SIGNALS = 40, WAIT = 8, RUN = 20 } = process.env
 // What a fault may take from memory (5 s), and what SignalK and the clock's grain add.
 const HELD_MS = 7_000
 
 const config = path.join(work, 'config')
-fs.rmSync(work, { recursive: true, force: true })
-const module_ = path.join(config, 'node_modules', PLUGIN)
-fs.mkdirSync(module_, { recursive: true })
-fs.mkdirSync(path.join(config, 'plugin-config-data'))
-const manifest = JSON.parse(fs.readFileSync(path.join(here, '../package/package.json')))
-manifest.name = PLUGIN
+if (fs.existsSync(work)) throw new Error(`${work} is there already`)
+fs.mkdirSync(path.join(config, 'plugin-config-data'), { recursive: true })
+fs.cpSync(packed, path.join(config, 'node_modules', PLUGIN), { recursive: true })
 const write = (file, value) => fs.writeFileSync(path.join(config, file), JSON.stringify(value))
-write(`node_modules/${PLUGIN}/package.json`, manifest)
-fs.copyFileSync(wasm, path.join(module_, 'plugin.wasm'))
 write('package.json', { name: 'config', dependencies: { [PLUGIN]: '*' } })
 write('settings.json', {
   mdns: false,

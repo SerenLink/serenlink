@@ -2,6 +2,7 @@
   "name": "signalk-serenlink",
   "version": "0.1.0",
   "description": "Records the boat's data on board and uploads it to SerenLink",
+  "license": "Apache-2.0",
   "keywords": ["signalk-node-server-plugin", "signalk-wasm-plugin"],
   "wasmManifest": "plugin.wasm",
   "wasmCapabilities": {

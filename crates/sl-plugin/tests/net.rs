@@ -172,3 +172,16 @@ fn a_server_whose_certificate_no_root_signed_gets_nothing() {
         world.status()
     );
 }
+
+#[test]
+fn it_takes_the_hybrid_key_exchange_and_x25519_where_there_is_none() {
+    for (classic, group) in [
+        (false, rustls::NamedGroup::X25519MLKEM768),
+        (true, rustls::NamedGroup::X25519),
+    ] {
+        let mut b = boat(6);
+        b.world.classic = classic;
+        b.until_active(20, 0).unwrap();
+        assert_eq!(b.world.groups(), [group]);
+    }
+}

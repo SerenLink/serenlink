@@ -183,3 +183,51 @@ fn what_the_very_first_start_loses_is_declared() {
     let gaps: Vec<_> = blocks.iter().flat_map(|b| &b.block.gaps).collect();
     assert!(gaps.iter().any(|g| g.from_boot == 1 && g.from_mono_ms == 0));
 }
+
+#[test]
+fn a_disk_that_refuses_is_shown_and_what_it_cost_is_declared() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let mut world = World::new(8);
+    let mut shell = opened(&mut world, dir.path(), true);
+    let key = shell.engine().public_key();
+    world.server.register(DEVICE, registration(key));
+    run(&mut world, &mut shell, 30, 5);
+    drop(shell);
+    // The file that the next write goes to can be read, and not written.
+    let lane = dir.path().join("log/p1");
+    let segment = std::fs::read_dir(lane).unwrap().find_map(|e| {
+        let path = e.unwrap().path();
+        path.file_stem()?
+            .to_str()?
+            .parse::<u64>()
+            .ok()
+            .map(|_| path)
+    });
+    let segment = segment.unwrap();
+    let allow = |mode| {
+        let mode = std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(&segment, mode).unwrap();
+    };
+    let mut shell = opened(&mut world, dir.path(), true);
+    allow(0o444);
+    let refused_from = world.now_ms;
+    run(&mut world, &mut shell, 60, 5);
+    assert!(world.status().contains("disk"), "{}", world.status());
+    allow(0o644);
+    run(&mut world, &mut shell, 700, 5);
+    assert_eq!(world.status(), "Up to date · development build");
+    let (mut held, mut lost) = (0, 0);
+    for class in Class::ALL {
+        for b in world.server.stored(&DEVICE, class) {
+            let times = b.block.columns.iter().flat_map(|c| &c.samples);
+            held += times
+                .filter(|(at, _)| (refused_from..refused_from + 60_000).contains(at))
+                .count();
+            lost += b.block.gaps.iter().map(|g| g.lost_records).sum::<u64>() as usize;
+        }
+    }
+    // Five values a second, each on a path of its own at most every 2 s.
+    println!("{held} arrived, {lost} declared lost");
+    assert!(held > 0 && held + lost >= 60, "{held} {lost}");
+}

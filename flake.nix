@@ -35,7 +35,7 @@
             };
             wasi = pkgs.pkgsCross.wasi32.stdenv.cc;
           in pkgs.mkShell {
-            nativeBuildInputs = [ rust wasi pkgs.nodejs_22 pkgs.python3 ];
+            nativeBuildInputs = [ rust wasi pkgs.nodejs_22 pkgs.python3 pkgs.binaryen ];
             env = {
               CC_wasm32_wasip1 = "${wasi}/bin/${wasi.targetPrefix}cc";
               AR_wasm32_wasip1 = "${wasi.bintools}/bin/${wasi.targetPrefix}ar";

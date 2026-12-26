@@ -381,8 +381,8 @@ impl Shell {
             && now_ms.saturating_sub(at) < FAULT_SHOWN_MS
         {
             parts.push(match e {
-                StorageError::Full => "disk full: data was lost".into(),
-                e => format!("disk fault ({e:?}): data was lost"),
+                StorageError::Full => "disk full: data may be lost".into(),
+                e => format!("disk fault ({e:?}): data may be lost"),
             });
         }
         let counts = self.intake.counts();
