@@ -117,6 +117,10 @@ The table in the code lists the exact patterns, each with a test. No pattern nam
 device numbers. A burst of alarms cannot fill the log: beyond 20 changes in 10 s on one path, that
 path falls back to one value a second, the last one kept.
 
+"Names" are those of equipment: a path that ends in `.name` under `electrical`, `propulsion`,
+`sails`, `sensors` or `tanks`. Under a root that no row names, such a path is one nobody named
+(section 5.3), and its text is dropped, because it can be a person's name (the owner, 2026-12-26).
+
 A position with a latitude or longitude of exactly 0 is dropped, because receivers without a fix
 send it. Only `navigation.position` is sent as a position. Other paths that hold coordinates are
 recorded as structures.
@@ -148,6 +152,18 @@ seal would be declared nowhere.
 
 The unit comes from SignalK's metadata when a delta carries it, and is empty otherwise.
 
+A number's path also decides its signal kind, because the average of 359 and 1 degrees is 0, not
+180 (the owner, 2026-12-26):
+
+| Kind | Paths, by their last part |
+| --- | --- |
+| wrapping angle: a direction | headings, course over ground, bearings, the wind's direction, the current's set, the headings of the other tack |
+| signed angle: to either side of a zero | wind angles, rudder angles, roll, pitch, leeway, thrust angle, magnetic variation and deviation |
+| linear | every other number |
+
+The table in the code lists the exact names, each with a test. A structure has no kind of its own,
+so an attitude that SignalK sends as one value is recorded as its JSON text, marked linear.
+
 ### 5.5 Signals and sources
 
 - A signal is a path, a source and a value type. It gets the next local id when first seen. A local
@@ -163,7 +179,9 @@ The unit comes from SignalK's metadata when a delta carries it, and is empty oth
 WASM has no access to the system's NTP state, so the plugin never claims NTP. It gives the engine:
 
 - **GNSS anchors** from `navigation.datetime`, at most every 10 minutes. An anchor is valid only if
-  a position arrived in the 10 s before it, and is otherwise given as not valid;
+  a position arrived in the 10 s before it, and is otherwise given as not valid. One that is not
+  valid does not hold back the next valid one, which is given at once if the last valid one is 10
+  minutes old or there was none (the owner, 2026-12-26);
 - **server anchors**, which the engine makes itself.
 
 `navigation.datetime` can also be the computer's own clock, sent back by another plugin. So values
