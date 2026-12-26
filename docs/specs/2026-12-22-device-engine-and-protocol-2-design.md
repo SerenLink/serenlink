@@ -16,7 +16,8 @@ product, whose code is ported; "protocol 1" is what it speaks.
 1. A simulated boat records, seals, frames, signs and uploads under protocol 2 to the sans-IO
    server and to the reference server, and the two send the same bytes.
 2. Nothing recorded is silently lost: every loss is declared by a gap, and a device trims only
-   what the server reports as backed up. The in-memory hunt holds both under faults.
+   what the server reports as backed up. The in-memory hunt holds both under faults. One device
+   means one copy of its log and key: section 5.4 says what does not hold for two.
 3. One generation of code: when the slice ends, this repository holds no protocol 1 and no v1
    format.
 
@@ -397,6 +398,14 @@ this, and it keeps its data.
 `Hold` is for non-payment and for two copies of a device fighting over its epoch. The device goes
 on recording into its own log. Quota is accounted outside the protocol and never changes a state by
 itself.
+
+**Two running copies of one device are not supported** (the owner, 2026-12-26). A copied disk has
+the same key and the same log, and the server takes both for one device. Their histories part as
+soon as both record, which the server usually notices: it raises an alert, and `Hold` ends a fight.
+Until then each copy trusts marks that the other brought about. So the promise of section 1, that
+every loss is declared, holds for a device that runs once. If one of two copies has a damaged
+record, that record can be lost although the other copy held it whole, and declared only if the
+first one connects again. A disk copied as a backup is safe as long as only one of the two runs.
 
 ## 6. The server core
 
