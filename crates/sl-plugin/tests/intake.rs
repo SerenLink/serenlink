@@ -372,16 +372,48 @@ fn an_anchor_needs_a_source_with_a_position() {
     b.say(1_000, "gps", "navigation.position", at.clone());
     b.say(1_500, "clock", time, clock.clone());
     assert_eq!(b.seen.anchors, []);
-    // Its fix is too old: given, as not valid. The next one comes ten minutes later.
+    // Its fix is too old: given, as not valid, once in ten minutes.
     b.say(20_000, "gps", time, clock.clone());
+    b.say(20_500, "gps", time, clock.clone());
+    // That does not hold back the first valid one, which holds back both.
     b.say(21_000, "gps", "navigation.position", at.clone());
     b.say(22_000, "gps", time, clock.clone());
-    b.say(619_999, "gps", "navigation.position", at);
-    b.say(619_999, "gps", time, clock.clone());
-    b.say(620_000, "gps", time, clock);
+    b.say(23_000, "gps", time, clock.clone());
+    b.say(621_999, "gps", time, clock.clone());
+    b.say(621_999, "gps", "navigation.position", at);
+    b.say(621_999, "gps", time, clock.clone());
+    b.say(622_000, "gps", time, clock);
     b.say(1_300_000, "gps", time, json!("yesterday"));
-    let want = [(20_000, UTC, false), (620_000, UTC, true)];
+    let want = [
+        (20_000, UTC, false),
+        (22_000, UTC, true),
+        (622_000, UTC, true),
+    ];
     assert_eq!(b.seen.anchors, want);
+}
+
+/// A receiver whose fix comes and goes: no ten minutes hold more than one anchor of each sort.
+#[test]
+fn an_anchor_of_each_sort_comes_once_in_ten_minutes() {
+    let mut b = Boat::new();
+    let clock = json!("2027-01-15T08:00:00Z");
+    let at = json!({"latitude": 50.0, "longitude": -4.0});
+    for i in 0..3_600 {
+        let now = i * 1_000;
+        // A fix for 20 s in each 50, but none from 1,200 s to 2,100 s.
+        if i % 50 < 20 && !(1_200..2_100).contains(&i) {
+            b.say(now, "gps", "navigation.position", at.clone());
+        }
+        b.say(now, "gps", "navigation.datetime", clock.clone());
+    }
+    let of = |valid: bool| {
+        let of = b.seen.anchors.iter().filter(move |a| a.2 == valid);
+        Vec::from_iter(of.map(|a| a.0 / 1_000))
+    };
+    // A valid one each ten minutes while there is a fix, and at once when it is back.
+    assert_eq!(of(true), [0, 600, 2_100, 2_700, 3_300]);
+    // One that is not valid only when none was given for ten minutes, of either sort.
+    assert_eq!(of(false), [1_200, 1_800]);
 }
 
 #[test]
