@@ -121,6 +121,17 @@ The time goes to disk syncs, one per class and seal, and to signing and compress
 - [ ] **Step 5: Read `policy.rs` against spec 5.2, row by row.** Each pattern must be a path of the SignalK schema or of a common plugin, and none may name one boat's device number. `each_path_has_its_rule` has a line for each pattern: remove a pattern and see it fail, for three of your choice.
 - [ ] **Step 6: Commit** (`sl-plugin: which values are recorded, and how often`), pull request.
 
+> **Amended 2026-12-26 (#244).** Read against the spec, the prototype's code changed in these places. The tests are now 19.
+>
+> - **Rules (spec 5.2).** `…State` is a state as `…Mode` is a mode: the schema's `operatingState` is text, and was dropped as a path nobody named. Engine hours, `navigation.gnss.*`, `navigation.magneticVariation` and `navigation.trip.log` are in no row of their own, so they are "the rest" of their group: P1, 2 s. An estimated time of arrival is a sensor, as P13 has the time to a point. Two patterns that are in neither the schema nor a common plugin are gone. A raw diagnostic is known by a word of its name: `currentDraw` holds "raw", and was dropped without a count.
+> - **Bursts.** 20 changes in 10 s pass, not 19. A null counts as a change: an alarm that came and went, always the same, had no limit.
+> - **Nulls (spec 5.4).** "Once" is by what was recorded, not by what came. Else a value held back between two nulls let each null through, and a flapping source had no limit.
+> - **Anchors (spec 6).** At most one in 10 minutes, whether valid or not. The prototype gave a valid one at once after one that was not.
+> - **Units (spec 5.4).** From the metadata or empty, for a position too.
+> - `force` is also set for every position: the engine records each one (engine spec 4.2), and takes both through one parameter.
+> - `parse_device_id` is in `settings.rs`, its only user. Task 2 leaves it out of `identity.rs`.
+> - `AnchorSource` is in `sl_proto::record`. `sl-proto` needs no feature here.
+
 ---
 
 ### Task 2: sl-plugin: the files
