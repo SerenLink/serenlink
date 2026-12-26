@@ -97,7 +97,14 @@ fn each_path_has_its_rule() {
         (
             STATE,
             &[
+                // The names of equipment, and of the point the boat is going to.
                 "electrical.batteries.1.name",
+                "propulsion.port.name",
+                "sails.inventory.genoa.name",
+                "sensors.gps.name",
+                "tanks.fuel.0.name",
+                "steering.autopilot.name",
+                "navigation.courseRhumbline.nextPoint.name",
                 "electrical.batteries.1.capacity.stateOfCharge",
                 "electrical.batteries.1.capacity.dischargedEnergy",
                 "electrical.batteries.1.lifetimeDischarge",
@@ -147,6 +154,9 @@ fn each_path_has_its_rule() {
                 "propulsion.port.currentDraw",
                 "propulsion.port.defaultSpeed",
                 "tanks.fuel.0.currentLevel",
+                // Not equipment, but the rest of their groups.
+                "environment.inside.saloon.name",
+                "navigation.destination.name",
             ],
         ),
         (
@@ -154,6 +164,12 @@ fn each_path_has_its_rule() {
             &[
                 "communication.crewNames",
                 "communication.skipperName",
+                // A name that can be a person's.
+                "name",
+                "communication.crew.0.name",
+                "design.aisShipType.name",
+                "myplugin.guest.name",
+                "electrical.batteries.1.ownerName",
                 "design.draft",
                 "electrical.batteries.1.recharge",
                 "sails.area",
@@ -201,6 +217,16 @@ fn each_kind_of_value_is_recorded_as_the_spec_says() {
     assert_eq!(dropped, ["other.text", "other.object"]);
     b.say(0, "s", "other.text", json!("again"));
     assert!(b.intake.take_newly_dropped().is_empty());
+}
+
+#[test]
+fn a_name_is_recorded_of_equipment_only() {
+    let mut b = Boat::new();
+    b.say(0, "s", "tanks.fuel.0.name", json!("Main"));
+    b.say(0, "s", "communication.crew.0.name", json!("private"));
+    assert_eq!(b.of("tanks.fuel.0.name"), [(0, blob("\"Main\""))]);
+    assert_eq!(b.of("communication.crew.0.name"), []);
+    assert_eq!(b.intake.counts().paths_dropped, 1);
 }
 
 #[test]
