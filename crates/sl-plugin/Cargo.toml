@@ -13,9 +13,23 @@ crate-type = ["rlib"]
 [dependencies]
 sl-proto = { workspace = true }
 sl-core = { path = "../sl-core", features = ["zstd"] }
+prost = "0.13"
 serde_json = "1"
 getrandom = "0.4"
+# aws-lc-rs traps in WASM, so `ring`, and ML-KEM from RustCrypto beside it (`hybrid`).
+rustls = { version = "0.23.48", default-features = false, features = ["ring", "std"] }
+ring = "0.17"
+ml-kem = { version = "0.3.4", features = ["getrandom"] }
+webpki-roots = "1"
+tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 
 [dev-dependencies]
+sl-sim = { path = "../sl-sim" }
+sl-hunt = { path = "../sl-hunt" }
+sl-server-core = { workspace = true }
 proptest = "1"
+rand = { version = "0.8", features = ["small_rng"] }
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
+# The server's side of TLS in the tests is AWS-LC, as the gateway's is.
+rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum"] }
 tempfile = "3"

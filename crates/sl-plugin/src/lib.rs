@@ -11,9 +11,13 @@
 //! done now.
 pub mod delta;
 pub mod files;
+pub mod host;
+pub mod hybrid;
 pub mod identity;
 pub mod intake;
+pub mod net;
 pub mod policy;
 pub mod settings;
+pub mod shell;
 pub mod signals;
 pub mod sink;
