@@ -754,6 +754,90 @@ fn a_damaged_block_uploaded_again_may_be_stored_late_and_no_other() {
     );
 }
 
+/// A block that read wrong for a while is declared lost and passed. It reads again after a
+/// restart, and is uploaded in its place in the next epoch: after a later one. No other may be.
+#[test]
+fn a_block_that_read_wrong_for_a_while_may_be_stored_late_and_no_other() {
+    use sl_hunt::op::{Dir::*, FrameDamage::*, Op::*};
+    let (a, b, c) = (rec(0, 2, 1), rec(2, 3, 2), rec(5, 1, 3));
+    let mut late = snap(&[a, b, c]);
+    let order = [b, a, c].map(|r| r.key()).to_vec();
+    late.stored.insert(DEV, [order, Vec::new(), Vec::new()]);
+    assert_eq!(observed(&late), Some(Invariant::OutOfOrder));
+    for (hit, seen) in [(a, None), (c, Some(Invariant::OutOfOrder))] {
+        let sets = [HashSet::from([hit.key()]), HashSet::new(), HashSet::new()];
+        late.misread.insert(DEV, sets);
+        assert_eq!(observed(&late), seen);
+    }
+
+    let s = Scenario {
+        profile: Profile::Storage,
+        devices: 1,
+        capacity: 64 << 20,
+        zstd: false,
+        ops: vec![
+            Record {
+                dev: 0,
+                seconds: 18,
+            },
+            DamageFrame {
+                device: 0,
+                how: OuterChain,
+            },
+            Connect { dev: 0 },
+            Misread {
+                device: 0,
+                class: 2,
+                at: 0,
+            },
+            Pump { dev: 0 },
+            Record { dev: 0, seconds: 9 },
+            Deliver {
+                dev: 0,
+                dir: Up,
+                n: 1,
+            },
+            Reboot { dev: 0 },
+        ],
+    };
+    for target in [Target::Ref, Target::Gateway] {
+        run_on(&s, target).unwrap();
+    }
+}
+
+/// `Misread` lasts until the device restarts, `Corrupt` for ever, and neither undoes the other.
+#[test]
+fn a_misread_ends_with_the_next_restart() {
+    use sl_hunt::device::HuntDevice;
+    let class = Class::P0;
+    let mut d = HuntDevice::new(0, 64 << 20, false);
+    d.record(29);
+    let reads = |d: &HuntDevice| d.log().read_all(class).unwrap().len();
+    let all = reads(&d);
+    let second = d.log().read_all(class).unwrap()[1].offset;
+    d.misread(class, second + 4);
+    d.misread(class, second + 4);
+    assert_eq!(reads(&d), all - 1);
+    assert_eq!(d.misread_blocks()[class.index()].len(), 1);
+
+    // Not in what a clone copies either: it starts over the same bytes.
+    let twin = d.clone_device(1);
+    assert!(reads(&twin) >= all);
+    d.reboot();
+    assert!(reads(&d) >= all);
+    assert_eq!(d.log().read_all(class).unwrap()[1].offset, second);
+
+    // Rot beside it stays: two bytes, as `open` repairs one.
+    d.misread(class, second + 4);
+    d.corrupt(class, second + 4);
+    d.corrupt(class, second + 6);
+    d.reboot();
+    let first = |d: &HuntDevice| d.log().read_all(class).unwrap()[1].offset;
+    assert_ne!(first(&d), second);
+    d.reboot();
+    assert_ne!(first(&d), second);
+}
+
 /// The same in a scenario: the first frame is damaged and quarantined, the second block rots
 /// before it is sent and the third is stored, then rots and has the epoch retired.
 #[test]

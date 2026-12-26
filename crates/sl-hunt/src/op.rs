@@ -170,6 +170,9 @@ pub enum Op {
     /// From its next connection on, `device` speaks only protocol 1, which no server does, or
     /// (`!on`) the current one again.
     OldProtocol { device: usize, on: bool },
+    /// A bit of the byte at `at` (modulo what class `class % 3` holds) reads wrong until `device`
+    /// next restarts, and right again from then on: worn flash or a loose card, not rot.
+    Misread { device: usize, class: u8, at: u64 },
 }
 
 impl Op {
@@ -215,6 +218,7 @@ impl Op {
             Op::CutAtBoot { .. } => "CutAtBoot",
             Op::ReleaseQuarantine { .. } => "ReleaseQuarantine",
             Op::OldProtocol { .. } => "OldProtocol",
+            Op::Misread { .. } => "Misread",
         }
     }
 
@@ -268,6 +272,11 @@ impl Op {
             Op::JumpClock { dev, ms } if ms > 1 => out.push(Op::JumpClock { dev, ms: ms / 2 }),
             Op::Corrupt { dev, class, at } if at > 0 => out.push(Op::Corrupt {
                 dev,
+                class,
+                at: at / 2,
+            }),
+            Op::Misread { device, class, at } if at > 0 => out.push(Op::Misread {
+                device,
                 class,
                 at: at / 2,
             }),
@@ -436,7 +445,7 @@ pub struct GenOptions {
 /// weight zero in every existing profile that does not need them, so its seeds keep generating
 /// the scenarios they always did; giving one a weight changes every seed of that profile
 /// (`HUNTING.md`, "Replay"). `DecoderRun` is a retired family: its slot stays, and generates nothing.
-pub const FAMILIES: [&str; 37] = [
+pub const FAMILIES: [&str; 38] = [
     "Record",
     "Flush",
     "Connect",
@@ -474,18 +483,19 @@ pub const FAMILIES: [&str; 37] = [
     "CutAtBoot",
     "ReleaseQuarantine",
     "OldProtocol",
+    "Misread",
 ];
 
 /// Relative weights of op families per profile, in the order of `FAMILIES`.
-fn weights(profile: Profile) -> [u32; 37] {
-    let mut all = [0; 37];
+fn weights(profile: Profile) -> [u32; 38] {
+    let mut all = [0; 38];
     all[..32].copy_from_slice(&first_weights(profile));
-    // DamageFrame, RotEdge, CutAtBoot, ReleaseQuarantine, OldProtocol.
+    // DamageFrame, RotEdge, CutAtBoot, ReleaseQuarantine, OldProtocol, Misread.
     all[32..].copy_from_slice(&match profile {
-        Profile::Byzantine => [8, 1, 1, 3, 2],
-        Profile::Storage => [2, 5, 5, 1, 1],
-        Profile::Everything => [3, 3, 3, 2, 2],
-        _ => [0; 5],
+        Profile::Byzantine => [8, 1, 1, 3, 2, 0],
+        Profile::Storage => [2, 5, 5, 1, 1, 6],
+        Profile::Everything => [3, 3, 3, 2, 2, 3],
+        _ => [0; 6],
     });
     all
 }
@@ -730,9 +740,14 @@ pub fn generate(profile: Profile, seed: u64, opts: &GenOptions) -> Scenario {
                 device: dev,
                 class: rng.gen_range(0..3),
             },
-            _ => Op::OldProtocol {
+            36 => Op::OldProtocol {
                 device: dev,
                 on: rng.gen_bool(0.5),
+            },
+            _ => Op::Misread {
+                device: dev,
+                class: rng.gen_range(0..3),
+                at: rng.gen_range(0..1 << 20),
             },
         };
         ops.push(op);

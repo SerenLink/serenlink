@@ -38,6 +38,7 @@ plants=(
     "release-forgets-credit|everything|WrongCredit|"
     "release-forgets-credit|byzantine|WrongCredit|--server gateway"
     "silent-drop|storage|SilentDrop|"
+    "jump-undeclared|storage|PrematureTrim SilentLoss|"
 )
 
 # Copied with new times (-m), and the control and the plants each get a target directory: cargo
