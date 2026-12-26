@@ -142,6 +142,9 @@ $H shrink --profile everything --seed 42 --differential --id DIFF-001
   to 8 bits of the header or the trailer of a class's newest record, and one scenario draws only
   one of the two. No op rots both edges of one record: with both gone nothing says that the
   record existed, and the format accepts that silence. `Corrupt` keeps off the other edge too.
+  `Misread` (`storage` and `everything`) is a read that goes wrong for a while: it hits a byte as
+  `Corrupt` does, and the byte reads right again once the device restarts. What the device learnt
+  from the wrong read, and kept in memory alone, is then gone with nothing left to find it by.
   `CutAtBoot` restarts the device with a power cut after some bytes more, then restarts it again.
   `ReleaseQuarantine` is the operator letting go of what a class has in quarantine, after which
   the credit held back for it goes out. These three profiles have a quota of little over one full
@@ -175,12 +178,13 @@ $H shrink --profile everything --seed 42 --differential --id DIFF-001
   `Restore`, `ServerRestart`, `SetState`, `CloneDevice`, `Byzantine`, `CommitDelay`,
   `CommitFail`, `GatewayCrash`, `SlowRead`, `Impostor` (`Relay` and `ForgedServer`), `Publish`, `Fleet`, `Pin`, `ConfigSet`, `ForgeOffer`, `ForgeChunk`,
   `SinkLoss`, `Defer`, `FinishDeferred`, `DamageFrame`, `RotEdge`, `CutAtBoot`,
-  `ReleaseQuarantine` and `OldProtocol`.
+  `ReleaseQuarantine`, `OldProtocol` and `Misread`.
 - **Replay.** A seed names a scenario only for one set of weights. Families are appended with
   weight zero, which changes no seed; giving one a weight changes every seed of that profile.
   Since `DamageFrame` and the four after it, a seed of `storage`, `byzantine` or `everything` in
   an older finding or run no longer gives the scenario it did. Check out the commit it was found
   on, or use the shrunk scenario; that is why a finding keeps its scenario and not its seed.
+  `Misread` did the same to every seed of `storage` and `everything` before it.
   `SetState` drew `Active` twice as often before it drew `Stolen`. The two take data alike, so an
   older seed of `identity`, `everything` or `gateway` keeps its ops but for that state, and its
   uploads. An older seed of `control` keeps its ops, and runs them with anchors and artifacts that
@@ -199,7 +203,7 @@ $H shrink --profile everything --seed 42 --differential --id DIFF-001
 |---|---|
 | `Phantom` | the server stores a block no device made |
 | `Duplicate` | the server stores a block twice. A block is told by its first sequence and its hash: two boots can seal the same bytes |
-| `OutOfOrder` | the server stores one device's blocks out of order (identities without clones). A block whose frame `DamageFrame` damaged is not judged once the epoch of that frame is retired: it arrived in its turn, was quarantined, and the device uploads it again in the new epoch |
+| `OutOfOrder` | the server stores one device's blocks out of order (identities without clones). A block whose frame `DamageFrame` damaged is not judged once the epoch of that frame is retired: it arrived in its turn, was quarantined, and the device uploads it again in the new epoch. Nor is a block whose record `Misread` hit: once declared lost it was passed, and after a restart it reads again |
 | `StoreShrank` | stored blocks disappeared without a restore |
 | `MarkRegressed` | `committed_next` fell within one epoch, without a restore. The epoch is the server's: a gateway can commit one whose Welcome never went out |
 | `PrematureTrim` | a block left a device's readable log while no backup held it, and no gap ever declared it; the op kind is where it vanished |
@@ -207,7 +211,7 @@ $H shrink --profile everything --seed 42 --differential --id DIFF-001
 | `Undelivered` | after the heal, a block is still on a device and not on the server. Two kinds of quarantined frame count as delivered here and in `SilentLoss`, for the server has the bytes, and still count once released: one of an earlier epoch, and one `DamageFrame` damaged, by the driver's own record of what it did. Any other frame of the current epoch does not: it should have been stored |
 | `UnopenedFrame` | a frame the server holds as `Stored` does not open under its device's key, or holds a block that device never sealed in that class |
 | `HiddenOutage` | after the heal, a device was off for some time after sealing something, and no gap in its own P0 blocks on the server, of time missing or of lost P0 records, spans it, compared as `(boot, ms)`; or those gaps together leave out some of the time from the oldest value a class lost with the memory. |
-| `UnexpectedAlert` | alerts in a scenario with no clone, corruption, restore, byzantine op or gateway crash. `Relay` and `ForgedServer` are deliberately not on that list: a scenario holding them stays quiet, so any alert they cause surfaces. In every profile, a device refused as revoked while it was not. In the control profile, also an artifact alert that no forged op, unverifiable offer or failed deferred apply explains |
+| `UnexpectedAlert` | alerts in a scenario with no clone, corruption, misread, restore, byzantine op or gateway crash. `Relay` and `ForgedServer` are deliberately not on that list: a scenario holding them stays quiet, so any alert they cause surfaces. In every profile, a device refused as revoked while it was not. In the control profile, also an artifact alert that no forged op, unverifiable offer or failed deferred apply explains |
 | `Diverged` | (`--differential` only) the two servers sent a device different bytes, or disagree about the oracle's verdict, marks, epochs, stored blocks or alerts |
 | `Panic` | something panicked; the detail is the message |
 | `Livelock` | one pump exchanged messages 10 000 times without going quiet |

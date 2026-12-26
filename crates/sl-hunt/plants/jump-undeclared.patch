@@ -1,0 +1,12 @@
+diff --git a/crates/sl-core/src/log.rs b/crates/sl-core/src/log.rs
+--- a/crates/sl-core/src/log.rs
++++ b/crates/sl-core/src/log.rs
+@@ -829,7 +829,7 @@ impl<S: Storage> DurableLog<S> {
+ 
+     /// Whether a durable gap declares all of `lost`.
+     fn is_declared(&self, lost: &LostRange) -> bool {
+-        let mut declared = self.rot.iter().filter(|known| known.declared);
++        let mut declared = self.rot.iter();
+         declared.any(|known| known.range.contains(lost))
+     }
+ 

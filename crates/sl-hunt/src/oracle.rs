@@ -78,6 +78,10 @@ pub struct Snapshot {
     /// The device uploads what it still holds again in the new epoch, so the copy in `stored`
     /// may come after blocks sealed later, whose own records have since rotted.
     pub damaged_before: BTreeMap<DevKey, [HashSet<BlockKey>; 3]>,
+    /// The blocks that `Misread` hit on their device. It declares one lost and uploads what
+    /// follows; after a restart the block reads right again, and if the server then asks for that
+    /// part once more, in a new epoch say, it comes after blocks sealed later.
+    pub misread: BTreeMap<DevKey, [HashSet<BlockKey>; 3]>,
     /// Every frame the server holds as `Stored`, per device id and class, in arrival order.
     pub frames: BTreeMap<DevKey, [Vec<OpenedFrame>; 3]>,
     /// The time the gaps on the server say is missing, per device id.
@@ -790,7 +794,7 @@ impl Oracle {
                 .iter()
                 .filter(|d| &d.device_id == key)
                 .collect();
-            let again = snap.damaged_before.get(key);
+            let again = [snap.damaged_before.get(key), snap.misread.get(key)];
             for (c, stored) in classes.iter().enumerate() {
                 let mut seen = HashSet::new();
                 for h in stored {
@@ -812,11 +816,12 @@ impl Oracle {
                 }
                 // Order is only meaningful for an identity with one device: with clones,
                 // one copy may deliver a block the other could not. Nor does the place of a
-                // block say when it first arrived, if that was in a frame the driver damaged.
+                // block say when it first arrived, if that was in a frame the driver damaged, or
+                // when it was sealed, if the device could not read it for a while.
                 for d in owners.iter().filter(|_| owners.len() == 1) {
                     let order: Vec<usize> = stored
                         .iter()
-                        .filter(|h| !again.is_some_and(|a| a[c].contains(*h)))
+                        .filter(|h| !again.iter().flatten().any(|a| a[c].contains(*h)))
                         .filter_map(|h| d.ledger.iter().position(|r| r.class == c && r.key() == *h))
                         .collect();
                     if let Some(w) = order.windows(2).find(|w| w[0] > w[1]) {

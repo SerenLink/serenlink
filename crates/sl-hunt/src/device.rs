@@ -208,6 +208,10 @@ pub struct HuntDevice {
     /// `MemStorage::corrupt` toggles, so no byte is hit twice. Offsets are absolute: they
     /// keep naming the same byte while the log trims from the front.
     rotted: [BTreeSet<u64>; 3],
+    /// Those of `rotted` that `misread` has hit: they read right again after a restart.
+    misread: [BTreeSet<u64>; 3],
+    /// The blocks whose records `misread` has hit since the first boot.
+    misread_blocks: [BTreeSet<BlockKey>; 3],
     /// Per class, the other edge of each record `rot_edge` has hit, which `corrupt` leaves alone.
     /// A record whose header and trailer both rot is lost in silence, as spec 4.1 accepts, so
     /// no invariant could be held after it.
@@ -388,6 +392,8 @@ impl HuntDevice {
             defs: defs(),
             step: 0,
             rotted: Default::default(),
+            misread: Default::default(),
+            misread_blocks: Default::default(),
             spared: Default::default(),
             anchoring: false,
             truth: BTreeMap::new(),
@@ -679,6 +685,29 @@ impl HuntDevice {
     /// wrapping round the class, and does nothing once every byte held has. So it does from a
     /// byte `rot_edge` spares.
     pub fn corrupt(&mut self, class: Class, at: u64) {
+        self.hit(class, at);
+    }
+
+    /// As `corrupt`, but the byte reads right again once the device restarts.
+    pub fn misread(&mut self, class: Class, at: u64) {
+        let records = self.log().read_all(class).unwrap_or_default();
+        if let Some(offset) = self.hit(class, at) {
+            self.misread[class.index()].insert(offset);
+            let hit = records
+                .iter()
+                .find(|r| (r.offset..r.next_offset).contains(&offset));
+            let key = hit.map(|r| (r.header.first_seq, r.header.hash));
+            self.misread_blocks[class.index()].extend(key);
+        }
+    }
+
+    /// Per class, the blocks whose records `misread` has hit.
+    pub fn misread_blocks(&self) -> &[BTreeSet<BlockKey>; 3] {
+        &self.misread_blocks
+    }
+
+    /// Flip a bit as `corrupt` says. Returns the offset of the byte.
+    fn hit(&mut self, class: Class, at: u64) -> Option<u64> {
         self.forget_gone();
         let (start, end) = (
             self.log().storage().start(class),
@@ -686,7 +715,7 @@ impl HuntDevice {
         );
         let len = end - start;
         if len == 0 {
-            return;
+            return None;
         }
         let rotted = &self.rotted[class.index()];
         let spared = &self.spared[class.index()];
@@ -696,6 +725,24 @@ impl HuntDevice {
         if let Some(offset) = fresh {
             self.rot(class, offset);
         }
+        fresh
+    }
+
+    /// The device restarts over `storage`, or a copy of it: what `misread` hit there reads right.
+    fn read_right(&self, storage: &mut MemStorage) {
+        for class in Class::ALL {
+            let held = storage.start(class)..storage.end(class);
+            for offset in self.misread[class.index()].iter() {
+                if held.contains(offset) {
+                    storage.corrupt(class, *offset);
+                }
+            }
+        }
+    }
+
+    /// The bytes that have rotted for good.
+    fn rotted_for_good(&self) -> [BTreeSet<u64>; 3] {
+        Class::ALL.map(|c| &self.rotted[c.index()] - &self.misread[c.index()])
     }
 
     fn rot(&mut self, class: Class, offset: u64) {
@@ -756,6 +803,7 @@ impl HuntDevice {
                 self.log().storage().end(class),
             );
             self.rotted[class.index()].retain(|offset| (start..end).contains(offset));
+            self.misread[class.index()].retain(|offset| (start..end).contains(offset));
             self.spared[class.index()].retain(|r| start <= r.start && r.end <= end);
         }
     }
@@ -786,6 +834,9 @@ impl HuntDevice {
         self.jumped = false;
         let (mut storage, mut sink) = self.device.take().expect("device is present").into_parts();
         storage.power_on();
+        self.read_right(&mut storage);
+        self.rotted = self.rotted_for_good();
+        self.misread = Default::default();
         // Opening the log only reads and truncates, which an armed cut does not stop: it falls in
         // what the recorder writes.
         if let Some(bytes) = cut_after {
@@ -1187,6 +1238,7 @@ impl HuntDevice {
         if image.is_dead() {
             image.power_on();
         }
+        self.read_right(&mut image);
         let (device, sealed) = open(cfg, image, sink, &self.baseline, self.mono_ms);
         // The image carries the original's rot, at the same offsets.
         let mut twin = HuntDevice {
@@ -1208,7 +1260,9 @@ impl HuntDevice {
             baseline: self.baseline.clone(),
             defs: defs(),
             step: self.step + 1_000_000 * (index as u64 + 1),
-            rotted: self.rotted.clone(),
+            rotted: self.rotted_for_good(),
+            misread: Default::default(),
+            misread_blocks: self.misread_blocks.clone(),
             spared: self.spared.clone(),
             anchoring: self.anchoring,
             truth: self.truth.clone(),

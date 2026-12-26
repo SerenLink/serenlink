@@ -342,6 +342,7 @@ pub fn quiet(s: &Scenario) -> bool {
                     | Op::GatewayCrash { .. }
                     | Op::DamageFrame { .. }
                     | Op::RotEdge { .. }
+                    | Op::Misread { .. }
             )
     })
 }
@@ -842,6 +843,10 @@ impl<S: ProtocolServer> Driver<S> {
             } if valid(device, self) => {
                 let class = Class::ALL[usize::from(class) % 3];
                 self.devices[device].rot_edge(class, part, bits);
+            }
+            Op::Misread { device, class, at } if valid(device, self) => {
+                let class = Class::ALL[usize::from(class) % 3];
+                self.devices[device].misread(class, at);
             }
             Op::CutAtBoot { device, bytes } if valid(device, self) => {
                 self.devices[device].cut_at_boot(bytes)
@@ -1832,6 +1837,10 @@ impl<S: ProtocolServer> Driver<S> {
                 trust: d.trust_store().clone(),
             });
             snap.restarts.push(d.restarts.clone());
+            let misread = snap.misread.entry(d.device_id).or_default();
+            for (all, hit) in misread.iter_mut().zip(d.misread_blocks()) {
+                all.extend(hit);
+            }
         }
         let ids: BTreeSet<DevKey> = self.devices.iter().map(|d| d.device_id).collect();
         for id in ids {
