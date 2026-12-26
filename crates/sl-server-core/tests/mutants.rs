@@ -55,6 +55,8 @@ enum Fault {
     NoBackupMarks,
     /// A backup mark taken for the current epoch, whichever it was sent for.
     BackupEpochIgnored,
+    /// Backup marks kept for P0 alone.
+    OnlyP0BackedUp,
     /// A new epoch that starts with the backup marks of the one before.
     BackupMarksOutliveTheirEpoch,
     /// A retirement of the current epoch, whichever it names.
@@ -62,6 +64,8 @@ enum Fault {
     NoRestore,
     /// A restore that also takes back a registry change made after the snapshot.
     RegistryRolledBack,
+    /// A restore that leaves the device under the epoch it had.
+    EpochNotRestored,
     /// A restore that leaves the frame archive as it was.
     ArchiveNotRestored,
     RevocationLost,
@@ -69,6 +73,10 @@ enum Fault {
     EveryEpochLoaded,
     UnknownDevicesCommit,
     HeldEpochIssuedAgain,
+    /// An epoch that takes the place of the current one, whichever it was to replace.
+    ReplacedEpochIgnored,
+    /// Reports read back in the order they were made, not by kind.
+    ReportsByTime,
 }
 
 /// `MemStore` with one fault.
@@ -80,6 +88,8 @@ struct Broken {
     backed_up: BTreeMap<DeviceKey, [u64; 3]>,
     /// DEVICE's state when the snapshot was taken.
     snapshot_state: Option<DeviceState>,
+    /// DEVICE's epoch when a restore left it alone.
+    unrestored_epoch: Option<Epoch>,
     /// The archive as it stood when a restore left it alone.
     unrestored_archive: Option<Vec<Archived>>,
 }
@@ -92,6 +102,7 @@ impl Broken {
             held: BTreeSet::new(),
             backed_up: BTreeMap::new(),
             snapshot_state: None,
+            unrestored_epoch: None,
             unrestored_archive: None,
         }
     }
@@ -134,6 +145,18 @@ impl Broken {
                 }
                 (CommitKind::SetState { from, .. }, Fault::StateChangeUnchecked, Some(rec)) => {
                     *from = rec.state
+                }
+                (
+                    CommitKind::NewEpoch {
+                        replaces: Some(replaces),
+                        ..
+                    },
+                    Fault::ReplacedEpochIgnored,
+                    Some(rec),
+                ) => {
+                    if let Some(now) = rec.epoch {
+                        *replaces = now;
+                    }
                 }
                 (CommitKind::RetireEpoch { epoch }, Fault::RetiredEpochIgnored, Some(rec)) => {
                     if let Some(now) = rec.epoch {
@@ -187,6 +210,9 @@ impl Store for Broken {
                 .filter(|c| c.committed_next > 0)
                 .for_each(|c| c.commit_lsn.0 += 1000),
             Fault::NeverRetired => rec.retired = false,
+            Fault::EpochNotRestored if *device == DEVICE => {
+                rec.epoch = self.unrestored_epoch.or(rec.epoch);
+            }
             Fault::QuarantinedBytesLost => rec.quarantined_bytes = [0; 3],
             Fault::BackupMarksOutliveTheirEpoch => {
                 let kept = self.backed_up.entry(*device).or_default();
@@ -257,8 +283,11 @@ impl Store for Broken {
         &mut self,
         device: &DeviceKey,
         epoch: &Epoch,
-        backed_up_next: [u64; 3],
+        mut backed_up_next: [u64; 3],
     ) -> Result<(), StoreError> {
+        if self.fault == Fault::OnlyP0BackedUp {
+            backed_up_next[1..].fill(0);
+        }
         if self.fault == Fault::NoBackupMarks {
             return Ok(());
         }
@@ -302,6 +331,10 @@ impl TestStore for Broken {
                     self.inner.set_state(&DEVICE, state).expect("set state");
                 }
             }
+            Fault::EpochNotRestored => {
+                self.unrestored_epoch = self.inner.epoch(&DEVICE);
+                self.inner.restore();
+            }
             Fault::ArchiveNotRestored => {
                 self.unrestored_archive = Some(self.inner.archive_since(0));
                 self.inner.restore();
@@ -335,7 +368,10 @@ impl TestStore for Broken {
     }
 
     fn epoch(&self, device: &DeviceKey) -> Option<Epoch> {
-        self.inner.epoch(device)
+        match self.unrestored_epoch {
+            Some(kept) if *device == DEVICE => Some(kept),
+            _ => self.inner.epoch(device),
+        }
     }
 
     fn frames(&self, device: &DeviceKey, class: Class) -> Vec<FrameRow> {
@@ -389,7 +425,11 @@ impl TestStore for Broken {
         self.inner.set_device_artifact(device, kind, version)
     }
     fn reports(&self, device: &DeviceKey) -> Vec<ArtifactReport> {
-        self.inner.reports(device)
+        let mut reports = self.inner.reports(device);
+        if self.fault == Fault::ReportsByTime {
+            reports.sort_by_key(|r| r.at_ms);
+        }
+        reports
     }
 }
 
@@ -507,6 +547,12 @@ fn the_contract_catches_a_backup_mark_taken_for_another_epoch() {
 }
 
 #[test]
+#[should_panic(expected = "each class has a backup mark of its own")]
+fn the_contract_catches_backup_marks_kept_for_one_class() {
+    contract_on(Fault::OnlyP0BackedUp);
+}
+
+#[test]
 #[should_panic(expected = "a new epoch starts without a backup mark")]
 fn the_contract_catches_backup_marks_that_outlive_their_epoch() {
     contract_on(Fault::BackupMarksOutliveTheirEpoch);
@@ -524,13 +570,19 @@ fn the_contract_catches_a_restore_that_returns_nothing() {
     contract_on(Fault::NoRestore);
 }
 
-// Each of the next two is caught by one check only: the restore check reads no archive, and
-// the archive check changes no state after its snapshot.
+// Each of the next three is caught by one check only: the restore check reads no archive, and
+// the archive check changes no state and issues no epoch after its snapshot.
 
 #[test]
 #[should_panic(expected = "a restore keeps the registry's changes")]
 fn the_contract_catches_a_restore_that_takes_back_the_registry() {
     contract_on(Fault::RegistryRolledBack);
+}
+
+#[test]
+#[should_panic(expected = "a restore takes the epoch back to the snapshot")]
+fn the_contract_catches_a_restore_that_keeps_the_epoch() {
+    contract_on(Fault::EpochNotRestored);
 }
 
 #[test]
@@ -567,6 +619,18 @@ fn the_contract_catches_an_unknown_device_that_commits() {
 #[should_panic(expected = "the current epoch cannot be issued again")]
 fn the_contract_catches_an_epoch_issued_twice() {
     contract_on(Fault::HeldEpochIssuedAgain);
+}
+
+#[test]
+#[should_panic(expected = "an epoch that is not current cannot be replaced")]
+fn the_contract_catches_an_epoch_that_replaces_any_other() {
+    contract_on(Fault::ReplacedEpochIgnored);
+}
+
+#[test]
+#[should_panic(expected = "reports read back by kind, the latest of each")]
+fn the_contract_catches_reports_not_read_back_by_kind() {
+    contract_on(Fault::ReportsByTime);
 }
 
 // The store.

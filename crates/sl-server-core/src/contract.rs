@@ -27,12 +27,13 @@ const THIRD: DeviceKey = [0xd3; 16];
 const OTHER_HARDWARE: &str = "sl-other";
 const E1: Epoch = [1; 16];
 const E2: Epoch = [2; 16];
+const E3: Epoch = [3; 16];
 
 type Check<S> = fn(&mut S);
 
 /// Put a store from `make` through every check, a fresh one for each.
 pub fn check_store<S: TestStore>(make: impl Fn() -> S) {
-    let checks: [(&str, Check<S>); 27] = [
+    let checks: [(&str, Check<S>); 28] = [
         (
             "an unknown device loads as none",
             unknown_device_loads_as_none,
@@ -88,6 +89,10 @@ pub fn check_store<S: TestStore>(make: impl Fn() -> S) {
         (
             "an epoch id is never issued twice",
             an_epoch_id_is_never_issued_twice,
+        ),
+        (
+            "an epoch replaces only the current one",
+            an_epoch_replaces_only_the_current_one,
         ),
         ("the archive", the_archive_lists_what_committed),
         (
@@ -761,10 +766,38 @@ fn the_backup_mark_follows_the_current_epoch<S: TestStore>(store: &mut S) {
         2,
         "a backup mark never goes down"
     );
-    commit(store, &[new_epoch(3, DEVICE, Some(E1), E2, 0)]);
+    commit(
+        store,
+        &[
+            frame(
+                3,
+                DEVICE,
+                E1,
+                0,
+                row(Class::P1, 0, 2, 6, FrameStatus::Stored),
+            ),
+            frame(
+                4,
+                DEVICE,
+                E1,
+                0,
+                row(Class::P2, 0, 4, 7, FrameStatus::Stored),
+            ),
+        ],
+    );
+    store
+        .record_backup(&DEVICE, &E1, [2, 1, 3])
+        .expect("record");
+    let marks = |store: &mut S| load(store, &DEVICE).classes.map(|c| c.backed_up_next);
     assert_eq!(
-        load(store, &DEVICE).classes[0].backed_up_next,
-        0,
+        marks(store),
+        [2, 1, 3],
+        "each class has a backup mark of its own"
+    );
+    commit(store, &[new_epoch(5, DEVICE, Some(E1), E2, 0)]);
+    assert_eq!(
+        marks(store),
+        [0; 3],
         "a new epoch starts without a backup mark"
     );
 }
@@ -795,6 +828,7 @@ fn a_restore_returns_to_the_snapshot_and_keeps_the_registry<S: TestStore>(store:
             row(Class::P0, 1, 1, 6, FrameStatus::Stored),
         )],
     );
+    commit(store, &[new_epoch(4, DEVICE, Some(E1), E2, 0)]);
     store
         .register(
             THIRD,
@@ -817,8 +851,13 @@ fn a_restore_returns_to_the_snapshot_and_keeps_the_registry<S: TestStore>(store:
     );
     let rec = load(store, &DEVICE);
     assert_eq!(
-        (rec.epoch, rec.state),
-        (Some(E1), DeviceState::Hold),
+        (rec.epoch, store.epoch(&DEVICE)),
+        (Some(E1), Some(E1)),
+        "a restore takes the epoch back to the snapshot"
+    );
+    assert_eq!(
+        rec.state,
+        DeviceState::Hold,
         "a restore keeps the registry's changes"
     );
     assert!(
@@ -1004,6 +1043,22 @@ fn an_epoch_id_is_never_issued_twice<S: TestStore>(store: &mut S) {
         load(store, &DEVICE).epoch,
         Some(E2),
         "the device keeps its epoch when an earlier one is refused"
+    );
+}
+
+fn an_epoch_replaces_only_the_current_one<S: TestStore>(store: &mut S) {
+    registered(store);
+    commit(store, &[new_epoch(1, DEVICE, None, E1, 0)]);
+    commit(store, &[new_epoch(2, DEVICE, Some(E1), E2, 0)]);
+    assert_eq!(
+        commit(store, &[new_epoch(3, DEVICE, Some(E1), E3, 0)]),
+        [Outcome::Stale],
+        "an epoch that is not current cannot be replaced"
+    );
+    assert_eq!(
+        load(store, &DEVICE).epoch,
+        Some(E2),
+        "the device keeps its epoch when another was to be replaced"
     );
 }
 
@@ -1388,31 +1443,36 @@ fn report(
 
 fn a_report_is_kept_latest_per_kind<S: TestStore>(store: &mut S) {
     registered(store);
+    // Made in another order than by kind.
+    let refused = report(
+        ArtifactKind::Firmware,
+        7,
+        artifact::Outcome::Refused,
+        Refusal::ThresholdNotMet.code().into(),
+        1_000,
+    );
     let failed = report(
         ArtifactKind::Tables,
         2,
         artifact::Outcome::Failed,
         Reason::Hash as u32,
-        1_000,
+        2_000,
     );
     let applied = report(
         ArtifactKind::Tables,
         2,
         artifact::Outcome::Applied,
         Reason::None as u32,
-        2_000,
-    );
-    let refused = report(
-        ArtifactKind::Firmware,
-        7,
-        artifact::Outcome::Refused,
-        Refusal::ThresholdNotMet.code().into(),
         3_000,
     );
-    for r in [&failed, &applied, &refused] {
+    for r in [&refused, &failed, &applied] {
         store.record_report(r).expect("record");
     }
-    assert_eq!(store.reports(&DEVICE), vec![applied, refused], "by kind");
+    assert_eq!(
+        store.reports(&DEVICE),
+        vec![applied, refused],
+        "reports read back by kind, the latest of each"
+    );
     assert!(
         store.reports(&OTHER).is_empty(),
         "one device's reports are not another's"
