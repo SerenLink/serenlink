@@ -10,7 +10,7 @@ use sl_proto::block::Block;
 use sl_proto::frame::block_hash;
 use sl_proto::ids::Class;
 use sl_proto::value::Value;
-use sl_proto::wire::{Body, DeviceState, Envelope, Frame};
+use sl_proto::wire::{Body, DeviceState, Envelope, Frame, Mark};
 use sl_server_core::store::FrameStatus;
 use sl_server_core::test_identity;
 
@@ -277,6 +277,91 @@ pub fn a_cloned_device_raises_an_alert_and_neither_copy_loses_data<S: NewServer>
                 );
             }
         }
+    }
+}
+
+/// Whether `msg` is a Welcome, whose marks are kept in `marks` as (committed, backed up).
+fn welcomed(msg: &Envelope, marks: &mut Vec<(u64, u64)>) -> bool {
+    let Some(Body::Welcome(welcome)) = &msg.body else {
+        return false;
+    };
+    let of = |m: &Mark| (m.committed_next, m.backed_up_next);
+    *marks = welcome.marks.iter().map(of).collect();
+    true
+}
+
+/// How many records boat `i` holds, per class.
+fn held<S: ProtocolServer>(w: &World<S>, i: usize) -> [usize; 3] {
+    Class::ALL.map(|class| w.boats[i].log().read_all(class).unwrap().len())
+}
+
+pub fn marks_belong_to_the_epoch_they_were_made_in<S: NewServer>() {
+    let mut w = World::<S>::new(1, ROOMY);
+    let id = w.boats[0].device_id;
+    w.boats[0].run(20);
+    w.settle();
+    let copy = w.boats[0].clone_device();
+    let copy = w.add_unregistered(copy);
+    w.boats[0].run(120);
+    w.send_now(0);
+    w.boats[copy].run(20);
+    w.boats[copy].flush();
+    let first = w.server.epoch(&id);
+
+    // The copy is behind the marks, so it gets a fresh epoch. It sends nothing under it, and the
+    // server backs up all it has. At the next Welcome the marks of that epoch are still zero.
+    let mut marks = Vec::new();
+    assert!(w.connect_until(copy, |msg| welcomed(msg, &mut marks)));
+    let second = w.server.epoch(&id);
+    assert_ne!(first, second);
+    let before = held(&w, copy);
+    assert!(before.iter().all(|n| *n > 0), "{before:?}");
+    w.backup();
+    assert!(w.connect_until(copy, |msg| welcomed(msg, &mut marks)));
+    assert_eq!(w.server.epoch(&id), second);
+    assert_eq!(marks, [(0, 0); 3]);
+    assert_eq!(held(&w, copy), before);
+
+    w.settle();
+    for class in Class::ALL {
+        let stored = w.server.stored_hashes(&id, class);
+        for boat in &w.boats {
+            let sealed = &boat.truth[class.index()];
+            assert!(sealed.iter().all(|hash| stored.contains(hash)), "{class:?}");
+        }
+    }
+}
+
+pub fn the_marks_are_taken_for_every_class_or_for_none<S: NewServer>() {
+    // Both copies hold the same P1, so its chain agrees at the mark whichever of them uploaded
+    // it. Their P0 differs, as each boot declares itself there. `more`: whether the original's
+    // P0 ends below the mark or beyond it.
+    for more in [0, 60] {
+        let mut w = World::<S>::new(1, ROOMY);
+        let id = w.boats[0].device_id;
+        w.boats[0].run(20);
+        w.settle();
+        w.disconnect(0);
+        w.boats[0].run(60);
+        w.boats[0].flush();
+        let copy = w.boats[0].clone_device();
+        let copy = w.add_unregistered(copy);
+        w.boats[0].run(more);
+        w.boats[0].flush();
+        w.connect(copy);
+        w.backup();
+        let (epoch, before) = (w.server.epoch(&id), held(&w, 0));
+        let mark = w.server.committed_next(&id, Class::P1);
+        assert!(mark > 0 && mark <= w.boats[0].log().next_seq(Class::P1));
+
+        w.connect(0);
+        assert_ne!(w.server.epoch(&id), epoch, "{more}");
+        assert_eq!(held(&w, 0), before, "{more}");
+        assert_eq!(
+            Class::ALL.map(|class| w.server.committed_next(&id, class)),
+            Class::ALL.map(|class| w.boats[0].log().next_seq(class)),
+            "{more}"
+        );
     }
 }
 
