@@ -82,6 +82,8 @@ macro_rules! suite_list {
                 a_frame_the_server_cannot_open_does_not_wedge_the_cursor,
                 a_frame_damaged_on_its_way_is_not_acknowledged_and_comes_again,
                 a_cloned_device_raises_an_alert_and_neither_copy_loses_data,
+                marks_belong_to_the_epoch_they_were_made_in,
+                the_marks_are_taken_for_every_class_or_for_none,
                 a_full_buffer_gives_up_raw_capture_first_and_says_so,
                 clones_whose_counters_match_but_whose_content_differs_both_arrive,
                 a_hold_applied_while_connected_loses_nothing,
