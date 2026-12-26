@@ -132,6 +132,12 @@ The time goes to disk syncs, one per class and seal, and to signing and compress
 > - `parse_device_id` is in `settings.rs`, its only user. Task 2 leaves it out of `identity.rs`.
 > - `AnchorSource` is in `sl_proto::record`. `sl-proto` needs no feature here.
 
+> **Amended 2026-12-26 (#257).** Three decisions of the owner of the same day, which spec 5.2, 5.4 and 6 now hold. The tests are now 23.
+>
+> - **Anchors.** One that is not valid does not hold back the next valid one. This replaces what #244 says of them above: ten minutes hold at most one valid anchor and one that is not, and none that is not valid comes within ten minutes after a valid one.
+> - **Names.** `.name` is a state under `electrical`, `propulsion`, `sails`, `sensors` and `tanks` only. Under `environment` and `navigation` it is "the rest" of its group (P1, 2 s, its text recorded), but `nextPoint.name` and the like are the route's, a state. Under `steering` it is a state, as all of `steering` is. Under any other root its text is dropped and counted.
+> - **Kinds.** `signals.rs` gives a number the kind of its path's last part. One exception: under `propulsion`, `pitch` is linear, because the schema's `propulsion.*.drive.propeller.pitch` is a length in metres.
+
 ---
 
 ### Task 2: sl-plugin: the files
