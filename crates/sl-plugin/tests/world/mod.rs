@@ -497,9 +497,10 @@ impl Host for World {
         self.hit();
         self.statuses.push(text.into());
     }
+    /// Shown also if the call then panics: what a plugin said last is what the owner sees.
     fn error(&mut self, text: &str) {
-        self.hit();
         self.errors.push(text.into());
+        self.hit();
     }
     fn self_path(&mut self, path: &str) -> Option<String> {
         self.hit();

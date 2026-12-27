@@ -244,6 +244,23 @@ The time goes to disk syncs, one per class and seal, and to signing and compress
 - [ ] **Step 5: `HUNTING.md`:** how to run it, how to replay a seed, and that a finding here may be the plugin's, the engine's or the reference server's.
 - [ ] **Step 6: Commit** (`sl-plugin: seeded faults, judged by the hunt's oracle`), pull request.
 
+> **Amended 2026-12-27 (#247).** The prototype's hunt ran on the merged shell without a finding, but it could not see some faults, and it hid the slot's own restart. It was written again on the same frame.
+>
+> What it does that the prototype did not:
+>
+> - **The slot restarts by itself.** The prototype called `start` as soon as `enter` returned false. Now `start` is called only after a kill, a clean stop, a start that failed, or the plugin's own word that it has stopped. A slot that neither runs, nor waits for at most a minute, nor says that it has stopped is a failure.
+> - **More faults:** a server that answers pings only, files that cannot be written, a computer whose clock starts at 0 again. The server's pings come every 30 s, as the gateway's do.
+> - **A stricter account.** A value must be on the server under its own path. A declared number excuses one value, not any number of them, and only one where the value's block would have been. The prototype added up the numbers of all gaps, also of those declared more than once.
+> - **All must be well in the end:** each value of a minute late in the heal is on the server, the status is "Up to date", and there is one connection.
+> - **Floors:** the default seeds must reach each kind of fault and of loss.
+> - Each seed is 500 steps of faults, not 300, and the small log has 8,000 bytes, not 24,000: the server is away for too short a time to fill more.
+>
+> **One fault found, in the plugin** (seed 125): if a restart failed and the call that told the host so did not end either, the plugin never started again and did not say so. `Slot::restart` now puts back what a restart needs before that call. `a_panic_while_it_says_that_a_restart_failed_is_not_its_end` in `shell.rs`, which now has 18 tests.
+>
+> **Planted bugs**, each found: the three of Step 4, by 12, 12 of the 12 default seeds and 4 of the 40 seeds 100 to 139; and nothing is uploaded (12 of 12), one value in fifty is dropped (11), a failed restart is the end (5), a restart leaves the old socket open (2).
+>
+> `World::error` keeps the text also if the call then panics.
+
 ---
 
 ### Task 5: sl-plugin: the package, in a real SignalK
