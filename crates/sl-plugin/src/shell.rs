@@ -570,20 +570,19 @@ impl Slot {
         host.debug("the last call did not end: starting again from disk");
         let opened = Shell::open(host, build, home, &settings, now_ms);
         let mut start = self.start.take()?;
-        let shell = match opened {
-            Ok(shell) => {
-                start.not_before_ms = 0;
-                start.failed = None;
-                Some(Box::new(shell))
-            }
+        start.failed = opened.as_ref().err().cloned();
+        if opened.is_ok() {
+            start.not_before_ms = 0;
+        }
+        // Put back before the host is told, which may panic too.
+        self.start.set(Some(start));
+        match opened {
+            Ok(shell) => Some(Box::new(shell)),
             Err(why) => {
                 host.error(&why);
-                start.failed = Some(why);
                 None
             }
-        };
-        self.start.set(Some(start));
-        shell
+        }
     }
 
     pub fn stop(&self, host: &mut impl Host, now_ms: u64) {

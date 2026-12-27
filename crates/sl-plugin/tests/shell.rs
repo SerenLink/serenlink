@@ -340,6 +340,28 @@ fn a_panic_while_it_starts_again_is_not_its_end() {
 }
 
 #[test]
+fn a_panic_while_it_says_that_a_restart_failed_is_not_its_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut world = World::new(10);
+    let slot = started(&mut world, dir.path());
+    let seed = dir.path().join("seed");
+    let kept = std::fs::read(&seed).unwrap();
+    std::fs::write(&seed, b"short").unwrap();
+    assert_eq!(
+        enter(&slot, &mut world, |_, _| panic!("planted")),
+        Some(false)
+    );
+    // After the call that says it starts again.
+    world.panic_in = Some(1);
+    assert_eq!(enter(&slot, &mut world, |_, _| ()), None);
+    assert_eq!(world.panic_in, None);
+    assert_eq!(world.errors.len(), 1, "{:?}", world.errors);
+    std::fs::write(&seed, &kept).unwrap();
+    world.advance(60_000);
+    assert_eq!(enter(&slot, &mut world, |_, _| ()), Some(true));
+}
+
+#[test]
 fn it_never_has_two_connections() {
     let dir = tempfile::tempdir().unwrap();
     let mut world = World::new(11);
