@@ -304,6 +304,22 @@ nix develop .#plugin -c node crates/sl-plugin/signalk/run.mjs "$T/signalk" "$T/o
 - [ ] **Step 6: Without a trust store** (`SL_PLUGIN_TRUST_STORE` unset, `cargo build` as in `package.sh`): SignalK shows "this build has no trust store", and the server runs on.
 - [ ] **Step 7: Commit** (`sl-plugin: the npm package, tried in a real SignalK`), pull request with the table of times.
 
+> **Amended 2026-12-27 (#248).** Tried in SignalK at the pinned commit, all steps with the expected result except the time of Step 4. What differs from the prototype:
+>
+> - **A run takes about 135 s, not 80.** The last values wait in a frame that is not full, and the engine sends such a frame after 60 s (`FRAME_AFTER_MS`). With `SIGNALS=900 WAIT=180` it is about 5 minutes.
+> - **The module is checked before it is packed.** `signalk/check.mjs` is new: `package.sh` runs the module with it, outside SignalK, and refuses one that does not start, that has no trust store, or whose status says "development build" when it should not, or does not when it should.
+> - `package.sh` sets both variables always. In the prototype a `SL_PLUGIN_DEV_ROOT` of the caller got into a package without that name. `build.rs` refuses an empty file.
+> - **`exports.rs`:** an export whose answer does not fit SignalK's buffer asks for a larger one; the prototype cut the text. The buffers for SignalK are freed with the layout they were made with.
+> - **`run.mjs` is stricter.** A value counts under its own path and once. A lost one must lie before a kill and also in the time of a declared outage; the prototype only did the first. The plugin must have started exactly as often as it was made to, so that a restart after a trap shows, and its status must never be an error. It prints the load and the time to the Welcome.
+> - **`timing.cjs`** replaces its file whole, since SignalK is killed at any time, and times `plugin_stop` too.
+> - **`dev_server.rs`** ends a connection without a session after 10 s and pings every 30 s, as the gateway does.
+> - The README says that the plugin cannot close its files to other users (spec 8), and what to do when it stopped.
+> - The manifests keep `main`'s versions; the prototype's were older.
+>
+> `plugin.wasm` has 1,705,383 bytes of 2,097,152.
+>
+> **Step 5** fails as it should: `lost with no kill to explain it: 160; lost and in no gap: 280`.
+
 ---
 
 ### Task 6: CI: the plugin's job
