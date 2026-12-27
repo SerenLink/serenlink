@@ -133,6 +133,67 @@ jobs:
         if: steps.attest.outputs.attested != 'true'
         run: nix develop -c scripts/ci-checks.sh hunt
 
+  # The SignalK plugin: its WASM build and size, then a real SignalK server with it installed, fed
+  # and killed twice (crates/sl-plugin/signalk/run.mjs). It always runs here: scripts/local-ci.sh
+  # does not cover it. SignalK is pinned to a commit, and its npm packages to a date.
+  plugin:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash   # with pipefail: a failure before `| tee` counts
+    env:
+      SIGNALK: 57e9dc5058a57449a9b904630bc45685e93e866c
+      SIGNALK_DEPS: "2026-12-25"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: cachix/install-nix-action@v32
+      # The cache key as in the `rust` job, with the plugin shell's rustc.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: plugin-${{ hashFiles('Cargo.toml') }}
+          cmd-format: nix develop .#plugin --ignore-environment --keep HOME -c {0}
+      # It traps in WASM: the plugin has `ring`. Only its tests and dev_server may have the other.
+      - name: No aws-lc-rs in the plugin
+        run: |
+          nix develop -c cargo tree --locked -p sl-plugin -e normal --prefix none > "$RUNNER_TEMP/tree"
+          grep -q '^sl-plugin ' "$RUNNER_TEMP/tree"
+          ! grep '^aws-lc' "$RUNNER_TEMP/tree"
+      - name: Test keys, and the package made with them
+        run: |
+          nix develop -c cargo build --locked -p sl-plugin --example dev_server
+          target/debug/examples/dev_server init "$RUNNER_TEMP/keys"
+          nix develop .#plugin -c crates/sl-plugin/package.sh \
+            "$RUNNER_TEMP/keys/trust-store" "$RUNNER_TEMP/keys/root.der" "$RUNNER_TEMP/out"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: signalk-serenlink-dev
+          path: ${{ runner.temp }}/out/*.tgz
+      - id: signalk
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/signalk
+          key: signalk-${{ env.SIGNALK }}-${{ env.SIGNALK_DEPS }}
+      - name: Build the pinned SignalK
+        if: steps.signalk.outputs.cache-hit != 'true'
+        run: |
+          git init -q "$RUNNER_TEMP/signalk"
+          git -C "$RUNNER_TEMP/signalk" fetch -q --depth 1 \
+            https://github.com/SignalK/signalk-server "$SIGNALK"
+          git -C "$RUNNER_TEMP/signalk" checkout -q FETCH_HEAD
+          nix develop .#plugin -c bash -c 'cd "$RUNNER_TEMP/signalk" &&
+            npm install --before="$SIGNALK_DEPS" --ignore-scripts --no-audit --no-fund &&
+            npm run build:workspaces && npm run build'
+      - id: signalk-run
+        name: The plugin in SignalK, killed twice
+        run: |
+          nix develop .#plugin -c node crates/sl-plugin/signalk/run.mjs "$RUNNER_TEMP/signalk" \
+            "$RUNNER_TEMP/out/package" target/debug/examples/dev_server \
+            "$RUNNER_TEMP/keys" "$RUNNER_TEMP/work" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: What SignalK and the server said
+        if: failure() && steps.signalk-run.outcome == 'failure'
+        run: tail -n 100 "$RUNNER_TEMP"/work/*.log
+
   # Each committed payload vector against its rule in the CDDL, with the reference `cddl` tool
   # (ADR 0014) from the flake's pinned nixpkgs. It takes seconds, so it always runs here and is
   # not part of the local CI attestation.
