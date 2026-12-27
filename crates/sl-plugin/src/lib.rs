@@ -13,9 +13,14 @@
 //! `shell` puts the engine, `intake` and `net` together. Its `Slot` holds the shell between
 //! SignalK's calls: a call that panics leaves none, and the next one opens a new boot from disk.
 //!
+//! `exports` is what SignalK calls. It and `host::SignalK` need WASM: everything else is built and
+//! tested natively.
+//!
 //! SignalK calls the plugin on its main thread, so nothing here waits: a call does what can be
 //! done now.
 pub mod delta;
+#[cfg(target_family = "wasm")]
+mod exports;
 pub mod files;
 pub mod host;
 pub mod hybrid;
