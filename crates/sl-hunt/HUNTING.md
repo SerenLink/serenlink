@@ -197,6 +197,38 @@ $H shrink --profile everything --seed 42 --differential --id DIFF-001
   which the failure showed (`Heal` for the end-of-run check).
 - `--skip` takes signatures. Skipped seeds are counted, not shown.
 
+## The SignalK plugin
+
+`crates/sl-plugin/tests/hunt.rs` hunts the whole plugin: its files, its TLS connection and the
+engine, against the reference server in `tests/world`. The binary above does not know it. It is a
+test, and CI runs its default seeds.
+
+```bash
+nix develop -c cargo nextest run -p sl-plugin --test hunt                              # seeds 0..12
+SEEDS=5000..5200 nix develop -c cargo nextest run -p sl-plugin --test hunt --no-capture
+SEEDS=125..126 TRACE=1 nix develop -c cargo nextest run -p sl-plugin --test hunt --no-capture
+```
+
+- **A run** is 500 s of values with faults, then 900 s without. The faults: a connection that is
+  cut, delayed, split or silent, a server that is down or answers pings only, a panic in any call
+  of the host, a kill of the process or of the computer, a clean restart, a jump of the clock,
+  files that cannot be written. Every fourth seed has a log so small that it evicts.
+- **The judges.** The oracle, with the invariants below. An account of every value: it is on the
+  server at its time and under its path, or a gap there covers it. The values of the last minute
+  must all be there. The plugin runs, or waits at most a minute for its next restart, or has said
+  that it stopped: only then does the test start it again. In the end the status is "Up to date"
+  over one connection.
+- **Floors.** The default seeds must reach each kind of fault and of loss so many times. A change
+  that lets a floor fail has made the hunt weaker: mend the hunt, do not lower the floor.
+- **Replay.** A seed prints the same line each time. `TRACE=1` prints each fault with its step and
+  time, each start and restart, and the place of each panic. A change to the faults, or to the
+  calls the plugin makes of its host, gives a seed another scenario: name the commit in a finding.
+  There is no shrinker.
+- **Whose fault it is.** A finding here may be the plugin's, the engine's, the reference server's or
+  the test's own. If the oracle's signature is one that the binary finds too, it is the engine's or
+  the server's: file it as above. If the account says that a value is lost, look first for the gap
+  that should cover it in the text of the failure, and at what ran at that time in the trace.
+
 ## Invariants
 
 | Name | Meaning |
