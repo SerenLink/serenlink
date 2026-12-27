@@ -324,6 +324,14 @@ nix develop .#plugin -c node crates/sl-plugin/signalk/run.mjs "$T/signalk" "$T/o
 
 ### Task 6: CI: the plugin's job
 
+> **Amended 2026-12-28 (#249).** As built, the job differs from the text below:
+>
+> - `actions/upload-artifact@v7` and `actions/cache@v6`, the current major versions.
+> - `defaults: { run: { shell: bash } }`, for `pipefail`.
+> - A step of its own fails if `aws-lc-rs` is among the plugin's normal dependencies: it traps in WASM. `dev_server` and the tests may have it.
+> - After a failure the last lines of SignalK's and the server's logs are shown.
+> - The plugin's hunt is not in this job: it is one of the workspace's tests, which the `rust` job runs.
+
 For the main session: `.github` is the owner's to approve.
 
 **Files:**
