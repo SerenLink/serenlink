@@ -323,6 +323,41 @@ fn a_start_that_fails_again_is_tried_a_minute_later_and_then_given_up() {
     assert!(last.contains("stopped") && last.contains("seed"), "{last}");
 }
 
+/// Each panic leaves some of the plugin's stack behind, also when they are hours apart.
+#[test]
+fn after_ten_restarts_in_all_it_stays_stopped() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut world = World::new(9);
+    let slot = started(&mut world, dir.path());
+    let restart = |world: &mut World| {
+        let panicked = enter(&slot, world, |_, _| panic!("planted"));
+        assert_eq!(panicked, Some(false));
+        world.advance(3_600_000);
+        enter(&slot, world, |_, _| ())
+    };
+    for n in 1..=5 {
+        assert_eq!(restart(&mut world), Some(true), "restart {n}");
+    }
+    // The owner's own restart gives nothing back.
+    let start = |world: &mut World| {
+        let (home, now) = (Home::new(dir.path()), world.now_ms);
+        slot.start(world, build(), home, settings(true), now)
+    };
+    start(&mut world).unwrap();
+    for n in 6..=10 {
+        assert_eq!(restart(&mut world), Some(true), "restart {n}");
+    }
+    start(&mut world).unwrap();
+    assert!(world.errors.is_empty(), "{:?}", world.errors);
+
+    assert_eq!(restart(&mut world), None);
+    assert_eq!(enter(&slot, &mut world, |_, _| ()), None);
+    let end = "stopped after 10 restarts, restart SignalK";
+    assert_eq!(world.errors, [end]);
+    assert_eq!(start(&mut world), Err(end.into()));
+    assert_eq!(enter(&slot, &mut world, |_, _| ()), None);
+}
+
 #[test]
 fn a_panic_while_it_starts_again_is_not_its_end() {
     let dir = tempfile::tempdir().unwrap();

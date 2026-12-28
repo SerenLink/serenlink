@@ -226,7 +226,10 @@ seals what was open as of the earlier time.
 - **Panic.** Each export sets a flag when it starts and clears it when it ends. An export that finds
   the flag set drops the engine unused, and opens it again from disk with a new boot id. After three
   such restarts within an hour the plugin stops and shows an error. What was in memory is lost, at
-  most 5 s, and the new boot declares it.
+  most 5 s, and the new boot declares it. SignalK keeps the plugin's instance, so a call that did
+  not end leaves its stack and its memory behind, and turning the plugin off and on does not give
+  them back. After 10 such calls in all, the next one stops the plugin until SignalK is restarted,
+  and its error says so.
 - **Disk full or failing.** The engine declares what it could not store. The status shows it. The
   log has a size limit, 1 GiB by default, and evicts the oldest data of the lowest class first.
 - **Stop.** `plugin_stop` flushes the recorder and closes the files. It does not wait for an upload.
