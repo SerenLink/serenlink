@@ -29,6 +29,7 @@ use sl_sim::server::ProtocolServer;
 use world::*;
 
 /// Of faults, one a second at most.
+const WORN_OUT: &str = "stopped after 10 restarts, restart SignalK";
 const STEPS: usize = 500;
 /// The longest wait between two attempts to connect is five minutes.
 const HEAL_STEPS: usize = 900;
@@ -90,6 +91,8 @@ struct Counts {
     restarts: usize,
     waits: usize,
     gave_up: usize,
+    /// Of these, the times that only a restart of SignalK helped.
+    worn_out: usize,
     /// Starts by SignalK or its owner, and those that failed.
     starts: usize,
     refused_starts: usize,
@@ -391,9 +394,9 @@ impl Hunt {
         if !matches!(ran, Ok(true)) {
             self.phase = Phase::Disconnected;
         }
-        let gave_up = self.world.errors[errors..]
-            .iter()
-            .any(|text| text.starts_with("stopped after 3 restarts within an hour"));
+        let gave_up = self.world.errors[errors..].iter().any(|text| {
+            text.starts_with("stopped after 3 restarts within an hour") || text == WORN_OUT
+        });
         let tried = self.world.debugs[debugs..]
             .iter()
             .any(|text| text.contains("starting again from disk"));
@@ -451,7 +454,13 @@ impl Hunt {
         if let State::Stopped(at) = self.state
             && self.world.now_ms >= at
         {
-            self.start();
+            // What the error tells the owner to do.
+            if self.world.errors.last().is_some_and(|e| e == WORN_OUT) {
+                self.counts.worn_out += 1;
+                self.kill();
+            } else {
+                self.start();
+            }
         }
         if self.world.now_ms - self.pinged_ms >= PING_MS && !self.world.silent {
             self.pinged_ms = self.world.now_ms;

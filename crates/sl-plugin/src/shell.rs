@@ -465,6 +465,10 @@ const MAX_RESTARTS: usize = 3;
 const RESTART_MS: u64 = 3_600_000;
 /// The wait for the next restart after one that failed: deltas come many times a second.
 const RESTART_AGAIN_MS: u64 = 60_000;
+/// Calls that did not end, since SignalK loaded the plugin, before it stays stopped. Each leaves its
+/// part of the 1 MiB stack behind, and its heap. Without any stack left, a call could not even say so.
+/// The deepest call measured used 57 KiB, a whole session in `plugin_start`: 10 of those fit.
+const MAX_LOST_CALLS: usize = 10;
 
 /// Runs the shell for calls of which any may panic. In WASM a panic ends the call at once: nothing
 /// is unwound, memory is as it was in the middle, and SignalK goes on calling. So a call takes
@@ -478,6 +482,9 @@ pub struct Slot {
     /// The shell's socket after the last call that ended, for closing it without the shell. One
     /// that a call opened and did not live to put here is left to the server's time limit.
     socket: Cell<Option<Socket>>,
+    /// Calls that began and did not end, with the present one. Only a new instance of the plugin
+    /// has the memory back, so nothing here sets it to 0.
+    open_calls: Cell<usize>,
 }
 
 struct Start {
@@ -497,7 +504,22 @@ impl Slot {
             shell: Cell::new(None),
             start: Cell::new(None),
             socket: Cell::new(None),
+            open_calls: Cell::new(0),
         }
+    }
+
+    /// Run `call`, and count it for good if it does not end.
+    fn counted<T>(&self, call: impl FnOnce() -> T) -> T {
+        self.open_calls.set(self.open_calls.get() + 1);
+        let done = call();
+        self.open_calls.set(self.open_calls.get() - 1);
+        done
+    }
+
+    /// Too many calls did not end. The present one is not among them.
+    fn worn_out(&self) -> Option<String> {
+        (self.open_calls.get() > MAX_LOST_CALLS + 1)
+            .then(|| format!("stopped after {MAX_LOST_CALLS} restarts, restart SignalK"))
     }
 
     /// Stop what runs, and open a new boot. An error is for the owner: nothing tries again.
@@ -509,18 +531,23 @@ impl Slot {
         settings: Settings,
         now_ms: u64,
     ) -> Result<(), String> {
-        self.stop(host, now_ms);
-        let shell = Shell::open(host, build, home.clone(), &settings, now_ms)?;
-        self.shell.set(Some(Box::new(shell)));
-        self.start.set(Some(Box::new(Start {
-            build,
-            home,
-            settings,
-            restarts: VecDeque::new(),
-            not_before_ms: 0,
-            failed: None,
-        })));
-        Ok(())
+        self.counted(|| {
+            self.halt(host, now_ms);
+            if let Some(why) = self.worn_out() {
+                return Err(why);
+            }
+            let shell = Shell::open(host, build, home.clone(), &settings, now_ms)?;
+            self.shell.set(Some(Box::new(shell)));
+            self.start.set(Some(Box::new(Start {
+                build,
+                home,
+                settings,
+                restarts: VecDeque::new(),
+                not_before_ms: 0,
+                failed: None,
+            })));
+            Ok(())
+        })
     }
 
     /// Give the running shell to `call`. After a call that did not end, a new one is opened first.
@@ -531,18 +558,25 @@ impl Slot {
         now_ms: u64,
         call: impl FnOnce(&mut Shell, &mut H),
     ) -> bool {
-        let shell = self.shell.take().or_else(|| self.restart(host, now_ms));
-        let Some(mut shell) = shell else {
-            return false;
-        };
-        call(&mut shell, host);
-        self.socket.set(shell.socket());
-        self.shell.set(Some(shell));
-        true
+        self.counted(|| {
+            let shell = self.shell.take().or_else(|| self.restart(host, now_ms));
+            let Some(mut shell) = shell else {
+                return false;
+            };
+            call(&mut shell, host);
+            self.socket.set(shell.socket());
+            self.shell.set(Some(shell));
+            true
+        })
     }
 
     fn restart(&self, host: &mut impl Host, now_ms: u64) -> Option<Box<Shell>> {
         let mut start = self.start.take()?;
+        if let Some(why) = self.worn_out() {
+            // `start` is not put back.
+            host.error(&why);
+            return None;
+        }
         if now_ms < start.not_before_ms {
             self.start.set(Some(start));
             return None;
@@ -586,6 +620,10 @@ impl Slot {
     }
 
     pub fn stop(&self, host: &mut impl Host, now_ms: u64) {
+        self.counted(|| self.halt(host, now_ms));
+    }
+
+    fn halt(&self, host: &mut impl Host, now_ms: u64) {
         self.start.set(None);
         let socket = self.socket.take();
         match (self.shell.take(), socket) {
