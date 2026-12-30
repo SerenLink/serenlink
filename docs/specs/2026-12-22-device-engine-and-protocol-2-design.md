@@ -120,7 +120,16 @@ carried through eviction and kept in the summary like any other. Today both drop
 - **A heartbeat needs a sample.** The recorder never repeats a value by itself on a timer: a source
   that stops talking goes silent, and silence longer than the heartbeat means "no data".
 - **A lost block forgets.** When a block is lost before upload, the last value of each signal in it
-  is forgotten, so the next sample is recorded whatever its value.
+  is forgotten, so the next sample is recorded whatever its value. A signal that a newer block in
+  memory also holds is not forgotten.
+- **Blocks wait while the storage refuses.** Each class keeps at most 360 finished blocks, and 1 MiB
+  of them, in memory. Past that its oldest is dropped and declared like any other lost block. Its
+  definitions, and its newest time anchor, go on to the blocks in memory that still need them, and
+  are not lost. A tick writes the blocks finished since the last one and at most 4 that waited
+  before it, the oldest first over all classes. What it leaves is dated with that tick, so that the
+  newest record is never dated later than what still waits. The price of that order is that a new
+  P0 block waits behind older blocks of the other classes: under 5 minutes at a tick a second, if
+  all three classes are full.
 - **One define and one value type per signal and block.** A sample whose define differs from the
   one in force, value type included, seals the open block first; the new define goes in the next
   one. The encoder would otherwise refuse the whole block.

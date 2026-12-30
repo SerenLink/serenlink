@@ -230,8 +230,13 @@ seals what was open as of the earlier time.
   not end leaves its stack and its memory behind, and turning the plugin off and on does not give
   them back. After 10 such calls in all, the next one stops the plugin until SignalK is restarted,
   and its error says so.
-- **Disk full or failing.** The engine declares what it could not store. The status shows it. The
-  log has a size limit, 1 GiB by default, and evicts the oldest data of the lowest class first.
+- **Disk full or failing.** The engine declares what it could not store. The status shows it. While
+  the disk refuses, about half an hour of each class waits in memory, less if a class is very busy.
+  After that the oldest is dropped and declared. Once the disk works again, what waited is written
+  over some minutes, a few blocks a poll. The plugin holds back 48 KiB beside the log for the small
+  files that a start or a trim has to replace, so on a disk with no room at all it still starts, and
+  a trim still frees what the server has backed up. The very first start does need room. The log has
+  a size limit, 1 GiB by default, and evicts the oldest data of the lowest class first.
 - **Stop.** `plugin_stop` flushes the recorder and closes the files. It does not wait for an upload.
 
 ## 9. Setup and status
