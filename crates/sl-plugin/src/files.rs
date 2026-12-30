@@ -10,7 +10,9 @@
 //! - A trim writes the new start first, and then deletes, in any order. `open` finishes the deletes.
 //! - A truncate deletes the newest segment first and syncs the folder after each, so no hole can
 //!   come between two segments, and shortens the last one at the end.
-//! - `start` and a slot are replaced: a temporary file, synced, renamed, and the folder synced.
+//! - `start` and a slot are replaced: a temporary file, synced, renamed, and the folder synced. On a
+//!   full disk a block that was held back takes the temporary file's place (`spare`), so that a trim
+//!   can free room when there is none.
 //! - After a kill, though not after a power cut, a file can hold more than the disk does. `open`
 //!   syncs what it finds before anyone relies on it, or a later power cut could take back what
 //!   the server was already sent.
@@ -26,6 +28,8 @@ use std::path::{Path, PathBuf};
 
 use sl_core::storage::{META_SLOTS, Storage, StorageError};
 use sl_proto::ids::Class;
+
+use crate::spare::Spares;
 
 pub const SEGMENT_BYTES: u64 = 8 * 1024 * 1024;
 /// Segment files held open for reading, per lane. Reads walk the log in order, so a few are
@@ -53,6 +57,7 @@ pub struct FileStore {
     capacity: u64,
     segment_bytes: u64,
     lanes: [Lane; 3],
+    spares: Spares,
 }
 
 fn seg_name(offset: u64) -> String {
@@ -67,7 +72,7 @@ pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
     File::open(dir)?.sync_all()
 }
 
-fn make_dir(dir: &Path) -> io::Result<()> {
+pub(crate) fn make_dir(dir: &Path) -> io::Result<()> {
     match fs::create_dir(dir) {
         Err(e) if e.kind() != io::ErrorKind::AlreadyExists || !dir.is_dir() => Err(e),
         _ => Ok(()),
@@ -280,8 +285,8 @@ impl Lane {
         Ok(())
     }
 
-    fn trim(&mut self, start: u64) -> io::Result<()> {
-        replace(&self.dir, "start", &encode_start(start))?;
+    fn trim(&mut self, start: u64, spares: &Spares) -> io::Result<()> {
+        spares.replace(&self.dir, "start", &encode_start(start))?;
         self.start = start;
         let mut deleted = false;
         while let Some(&first) = self.segments.first() {
@@ -366,11 +371,14 @@ impl FileStore {
         // As in a lane: a slot may have been renamed just before a kill.
         sync_dir(&meta)?;
         sync_dir(dir)?;
+        let spares = Spares::of(dir);
+        spares.fill();
         Ok(Self {
             dir: dir.to_path_buf(),
             capacity,
             segment_bytes: segment_bytes.max(1),
             lanes,
+            spares,
         })
     }
 
@@ -422,7 +430,10 @@ impl Storage for FileStore {
         if new_start == lane.start {
             return Ok(());
         }
-        lane.trim(new_start).map_err(io_err)
+        let trimmed = lane.trim(new_start, &self.spares);
+        // At once, before an append takes the room that there is now.
+        self.spares.fill();
+        trimmed.map_err(io_err)
     }
 
     fn truncate(&mut self, class: Class, new_end: u64) -> Result<(), StorageError> {
@@ -440,6 +451,9 @@ impl Storage for FileStore {
 
     fn write_meta(&mut self, slot: usize, data: &[u8]) -> Result<(), StorageError> {
         self.slot(slot)?;
-        replace(&self.dir.join("meta"), &slot.to_string(), data).map_err(io_err)
+        let meta = self.dir.join("meta");
+        let written = self.spares.replace(&meta, &slot.to_string(), data);
+        self.spares.fill();
+        written.map_err(io_err)
     }
 }

@@ -7,6 +7,7 @@ use std::io;
 use std::path::PathBuf;
 
 use crate::files::{create_dir_durable, read_if_there, replace, sync_dir};
+use crate::spare::{Spares, is_full, write_over};
 
 #[derive(Debug)]
 pub enum IdentityError {
@@ -65,6 +66,12 @@ impl Home {
         self.0.join("log")
     }
 
+    /// For a full disk: without its device id nothing is uploaded, and without a boot id the plugin
+    /// does not start.
+    fn spares(&self) -> Spares {
+        Spares::of(&self.log())
+    }
+
     fn read(&self, name: &str) -> io::Result<Option<Vec<u8>>> {
         read_if_there(&self.0.join(name))
     }
@@ -116,7 +123,7 @@ impl Home {
     }
 
     pub fn set_device_id(&self, id: [u8; 16]) -> Result<(), IdentityError> {
-        Ok(replace(&self.0, "device", &id)?)
+        Ok(self.spares().replace(&self.0, "device", &id)?)
     }
 
     /// The id of a boot that starts now: above every one before, and above `newest`, the log's.
@@ -130,7 +137,14 @@ impl Home {
             .map_or(0, u32::from_le_bytes);
         let next = last.max(newest).checked_add(1);
         let next = next.ok_or(IdentityError::NoBootLeft)?;
-        replace(&self.0, "boot", &next.to_le_bytes())?;
+        let id = next.to_le_bytes();
+        match self.spares().replace(&self.0, "boot", &id) {
+            // Nothing is held back either. A start that is refused is not tried again, and nothing
+            // would be recorded even once there is room. So the id goes over the last one: four
+            // bytes in one sector, and a count that is damaged after all is found in the log.
+            Err(e) if is_full(&e) => write_over(&self.0.join("boot"), &id).map_err(|_| e)?,
+            done => done?,
+        }
         Ok(next)
     }
 }

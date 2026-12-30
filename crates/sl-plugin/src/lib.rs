@@ -5,7 +5,8 @@
 //! and hands them to whoever implements `intake::Out`. `settings` is what the owner sets.
 //!
 //! `files` is the engine's storage in the plugin's folder, and `identity` keeps the device's key, its
-//! id and the count of its boots beside it. `sink` holds a trust store while it is downloaded.
+//! id and the count of its boots beside it. `spare` holds back the room that both need on a full
+//! disk. `sink` holds a trust store while it is downloaded.
 //!
 //! `net` is the connection, TCP to WebSocket in one state machine, over the sockets that `host` asks
 //! SignalK for. `hybrid` is its post-quantum key exchange.
@@ -32,3 +33,4 @@ pub mod settings;
 pub mod shell;
 pub mod signals;
 pub mod sink;
+mod spare;
