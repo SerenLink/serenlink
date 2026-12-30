@@ -13,7 +13,19 @@
 //! - when more than 5 s pass in which the recorder sees nothing, as when the device is suspended,
 //!   what is open is sealed as of the last time it saw (`Recorder::see`), and written before
 //!   anything that is dated later;
-//! - the caller's stamps are right. They are trusted, never checked (`Recorder::sample`).
+//! - the caller's stamps are right. They are trusted, never checked (`Recorder::sample`);
+//! - what a tick leaves unwritten is dated with that tick, and blocks are written in the order of
+//!   their dates over all classes. The newest record is then never dated later than anything that
+//!   still waits, however long the storage refused.
+//!
+//! While the storage refuses, finished blocks wait in memory. Each class holds a limited number
+//! (`MAX_WAITING_BLOCKS`, `MAX_WAITING_BYTES`) of its own, so that a busy class pushes out nothing
+//! but itself. Past it the class's oldest block is dropped, and its numbers are owed a gap like
+//! those of any other lost block: stored before anything else is written, and declared before
+//! anything else is sealed. Should the power go before that, no record names the numbers, and the
+//! outage's gap holds the time. What later blocks need of a dropped one goes on to them: its
+//! definitions, and its newest time anchor. Once the storage works again, each tick writes a few of
+//! the blocks that wait (`MAX_BACKLOG_PER_TICK`), so that none takes long.
 use alloc::borrow::Cow;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
@@ -58,6 +70,25 @@ pub const MAX_SEAL_MS: u64 = 5_000;
 
 /// The longest the recorder may see nothing before it takes the clock to have jumped.
 const MAX_QUIET_MS: u64 = 5_000;
+
+/// Most finished blocks of a class that wait in memory while the storage refuses. At one every 5 s
+/// that is half an hour: longer than a disk is remounted or a full one is cleared in, and a small
+/// part of what a disk that has failed for good would take. The issue's measurement (#264) gives
+/// 1.2 MiB an hour for a small boat, and so 0.6 MiB here.
+pub const MAX_WAITING_BLOCKS: usize = 360;
+
+/// Most bytes that the finished blocks of a class that wait may encode to, by the running estimate:
+/// 32 blocks of the default `RecorderConfig::max_block_bytes`. It is for classes so busy, or with
+/// blobs so large, that `MAX_WAITING_BLOCKS` would not hold their memory down. A block takes at
+/// most a few times its estimate, so three classes stay within some MiB.
+pub const MAX_WAITING_BYTES: usize = 1024 * 1024;
+
+/// Most blocks from before the last tick that one tick writes, besides those finished since. Each
+/// block is an append and its sync, some 5 ms on the flash card of a small computer, and the plugin
+/// means to keep a poll under 50 ms (its design, section 4): four old blocks, one new one of each
+/// class and a declaration with its metadata come to about that. At a tick a second, three full
+/// classes are written in under 5 minutes.
+pub const MAX_BACKLOG_PER_TICK: usize = 4;
 
 // What a block's parts encode to at most, for the running estimate of its size.
 const BLOCK_BYTES: usize = 48;
@@ -149,8 +180,10 @@ struct Open {
 /// A block that waits to be written.
 struct Finished {
     block: Block,
-    /// When to say it was sealed: the last time seen before the clock jumped. `None` for the time
-    /// it is written.
+    /// At most how large it encodes.
+    bytes: usize,
+    /// When to say it was sealed: the last time seen before the clock jumped, or the first tick
+    /// that did not write it. `None` for the time it is written.
     sealed_at_ms: Option<u64>,
 }
 
@@ -170,6 +203,16 @@ enum Outage {
     /// until it is written: `outstanding` moves its end.
     Undeclared(Dated),
     Declared,
+}
+
+/// What became of the definition in a lost block.
+enum HandedOn {
+    /// It is in a later block in memory.
+    Kept,
+    /// A later block in memory defines the signal anew, and none before that needs this one.
+    Replaced,
+    /// No block in memory uses the signal: the next sample has to define it.
+    Unused,
 }
 
 /// What `make_room` came to.
@@ -199,8 +242,11 @@ pub struct Recorder {
     boot_id: u32,
     open: [Open; 3],
     /// Blocks closed before their time, by a changed definition, their size or a jump of the
-    /// clock. They wait for the next `tick`, which has the log.
+    /// clock, which wait for the next `tick`, as it has the log; and those that a tick could not
+    /// write, or left for the next.
     finished: [VecDeque<Finished>; 3],
+    /// How many blocks the last `tick` or `flush` left in `finished`.
+    left: usize,
     /// The latest time any call gave.
     seen_ms: Option<u64>,
     defined: [BTreeMap<u32, InForce>; 3],
@@ -233,6 +279,7 @@ impl Recorder {
         Ok(Self {
             open: [open(), open(), open()],
             finished: Default::default(),
+            left: 0,
             seen_ms: None,
             defined: Default::default(),
             changes: Default::default(),
@@ -398,11 +445,7 @@ impl Recorder {
         if changed || alone {
             self.finish(class);
         }
-        let define_bytes = if define {
-            DEFINE_BYTES + def.path.len() + def.unit.len()
-        } else {
-            0
-        };
+        let define_bytes = if define { define_bytes(&def) } else { 0 };
         let bytes = SAMPLE_BYTES + blob + define_bytes;
         let records = 1 + u32::from(define);
         let columns = &self.open[i].block.columns;
@@ -417,7 +460,7 @@ impl Recorder {
         }
         let block = self.room_in(class, mono_ms, column + bytes, records);
         // The open block can hold the definition already, when an older block that did was lost.
-        if define && !block.defines.iter().any(|held| held.local_id == id) {
+        if define && !defines(block, id) {
             block.defines.push(def.clone().into_owned());
         }
         block.push_sample(id, def.scale, mono_ms, value.clone());
@@ -487,18 +530,27 @@ impl Recorder {
         let i = class.index();
         let open = &mut self.open[i];
         if open.since.take().is_some() {
-            (open.bytes, open.records) = (0, 0);
+            let bytes = core::mem::take(&mut open.bytes);
+            open.records = 0;
             let empty = Block::new(self.boot_id, self.cfg.table_version, 0);
             self.finished[i].push_back(Finished {
                 block: core::mem::replace(&mut open.block, empty),
+                bytes,
                 sealed_at_ms: None,
             });
         }
     }
 
-    /// Seal every block that is finished, has been open for its interval or has grown large. The
-    /// shell calls it at least every 5 s while it gives samples, or an outage's gap may leave out
-    /// some of what a power cut loses.
+    /// How many finished blocks of a class wait to be written. More than none after a `tick` means
+    /// that the storage refuses, or did until a short time ago.
+    pub fn waiting(&self, class: Class) -> usize {
+        self.finished[class.index()].len()
+    }
+
+    /// Seal every block that is finished, has been open for its interval or has grown large. Of
+    /// those that an earlier tick left, as when the storage refused, it seals the oldest
+    /// `MAX_BACKLOG_PER_TICK`. The shell calls it at least every 5 s while it gives samples, or an
+    /// outage's gap may leave out some of what a power cut loses.
     pub fn tick<S: Storage>(
         &mut self,
         now_ms: u64,
@@ -515,10 +567,13 @@ impl Recorder {
                 self.finish(class);
             }
         }
-        self.seal_finished(now_ms, log, sealed)
+        // As many as came since the last call, or a busy device would never catch up.
+        let new = self.waiting_in_all().saturating_sub(self.left);
+        self.write_out(now_ms, new + MAX_BACKLOG_PER_TICK, log, sealed)
     }
 
-    /// Seal every open block now. Call before a clean stop.
+    /// Seal every open block now, and every one that waits, however many: call it before a clean
+    /// stop, as nothing is written after that.
     pub fn flush<S: Storage>(
         &mut self,
         now_ms: u64,
@@ -529,16 +584,58 @@ impl Recorder {
         for class in Class::ALL {
             self.finish(class);
         }
-        self.seal_finished(now_ms, log, sealed)
+        self.write_out(now_ms, usize::MAX, log, sealed)
     }
 
-    /// Declare what is still to be declared, then write out every finished block, unless the
-    /// time before this boot could not be declared: nothing may be sealed before that. What is
-    /// from before a jump of the clock goes first, oldest first over all classes, and the
-    /// declaration is dated like the first of it: nothing dated after the jump is durable before.
+    fn waiting_in_all(&self) -> usize {
+        self.finished.iter().map(VecDeque::len).sum()
+    }
+
+    /// Seal at most `limit` finished blocks. Those that stay, by the limit or because the storage
+    /// refuses, are dated now, so that nothing dated later is durable before them, and each class
+    /// is held to its limits.
+    fn write_out<S: Storage>(
+        &mut self,
+        now_ms: u64,
+        limit: usize,
+        log: &mut DurableLog<S>,
+        sealed: &mut Vec<Sealed>,
+    ) -> Result<(), StorageError> {
+        let written = self.seal_finished(now_ms, limit, log, sealed);
+        for class in Class::ALL {
+            let waiting = &mut self.finished[class.index()];
+            for block in waiting.iter_mut() {
+                block.sealed_at_ms.get_or_insert(now_ms);
+            }
+            self.drop_oldest(class, now_ms, log);
+        }
+        self.left = self.waiting_in_all();
+        written
+    }
+
+    /// Drop the oldest finished blocks of a class that is past its limits. Nothing is written here:
+    /// the storage refuses. The next call stores what they are owed before anything else.
+    fn drop_oldest<S: Storage>(&mut self, class: Class, now_ms: u64, log: &DurableLog<S>) {
+        let i = class.index();
+        let mut bytes: usize = self.finished[i].iter().map(|waiting| waiting.bytes).sum();
+        while self.finished[i].len() > MAX_WAITING_BLOCKS || bytes > MAX_WAITING_BYTES {
+            let Some(oldest) = self.finished[i].pop_front() else {
+                return;
+            };
+            bytes -= oldest.bytes;
+            let at = oldest.sealed_at_ms.unwrap_or(now_ms);
+            self.owe(class, oldest.block, at, log);
+        }
+    }
+
+    /// Declare what is still to be declared, then write out finished blocks, at most `limit`,
+    /// unless the time before this boot could not be declared: nothing may be sealed before that.
+    /// What is dated goes first, oldest first over all classes, and the declaration is dated like
+    /// the first of it: nothing dated later is durable before.
     fn seal_finished<S: Storage>(
         &mut self,
         now_ms: u64,
+        limit: usize,
         log: &mut DurableLog<S>,
         sealed: &mut Vec<Sealed>,
     ) -> Result<(), StorageError> {
@@ -553,17 +650,20 @@ impl Recorder {
         if !matches!(self.outage, Outage::Declared) {
             return Ok(());
         }
-        while let Some((class, at)) = self.next_finished() {
+        for _ in 0..limit {
+            let Some((class, at)) = self.next_finished() else {
+                break;
+            };
             let Some(Finished { block, .. }) = self.finished[class.index()].pop_front() else {
                 break;
             };
-            self.seal(class, &block, at.unwrap_or(now_ms), log, sealed)?;
+            self.seal(class, block, at.unwrap_or(now_ms), log, sealed)?;
         }
         Ok(())
     }
 
     /// The class of the finished block to write next, and the time that one is dated with, if it
-    /// is from before a jump of the clock: the oldest such first, then the rest class by class.
+    /// is: the oldest such first, then the rest class by class.
     fn next_finished(&self) -> Option<(Class, Option<u64>)> {
         let fronts = Class::ALL.into_iter().filter_map(|class| {
             let front = self.finished[class.index()].front()?;
@@ -575,7 +675,7 @@ impl Recorder {
     fn seal<S: Storage>(
         &mut self,
         class: Class,
-        block: &Block,
+        block: Block,
         now_ms: u64,
         log: &mut DurableLog<S>,
         sealed: &mut Vec<Sealed>,
@@ -583,7 +683,7 @@ impl Recorder {
         let count = block.record_count();
         let mut encoded = Vec::new();
         let writable = block.encode(&mut encoded).is_ok();
-        debug_assert!(writable || holds_a_long_blob(block));
+        debug_assert!(writable || holds_a_long_blob(&block));
 
         // A block that could never fit must not empty the log on its way to being dropped.
         let usable = log.storage().capacity().saturating_sub(DECLARATION_RESERVE);
@@ -592,7 +692,7 @@ impl Recorder {
             loop {
                 let failed = match log.append(class, self.boot_id, now_ms, count, &encoded) {
                     Ok(header) => {
-                        self.sealed_at(class, block, header.first_seq);
+                        self.sealed_at(class, &block, header.first_seq);
                         sealed.push(Sealed {
                             class,
                             first_seq: header.first_seq,
@@ -638,25 +738,44 @@ impl Recorder {
     fn drop_block<S: Storage>(
         &mut self,
         class: Class,
-        block: &Block,
+        block: Block,
         now_ms: u64,
         log: &mut DurableLog<S>,
         sealed: &mut Vec<Sealed>,
     ) -> Result<(), StorageError> {
+        self.owe(class, block, now_ms, log);
+        self.save_owed(log)?;
+        self.settle(&[], now_ms, log, sealed)
+    }
+
+    /// Note, in memory only, that a block dated `at_ms` is lost and its gap is owed. It is the
+    /// class's oldest: what the next ones need of it goes on to them.
+    fn owe<S: Storage>(&mut self, class: Class, mut block: Block, at_ms: u64, log: &DurableLog<S>) {
         let i = class.index();
-        let mut lost = Vec::new();
-        for def in &block.defines {
-            if let Some(held) = self.defined[i].get_mut(&def.local_id) {
+        self.hand_on_anchor(class, &mut block);
+        block.defines.retain(|def| {
+            let went = self.hand_on_define(class, def);
+            if matches!(went, HandedOn::Unused)
+                && let Some(held) = self.defined[i].get_mut(&def.local_id)
+            {
                 held.block = None;
-                lost.push(def.local_id);
             }
-        }
-        self.changes[i].dropped(
-            lost.into_iter()
-                .chain(block.columns.iter().map(|c| c.local_id)),
-        );
+            // What is kept is not lost with the block.
+            !matches!(went, HandedOn::Kept)
+        });
+        let newest = block.columns.iter().filter_map(|column| {
+            let newest = column.samples.iter().map(|(ms, _)| *ms).max()?;
+            Some((column.local_id, newest))
+        });
+        self.changes[i].dropped(newest);
+        // The open block may have been handed some.
+        self.open[i].records = self.open[i].block.record_count();
 
         let count = block.record_count();
+        // All it held is kept. A gap that names no record would read as an outage.
+        if count == 0 {
+            return;
+        }
         let owed = core::mem::take(&mut self.summary.owed);
         // Past what is owed already and could not be stored.
         let first_seq = owed
@@ -664,16 +783,74 @@ impl Recorder {
             .filter(|gap| !gap.is_outage() && gap.gap.lost_class == class as u8)
             .map(Dated::lost_end)
             .fold(log.next_seq(class), u64::max);
-        let gap = self.loss(
+        let mut gap = self.loss(
             GapReason::BufferEvicted,
             class,
-            now_ms,
+            at_ms,
             first_seq..first_seq.saturating_add(u64::from(count)),
         );
+        // What waited may be long past: say when it was recorded.
+        gap.gap.from_mono_ms = at_ms.min(block.base_mono_ms);
         self.summary.owed = merge(owed.into_iter().chain([gap]));
         self.unsaved = true;
-        self.save_owed(log)?;
-        self.settle(&[], now_ms, log, sealed)
+    }
+
+    /// The blocks of a class in memory, oldest first, each with at most how large it encodes.
+    fn in_memory(&mut self, class: Class) -> impl Iterator<Item = (&mut Block, &mut usize)> {
+        let i = class.index();
+        let open = Some(&mut self.open[i]).filter(|open| open.since.is_some());
+        self.finished[i]
+            .iter_mut()
+            .map(|waiting| (&mut waiting.block, &mut waiting.bytes))
+            .chain(open.map(|open| (&mut open.block, &mut open.bytes)))
+    }
+
+    /// The block that defined a signal is lost. Put the definition in the next block in memory
+    /// that uses it, unless one before that has its own.
+    fn hand_on_define(&mut self, class: Class, def: &Define) -> HandedOn {
+        let more = define_bytes(def);
+        for (block, bytes) in self.in_memory(class) {
+            if defines(block, def.local_id) {
+                return HandedOn::Replaced;
+            }
+            let uses = block.columns.iter().any(|c| c.local_id == def.local_id);
+            if uses && has_room(block, *bytes, more) {
+                block.defines.push(def.clone());
+                *bytes += more;
+                return HandedOn::Kept;
+            }
+        }
+        HandedOn::Unused
+    }
+
+    /// Without an anchor, the times of a boot cannot be told in UTC. So the newest of a lost block
+    /// goes to the next block in memory, if no block there has one.
+    fn hand_on_anchor(&mut self, class: Class, lost: &mut Block) {
+        let anchors = lost.anchors.iter().enumerate();
+        let newest = anchors.max_by_key(|(_, anchor)| (anchor.valid, anchor.mono_ms));
+        let Some((at, newest)) = newest else {
+            return;
+        };
+        let as_good = |held: &TimeAnchor| held.valid || !newest.valid;
+        if self
+            .in_memory(class)
+            .any(|(b, _)| b.anchors.iter().any(as_good))
+        {
+            return;
+        }
+        let newest = *newest;
+        if self.in_memory(class).next().is_none() {
+            let block = self.room_in(class, newest.mono_ms, ANCHOR_BYTES, 1);
+            block.anchors.push(newest);
+        } else if let Some((block, bytes)) = self.in_memory(class).next()
+            && has_room(block, *bytes, ANCHOR_BYTES)
+        {
+            block.anchors.push(newest);
+            *bytes += ANCHOR_BYTES;
+        } else {
+            return;
+        }
+        lost.anchors.remove(at);
     }
 
     /// Declare whatever is not yet declared: the outage before this boot, `found` and the other
@@ -1067,17 +1244,31 @@ impl Recorder {
     }
 
     /// Records in `lost` will not reach the server. The definitions they held are written again,
-    /// and the next sample of each signal in them is recorded whatever its value.
+    /// in the next block in memory that uses them or with the next sample, and the next sample of
+    /// each signal in them is recorded whatever its value.
     fn forget(&mut self, class: Class, lost: core::ops::Range<u64>) {
         let i = class.index();
         let mut undefined = Vec::new();
-        for (id, held) in &mut self.defined[i] {
+        for held in self.defined[i].values_mut() {
             if held.block.is_some_and(|seq| lost.contains(&seq)) {
                 held.block = None;
-                undefined.push(*id);
+                undefined.push(held.define.clone());
             }
         }
-        self.changes[i].dropped(undefined);
+        for def in undefined {
+            let id = def.local_id;
+            // The definition in force is not the one that was lost if a block in memory has it.
+            let newer = (self.in_memory(class)).any(|(b, _)| defines(b, id));
+            if !newer
+                && matches!(self.hand_on_define(class, &def), HandedOn::Kept)
+                && let Some(held) = self.defined[i].get_mut(&id)
+            {
+                held.block = Some(UNSEALED);
+            } else {
+                self.changes[i].dropped([(id, u64::MAX)]);
+            }
+        }
+        self.open[i].records = self.open[i].block.record_count();
         self.changes[i].forget(lost);
     }
 }
@@ -1097,6 +1288,21 @@ fn writable(def: &Define, value_type: ValueType) -> Cow<'_, Define> {
         scale,
         ..def.clone()
     })
+}
+
+/// Most bytes a definition encodes to.
+fn define_bytes(def: &Define) -> usize {
+    DEFINE_BYTES + def.path.len() + def.unit.len()
+}
+
+fn defines(block: &Block, local_id: u32) -> bool {
+    block.defines.iter().any(|def| def.local_id == local_id)
+}
+
+/// Whether a block of at most `bytes` can take one more record of at most `more`: one that is
+/// handed on may pass `RecorderConfig::max_block_bytes`, but not what the log and a frame take.
+fn has_room(block: &Block, bytes: usize, more: usize) -> bool {
+    bytes + more <= MAX_RECORD_BLOCK && block.record_count() < MAX_FRAME_RECORDS
 }
 
 fn holds_a_long_blob(block: &Block) -> bool {

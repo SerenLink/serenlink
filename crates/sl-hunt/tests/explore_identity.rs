@@ -520,14 +520,12 @@ fn hash_conflicts(d: &Driver) -> usize {
 
 /// The original uploads, is cloned, and records twenty more seconds; the clone fills an 8 KiB
 /// store offline, so it evicts everything older than the original's mark and its first held
-/// P0 record starts exactly at it (of all lengths up to 90 seconds, only this one does that). Its lineage check answers `Unknown`, and the server sees a
-/// continuation that does not chain: `HashConflict`. Round 1 never got past the lineage check.
+/// P0 record starts exactly at it. Few lengths do that: with 7 to 9 seconds before the clone, 115
+/// to 120 after it. Its lineage check answers `Unknown`, and the server sees a continuation that does
+/// not chain: `HashConflict`. Round 1 never got past the lineage check.
 fn hash_conflict_prefix(backup: bool) -> Vec<Op> {
     let mut ops = vec![
-        Op::Record {
-            dev: 0,
-            seconds: 10,
-        },
+        Op::Record { dev: 0, seconds: 8 },
         Op::Flush { dev: 0 },
         Op::Connect { dev: 0 },
         Op::Pump { dev: 0 },
@@ -539,7 +537,7 @@ fn hash_conflict_prefix(backup: bool) -> Vec<Op> {
         Op::CloneDevice { dev: 0 },
         Op::Record {
             dev: 1,
-            seconds: 120,
+            seconds: 117,
         },
         Op::Flush { dev: 1 },
         Op::Record {

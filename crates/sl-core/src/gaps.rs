@@ -108,20 +108,20 @@ pub fn merge(gaps: impl IntoIterator<Item = Dated>) -> Vec<Dated> {
 }
 
 /// The gaps by the boot whose block must carry them: every loss in `this_boot`'s, ending at
-/// `now_ms`, and each outage in the block of the boot it ends in. A loss noted later than
-/// `now_ms` ends when it starts: no block may hold a gap of its own boot that ends before that.
+/// `now_ms`, and each outage in the block of the boot it ends in. A loss that ends later than
+/// `now_ms` on the clock of `this_boot` keeps its end, as the block may be dated before the loss. And
+/// no block may hold a gap of its own boot that ends before it starts.
 pub fn by_block(gaps: &[Dated], this_boot: u32, now_ms: u64) -> BTreeMap<u32, Vec<Gap>> {
     let mut blocks: BTreeMap<u32, Vec<Gap>> = BTreeMap::new();
     for d in gaps {
         let (boot, mut gap) = (d.end_boot, d.gap);
         let boot = if d.is_outage() { boot } else { this_boot };
         if !d.is_outage() {
-            let own = gap.from_boot == this_boot;
-            gap.to_mono_ms = if own {
-                now_ms.max(gap.from_mono_ms)
-            } else {
-                now_ms
-            };
+            // Only what is on this boot's clock compares with `now_ms`.
+            let on_ours = |boot, ms| if boot == this_boot { ms } else { 0 };
+            gap.to_mono_ms = now_ms
+                .max(on_ours(gap.from_boot, gap.from_mono_ms))
+                .max(on_ours(d.end_boot, gap.to_mono_ms));
         }
         blocks.entry(boot).or_default().push(gap);
     }

@@ -53,10 +53,13 @@ impl Changes {
         }
     }
 
-    /// Forget the signals of a block that will never be in the log.
-    pub fn dropped(&mut self, signals: impl IntoIterator<Item = u32>) {
-        for id in signals {
-            self.0.remove(&id);
+    /// Forget the signals of a block that will never be in the log, each given with the time of its
+    /// newest sample there. One that was recorded again since has its last value in a later block.
+    pub fn dropped(&mut self, signals: impl IntoIterator<Item = (u32, u64)>) {
+        for (id, newest_ms) in signals {
+            if self.0.get(&id).is_some_and(|last| last.at_ms <= newest_ms) {
+                self.0.remove(&id);
+            }
         }
     }
 
