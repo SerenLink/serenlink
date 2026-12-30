@@ -55,6 +55,18 @@ fn a_loss_ends_no_earlier_than_it_starts_on_its_own_boots_clock() {
     };
     assert_eq!((ends(3, 4), ends(3, 77)), (10, 77));
     assert_eq!((ends(6, 4), ends(6, 77)), (4, 77), "clocks do not compare");
+
+    // Blocks of boot 3 that were dropped one after the other, up to 50, and what boot 1 lost.
+    let mut over_time = loss(0, 5, 5);
+    over_time.gap.to_mono_ms = 50;
+    let mut ends = |from_boot, now_ms| {
+        over_time.gap.from_boot = from_boot;
+        by_block(&[over_time], 3, now_ms)[&3][0].to_mono_ms
+    };
+    assert_eq!(
+        [(3, 4), (3, 77), (1, 4), (1, 77)].map(|(b, ms)| ends(b, ms)),
+        [50, 77, 50, 77]
+    );
 }
 
 #[test]

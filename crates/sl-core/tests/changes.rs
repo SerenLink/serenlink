@@ -58,7 +58,10 @@ fn a_value_belongs_to_the_newest_block_that_records_its_signal() {
     assert!(c.wants(1, &Value::I64(2), 2, 60_000));
 
     c.recorded(1, Value::I64(3), 3, UNSEALED);
-    c.dropped([1]);
+    c.dropped([(1, 2)]);
+    let again = c.wants(1, &Value::I64(3), 4, 60_000);
+    assert!(!again, "the block lost was an older one");
+    c.dropped([(1, 3)]);
     assert!(c.wants(1, &Value::I64(3), 4, 60_000));
 }
 

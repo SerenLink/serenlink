@@ -2026,7 +2026,8 @@ fn a_cut_after_a_jump_of_the_clock_hides_nothing_from_before_it() {
 }
 
 /// The outage before this boot could not be declared yet when the clock jumped. The declaration is
-/// dated before the jump as well: it is written before the blocks that waited for it.
+/// dated before the jump as well, like the oldest of the blocks that waited for it: it is written
+/// before them.
 #[test]
 fn an_outage_declared_after_a_jump_is_dated_before_it() {
     for bytes in 0.. {
@@ -2050,7 +2051,8 @@ fn an_outage_declared_after_a_jump_is_dated_before_it() {
             assert!(kept || told(&log, 2, ms), "cut after {bytes}: lost {ms}");
         }
         if whole {
-            let both = [((1, 0), (2, 30_000)), ((2, 20_000), (3, 7))];
+            // The blocks of 6, 12, 18 and 24 s are written, and that of 30 s waits for the next tick.
+            let both = [((1, 0), (2, 6_000)), ((2, 14_000), (3, 7))];
             assert_eq!(outages(&log), both);
             return;
         }
@@ -2083,9 +2085,9 @@ fn a_quiet_class_does_not_lengthen_the_gap() {
     }
 }
 
-/// The declaration fails for half a minute, and is then written. It ends when it is written: the
-/// samples that waited in memory for it go with the next power cut, and the gap after that starts
-/// only 10 s before it.
+/// The declaration fails for half a minute, and is then written. It ends where the oldest block that
+/// waited for it was finished: the blocks go with a power cut before they are written, and the gap
+/// after that starts only 10 s before the newest record.
 #[test]
 fn an_outage_declared_late_lasts_until_it_is_written() {
     for bytes in 0.. {
@@ -2114,7 +2116,7 @@ fn an_outage_declared_late_lasts_until_it_is_written() {
             assert!(kept || told(&log, 2, ms), "cut after {bytes}: lost {ms}");
         }
         if whole {
-            let both = [((1, 0), (2, 30_000)), ((2, 20_000), (3, 7))];
+            let both = [((1, 0), (2, 6_000)), ((2, 20_000), (3, 7))];
             assert_eq!(outages(&log), both);
             return;
         }
@@ -2277,6 +2279,13 @@ fn declaring_an_eviction_that_keeps_failing_does_not_use_the_reserve_up() {
     // Once the flash works again the device records again, and every loss is known. P2 may not:
     // the declarations have its room until the server has them.
     put(&mut rec, &mut log, Class::P0, 60, 600);
+    // A tick takes a few of the blocks that waited, the oldest first.
+    for t in 61.. {
+        if Class::ALL.iter().all(|&class| rec.waiting(class) == 0) {
+            break;
+        }
+        rec.tick(t, &mut log, &mut vec![]).unwrap();
+    }
     let recorded = |b: &Block| !b.columns.is_empty();
     assert!(blocks(&log, Class::P0).iter().any(recorded));
     // Declared, or owed in the metadata until there is room to.
