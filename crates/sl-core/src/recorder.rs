@@ -617,12 +617,15 @@ impl Recorder {
     /// the storage refuses. The next call stores what they are owed before anything else.
     fn drop_oldest<S: Storage>(&mut self, class: Class, now_ms: u64, log: &DurableLog<S>) {
         let i = class.index();
-        let mut bytes: usize = self.finished[i].iter().map(|waiting| waiting.bytes).sum();
-        while self.finished[i].len() > MAX_WAITING_BLOCKS || bytes > MAX_WAITING_BYTES {
+        loop {
+            // Counted anew each time: what a dropped block hands on makes later ones larger.
+            let bytes: usize = self.finished[i].iter().map(|waiting| waiting.bytes).sum();
+            if self.finished[i].len() <= MAX_WAITING_BLOCKS && bytes <= MAX_WAITING_BYTES {
+                return;
+            }
             let Some(oldest) = self.finished[i].pop_front() else {
                 return;
             };
-            bytes -= oldest.bytes;
             let at = oldest.sealed_at_ms.unwrap_or(now_ms);
             self.owe(class, oldest.block, at, log);
         }
@@ -824,7 +827,7 @@ impl Recorder {
     }
 
     /// Without an anchor, the times of a boot cannot be told in UTC. So the newest of a lost block
-    /// goes to the next block in memory, if no block there has one.
+    /// goes to the next block in memory with room for it, or to a new one, if no block there has one.
     fn hand_on_anchor(&mut self, class: Class, lost: &mut Block) {
         let anchors = lost.anchors.iter().enumerate();
         let newest = anchors.max_by_key(|(_, anchor)| (anchor.valid, anchor.mono_ms));
@@ -839,16 +842,14 @@ impl Recorder {
             return;
         }
         let newest = *newest;
-        if self.in_memory(class).next().is_none() {
-            let block = self.room_in(class, newest.mono_ms, ANCHOR_BYTES, 1);
-            block.anchors.push(newest);
-        } else if let Some((block, bytes)) = self.in_memory(class).next()
-            && has_room(block, *bytes, ANCHOR_BYTES)
-        {
+        let mut in_memory = self.in_memory(class);
+        if let Some((block, bytes)) = in_memory.find(|(b, at)| has_room(b, **at, ANCHOR_BYTES)) {
             block.anchors.push(newest);
             *bytes += ANCHOR_BYTES;
         } else {
-            return;
+            drop(in_memory);
+            let block = self.room_in(class, newest.mono_ms, ANCHOR_BYTES, 1);
+            block.anchors.push(newest);
         }
         lost.anchors.remove(at);
     }
