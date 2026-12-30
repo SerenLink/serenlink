@@ -176,6 +176,8 @@ The time goes to disk syncs, one per class and seal, and to signing and compress
 > - A disk that is full is `StorageError::Io`. `Full` is only the log's own limit: the engine makes room after it, and would delete all it holds while another program fills the disk.
 > - `parse_device_id` is not in `identity.rs` (see Task 1). `getrandom` is 0.4, which `Cargo.lock` has already.
 
+> **Amended 2026-12-30 (#263).** On a disk with no room at all, a trim could not write the new `start`, so it freed nothing. `src/spare.rs` now holds back 12 files of 4 KiB in `log/spare`: on a full disk the new file is written over one of them and renamed. `start`, the metadata slots, the device id and the boot id are replaced in this way. The tests are in `tests/full_disk.rs`; the two that need a real full disk are run by hand, with the command at the top of the file.
+
 ---
 
 ### Task 3: sl-plugin: the connection and the shell
