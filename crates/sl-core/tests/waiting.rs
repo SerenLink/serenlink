@@ -8,9 +8,9 @@ use common::rig::*;
 use proptest::prelude::*;
 use sl_core::log::{DECLARATION_RESERVE, DurableLog, Recovery};
 use sl_core::mem_storage::MemStorage;
-use sl_core::record::{HEADER_LEN, Header};
+use sl_core::record::{HEADER_LEN, Header, MAX_RECORD_BLOCK};
 use sl_core::recorder::{
-    MAX_BACKLOG_PER_TICK, MAX_WAITING_BLOCKS, MAX_WAITING_BYTES, Recorder, Restart,
+    MAX_BACKLOG_PER_TICK, MAX_WAITING_BLOCKS, MAX_WAITING_BYTES, Recorder, RecorderConfig, Restart,
 };
 use sl_core::storage::{Storage, StorageError};
 use sl_core::summary::Summary;
@@ -414,6 +414,49 @@ fn a_dropped_block_that_lost_nothing_is_not_declared() {
     let anchors: Vec<_> = held.iter().flat_map(|b| &b.anchors).collect();
     assert_eq!(anchors, [&anchor(500)]);
     assert_eq!(gaps_in(&log), before);
+    check_numbers(&log, Class::P0);
+}
+
+/// The blocks after a dropped one are as large as the log takes. Its anchor goes to the first one
+/// that has room.
+#[test]
+fn an_anchor_goes_past_the_blocks_that_are_full() {
+    let (mut log, _) = rig(64 << 20);
+    let cfg = RecorderConfig {
+        max_block_bytes: MAX_RECORD_BLOCK,
+        ..RecorderConfig::default()
+    };
+    let mut rec = Recorder::new(cfg, 1).unwrap();
+    start(&mut log, &mut rec, 0);
+    refuse(&mut log);
+    rec.sample(Class::P0, &speed(), false, 100, Value::F64(1.0));
+    rec.flush(200, &mut log, &mut vec![]).unwrap_err();
+    // This one waits, since the loss of the one before it cannot be stored.
+    rec.anchor(anchor(500));
+    rec.flush(600, &mut log, &mut vec![]).unwrap_err();
+    assert_eq!(rec.waiting(Class::P0), 1);
+    let blob = def(3, ValueType::Blob);
+    let mut ms = 1_000;
+    while rec.waiting(Class::P0) < 5 {
+        ms += 1;
+        assert!(ms < 10_000, "no block is ever full");
+        // The last bytes of a block go to values that take less than an anchor does.
+        if ms % 1_000 < 17 {
+            rec.sample(Class::P0, &blob, true, ms, Value::Blob(vec![1; 16_000]));
+        } else {
+            rec.sample(Class::P0, &speed(), true, ms, Value::F64(ms as f64));
+        }
+    }
+    for _ in 0..3 {
+        ms += 1;
+        rec.flush(ms, &mut log, &mut vec![]).unwrap_err();
+    }
+    allow(&mut log);
+    let now = drain(&mut log, &mut rec, ms);
+    rec.flush(now, &mut log, &mut vec![]).unwrap();
+    let held = blocks(&log, Class::P0);
+    let anchors: Vec<_> = held.iter().flat_map(|b| &b.anchors).collect();
+    assert_eq!(anchors, [&anchor(500)]);
     check_numbers(&log, Class::P0);
 }
 
